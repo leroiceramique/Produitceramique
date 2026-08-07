@@ -266,6 +266,7 @@ SCHEMA_SQL = """\nCREATE TABLE IF NOT EXISTS users (
     id          SERIAL PRIMARY KEY,
     telegram_id BIGINT UNIQUE NOT NULL,
     username    VARCHAR(255),
+    first_name  VARCHAR(255),
     role        VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (role IN ('admin', 'customer', 'pending')),
     active      BOOLEAN NOT NULL DEFAULT TRUE,
     can_extract   BOOLEAN NOT NULL DEFAULT FALSE,
@@ -332,6 +333,11 @@ def init_db():
                     ALTER TABLE users ADD COLUMN IF NOT EXISTS can_extract BOOLEAN NOT NULL DEFAULT FALSE;
                 EXCEPTION WHEN OTHERS THEN NULL;
                 END $$;
+                -- Migration: add first_name column for auto-update display names
+                DO $$ BEGIN
+                    ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(255);
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$;
                 -- Migration: create extraction_requests table
                 CREATE TABLE IF NOT EXISTS extraction_requests (
                     id            SERIAL PRIMARY KEY,
@@ -388,27 +394,49 @@ def seed_sample_products():
 #  USER FUNCTIONS
 # ═══════════════════════════════════════════════════════════
 
-def register_user(telegram_id, username=None):
+def register_user(telegram_id, username=None, first_name=None):
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             role = "admin" if telegram_id in ADMIN_IDS else "pending"
-            cur.execute("""\n                INSERT INTO users (telegram_id, username, role)
-                VALUES (%s, %s, %s)
+            cur.execute("""\n                INSERT INTO users (telegram_id, username, first_name, role)
+                VALUES (%s, %s, %s, %s)
                 ON CONFLICT (telegram_id)
                 DO UPDATE SET
                     username = EXCLUDED.username,
+                    first_name = EXCLUDED.first_name,
                     active = TRUE
                 -- NEVER downgrade role on re-register
                 -- (admin stays admin, approved customer stays customer)
-                RETURNING id, telegram_id, username, role, active, created_at
-            """, (telegram_id, username, role))
+                RETURNING id, telegram_id, username, first_name, role, active, created_at
+            """, (telegram_id, username, first_name, role))
             user = cur.fetchone()
         conn.commit()
         return dict(user)
     except Exception as e:
         conn.rollback()
         raise
+    finally:
+        release_connection(conn)
+
+
+def sync_user_info(user):
+    """تحديث اسم المستخدم تلقائياً عند أي تفاعل.
+    يُنشئ السجل إذا لم يكن موجود، أو يُحدّث username و first_name إذا تغيرت."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""\n                INSERT INTO users (telegram_id, username, first_name, role)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (telegram_id)
+                DO UPDATE SET
+                    username = EXCLUDED.username,
+                    first_name = EXCLUDED.first_name,
+                    active = TRUE
+                """, (user.id, user.username, user.first_name, "admin" if user.id in ADMIN_IDS else "pending"))
+        conn.commit()
+    except Exception:
+        conn.rollback()
     finally:
         release_connection(conn)
 
@@ -1903,7 +1931,7 @@ async def callback_product_action_handler(update, context):
 
 async def start_command(update, context):
     user = update.effective_user
-    register_user(telegram_id=user.id, username=user.username)
+    sync_user_info(user)
     # Notify admins about new pending user
     if not is_admin(user.id):
         db_user = get_user(user.id)
@@ -2762,7 +2790,7 @@ async def route_message(update, context):
         else:
             await update.message.reply_text("\u274c \u062a\u0645 \u0627\u0644\u0625\u0644\u063a\u0627\u0621.")
         return
-    register_user(telegram_id=user.id, username=user.username)
+    register_user(telegram_id=user.id, username=user.username, first_name=user.first_name)
     if is_admin(user.id):
         await handle_admin_message(update, context)
     else:
@@ -2996,6 +3024,17 @@ async def callback_admin_done_handler(update, context):
 
 def build_application():
     app = Application.builder().token(BOT_TOKEN).build()
+
+    # ── Middleware: تحديث بيانات المستخدم تلقائياً عند أي تفاعل ──
+    async def auto_sync_user(update, context):
+        user = update.effective_user
+        if user:
+            sync_user_info(user)
+
+    # يشغل sync_user_info قبل أي handler آخر
+    app.add_handler(MessageHandler(filters.ALL, auto_sync_user), group=-1)
+    app.add_handler(CallbackQueryHandler(auto_sync_user, block=False), group=-1)
+
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("cancel", route_message))
