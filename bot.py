@@ -1925,7 +1925,7 @@ async def start_command(update, context):
     if is_admin(user.id):
         name = user.first_name or ""
         await update.message.reply_text(
-            "\u0645\u0631\u062d\u0628\u0627\u064b " + name + "! \U0001f44b\n\n\u0623\u0646\u062a \u0645\u062f\u064a\u0631 \u0627\u0644\u0646\u0638\u0627\u0645.\n\u0627\u0633\u062a\u062e\u062f\u0645 \u0627\u0644\u0623\u0632\u0631\u0627\u0631 \u0623\u062f\u0646\u0627\u0647 \u0644\u0625\u062f\u0627\u0631\u0629 \u0627\u0644\u0645\u062e\u0632\u0648\u0646.",
+            "\u0645\u0631\u062d\u0628\u0627\u064b " + name + "! \U0001f44b\n\n\u0623\u0646\u062a \u0645\u062f\u064a\u0631 \u0627\u0644\u0646\u0638\u0627\u0645.\n\u0627\u0633\u062a\u062e\u062f\u0645 \u0627\u0644\u0623\u0632\u0631\u0627\u0631 \u0623\u062f\u0646\u0627\u0647 \u0644\u0625\u062f\u0627\u0631\u0629 \u0627\u0644\u0645\u062e\u0632\u0648\u0646.\n\n\u26a1 \u062a\u0645 \u0627\u0644\u062a\u0637\u0648\u064a\u0631 \u0628\u0648\u0627\u0633\u0637\u0629 [\u064a\u0648\u0633\u0641](tg://resolve?screen=YOUSSEF_D1)",
             reply_markup=get_admin_keyboard(),
         )
     else:
@@ -1933,11 +1933,11 @@ async def start_command(update, context):
         db_user = get_user(user.id)
         if db_user and db_user.get("role") == "pending":
             await update.message.reply_text(
-                "⏳ مرحباً " + name + "! 👋\n\nحسابك قيد المراجعة.\nيجب الانتظار حتى يفعلك المدير.",
+                "⏳ مرحباً " + name + "! 👋\n\nحسابك قيد المراجعة.\nيجب الانتظار حتى يفعلك المدير.\n\n⚡ تم التطوير بواسطة [يوسف](tg://resolve?screen=YOUSSEF_D1)",
             )
         else:
             await update.message.reply_text(
-                "مرحباً " + name + "! 👋" + chr(10) + chr(10) + "استخدم الأزرار أدناه.",
+                "مرحباً " + name + "! 👋" + chr(10) + chr(10) + "استخدم الأزرار أدناه." + chr(10) + chr(10) + "⚡ تم التطوير بواسطة [يوسف](tg://resolve?screen=YOUSSEF_D1)",
                 reply_markup=get_customer_keyboard(),
             )
     context.user_data.clear()
