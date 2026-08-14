@@ -1231,10 +1231,10 @@ def log_transaction(product_id, transaction_type, quantity, user_id, reason=None
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("""\n                INSERT INTO transactions (product_id, type, quantity, user_id)
-                VALUES (%s, %s, %s, %s)
-                RETURNING id, product_id, type, quantity, user_id, date
-            """, (product_id, transaction_type, quantity, user_id))
+            cur.execute("""\n                INSERT INTO transactions (product_id, type, quantity, user_id, reason)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id, product_id, type, quantity, user_id, date, reason
+            """, (product_id, transaction_type, quantity, user_id, reason))
             tx = cur.fetchone()
         conn.commit()
         return dict(tx)
@@ -1344,6 +1344,8 @@ STATE_DELETE_PRODUCT = "waiting_delete_product"
 STATE_SEARCH_ADMIN = "waiting_search_admin"
 STATE_CUST_ADD_QTY = "waiting_cust_add_qty"
 STATE_CUST_REMOVE_QTY = "waiting_cust_remove_qty"
+STATE_WAITING_SELLER = "waiting_seller_name"
+STATE_SELLER_ACTION = "seller_action"  # stores 'add' or 'remove'
 STATE_ADMIN_ADD_SEL = "waiting_admin_add_sel"
 STATE_ADMIN_REM_SEL = "waiting_admin_rem_sel"
 STATE_ADD_TYPE = "waiting_add_type"
@@ -1365,6 +1367,7 @@ BTN_REMOVE_QTY = "\u2796 \u0625\u062e\u0631\u0627\u062c \u0643\u0645\u064a\u0629
 BTN_EDIT = "\u270f\ufe0f \u062a\u0639\u062f\u064a\u0644 \u0633\u0644\u0639\u0629"
 BTN_DELETE = "\U0001f5d1\ufe0f \u062d\u0630\u0641 \u0633\u0644\u0639\u0629"
 BTN_CANCEL = "\u274c \u0625\u0644\u063a\u0627\u0621"
+BTN_SKIP = "\u23ed \u062a\u062e\u0637\u064d"
 BTN_USERS = "⚙️ المستخدمين"
 BTN_BACKUP = "💾 نسخ احتياطي"
 BTN_ALERT = "🔔 تنبيه"
@@ -1826,6 +1829,11 @@ def get_input_keyboard():
     return ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True)
 
 
+def get_seller_keyboard():
+    """Keyboard with Skip button for optional seller name."""
+    return ReplyKeyboardMarkup([[BTN_SKIP], [BTN_CANCEL]], resize_keyboard=True)
+
+
 
 
 
@@ -1970,6 +1978,49 @@ async def callback_add_handler(update, context):
         await context.bot.send_message(chat_id=query.message.chat_id, text="\U0001f4e6 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629:", reply_markup=get_admin_keyboard())
 
 
+async def process_seller_input(update, context, text):
+    """Handle optional seller name input, then execute the add/remove."""
+    text = text.strip()
+    # Handle skip/cancel buttons
+    if text == BTN_SKIP:
+        seller = None
+    elif text == BTN_CANCEL:
+        context.user_data.clear()
+        await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_admin_keyboard())
+        return
+    else:
+        seller = text if text else None
+
+    action = context.user_data.get("seller_action")
+    product_id = context.user_data.get("seller_product_id")
+    qty = context.user_data.get("seller_qty")
+    user_id = context.user_data.get("seller_user_id")
+
+    if not product_id or not action or not user_id:
+        context.user_data.clear()
+        await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_admin_keyboard())
+        return
+
+    try:
+        updated = db_update_quantity(product_id, qty, action)
+        log_transaction(product_id, action, qty, user_id, reason=seller)
+        unit = _get_unit_code(updated["name"])
+        if action == "add":
+            msg = "✅ تمت إضافة " + str(qty) + " " + unit + " لـ " + updated["name"]
+        else:
+            msg = "✅ تم إخراج " + str(qty) + " " + unit + " من " + updated["name"]
+        if seller:
+            msg += "\n👤 البائع: " + seller
+        msg += "\n\n" + format_product_admin(updated)
+        await update.message.reply_text(msg, reply_markup=get_admin_keyboard())
+        await send_low_stock_alerts(context.bot)
+    except ValueError as e:
+        await update.message.reply_text("❌ " + str(e), reply_markup=get_input_keyboard())
+    except Exception as e:
+        await update.message.reply_text("❌ حدث خطأ: " + str(e), reply_markup=get_input_keyboard())
+    context.user_data.clear()
+
+
 async def process_add_quantity(update, context, text, telegram_id):
     parsed = parse_qty_input(text)
     if not parsed:
@@ -1983,18 +2034,16 @@ async def process_add_quantity(update, context, text, telegram_id):
     if not db_user:
         await update.message.reply_text("\u274c \u0644\u0645 \u064a\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u062d\u0633\u0627\u0628\u0643.", reply_markup=get_input_keyboard())
         return
-    try:
-        updated = db_update_quantity(product_id, qty, "add")
-        log_transaction(product_id, "add", qty, db_user["id"])
-        unit = _get_unit_code(updated["name"])
-        msg = "✅ تمت إضافة " + str(qty) + " " + unit + " لـ " + updated["name"] + "\n\n" + format_product_admin(updated)
-        await update.message.reply_text(msg, reply_markup=get_admin_keyboard())
-        await send_low_stock_alerts(context.bot)
-    except ValueError as e:
-        await update.message.reply_text("\u274c " + str(e), reply_markup=get_input_keyboard())
-    except Exception as e:
-        await update.message.reply_text("\u274c \u062d\u062f\u062b \u062e\u0637\u0623: " + str(e), reply_markup=get_input_keyboard())
-    context.user_data.clear()
+    # Ask for optional seller name before executing
+    context.user_data["state"] = STATE_WAITING_SELLER
+    context.user_data["seller_action"] = "add"
+    context.user_data["seller_product_id"] = product_id
+    context.user_data["seller_qty"] = qty
+    context.user_data["seller_user_id"] = db_user["id"]
+    await update.message.reply_text(
+        "\U0001f3f4 \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0628\u0627\u0626\u0639 (\u0627\u062e\u062a\u064a\u0627\u0631\u064a):",
+        reply_markup=get_seller_keyboard(),
+    )
 
 
 async def process_remove_quantity(update, context, text, telegram_id):
@@ -2010,18 +2059,16 @@ async def process_remove_quantity(update, context, text, telegram_id):
     if not db_user:
         await update.message.reply_text("\u274c \u0644\u0645 \u064a\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u062d\u0633\u0627\u0628\u0643.", reply_markup=get_input_keyboard())
         return
-    try:
-        updated = db_update_quantity(product_id, qty, "remove")
-        log_transaction(product_id, "remove", qty, db_user["id"])
-        unit = _get_unit_code(updated["name"])
-        msg = "✅ تم إخراج " + str(qty) + " " + unit + " من " + updated["name"] + "\n\n" + format_product_admin(updated)
-        await update.message.reply_text(msg, reply_markup=get_admin_keyboard())
-        await send_low_stock_alerts(context.bot)
-    except ValueError as e:
-        await update.message.reply_text("\u274c " + str(e), reply_markup=get_input_keyboard())
-    except Exception as e:
-        await update.message.reply_text("\u274c \u062d\u062f\u062b \u062e\u0637\u0623: " + str(e), reply_markup=get_input_keyboard())
-    context.user_data.clear()
+    # Ask for optional seller name before executing
+    context.user_data["state"] = STATE_WAITING_SELLER
+    context.user_data["seller_action"] = "remove"
+    context.user_data["seller_product_id"] = product_id
+    context.user_data["seller_qty"] = qty
+    context.user_data["seller_user_id"] = db_user["id"]
+    await update.message.reply_text(
+        "\U0001f3f4 \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0628\u0627\u0626\u0639 (\u0627\u062e\u062a\u064a\u0627\u0631\u064a):",
+        reply_markup=get_seller_keyboard(),
+    )
 
 
 async def process_edit_product(update, context, text, telegram_id):
@@ -2257,7 +2304,13 @@ def _build_movements_text(rows):
             user_link = "<a href=\"tg://user?id=" + str(user_tid) + "\">" + user_name + "</a>"
         else:
             user_link = user_name
-        lines.append(icon + " " + prod + " " + str(qty) + " " + unit + " — " + user_link + " " + time_str)
+        # If seller name (reason) exists, show it instead of operator
+        seller = r.get("reason")
+        if seller:
+            who = "👤 " + seller
+        else:
+            who = user_link
+        lines.append(icon + " " + prod + " " + str(qty) + " " + unit + " — " + who + " " + time_str)
 
     add_count = sum(1 for r in rows if r["tx_type"] == "add")
     rem_count = sum(1 for r in rows if r["tx_type"] == "remove")
@@ -2272,7 +2325,7 @@ def _fetch_today_movements():
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT t.type AS tx_type, t.quantity, t.date, p.name AS product_name, "
-                "u.username AS user_name, u.telegram_id AS user_tid "
+                "u.username AS user_name, u.telegram_id AS user_tid, t.reason "
                 "FROM transactions t "
                 "JOIN products p ON p.id = t.product_id "
                 "LEFT JOIN users u ON u.id = t.user_id "
@@ -2298,7 +2351,7 @@ def _fetch_movements_by_date(target_date):
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT t.type AS tx_type, t.quantity, t.date, p.name AS product_name, "
-                "u.username AS user_name, u.telegram_id AS user_tid "
+                "u.username AS user_name, u.telegram_id AS user_tid, t.reason "
                 "FROM transactions t "
                 "JOIN products p ON p.id = t.product_id "
                 "LEFT JOIN users u ON u.id = t.user_id "
@@ -4090,6 +4143,8 @@ async def handle_admin_message(update, context):
         await process_add_quantity(update, context, text, user.id)
     elif state == STATE_REMOVE_QTY:
         await process_remove_quantity(update, context, text, user.id)
+    elif state == STATE_WAITING_SELLER:
+        await process_seller_input(update, context, text)
     elif state == STATE_EDIT_PRODUCT:
         await process_edit_product(update, context, text, user.id)
     elif state == STATE_DELETE_PRODUCT:
