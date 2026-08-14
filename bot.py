@@ -39,7 +39,7 @@ def can_extract(telegram_id):
         return bool(row and row["can_extract"])
     except Exception as e:
         conn.rollback()
-        logging.error("[DB] can_extract check failed: " + str(e))
+        logging.error("[DB] can_extract check failed: " + str(e), exc_info=True)
         return False
     finally:
         release_connection(conn)
@@ -228,6 +228,7 @@ def get_connection():
             conn = _pool.getconn()
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
+                cur.execute("SET TIME ZONE 'Africa/Algiers'")
             return conn
         except Exception:
             # Connection is dead — close it properly
@@ -244,7 +245,10 @@ def get_connection():
         pass
     _pool = None
     init_pool()
-    return _pool.getconn()
+    conn = _pool.getconn()
+    with conn.cursor() as cur:
+        cur.execute("SET TIME ZONE 'Africa/Algiers'")
+    return conn
 
 
 def release_connection(conn):
@@ -287,8 +291,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
     type       VARCHAR(10) NOT NULL CHECK (type IN ('add', 'remove')),
     quantity   INTEGER NOT NULL,
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE SET NULL,
-    date       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    date       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    reason     VARCHAR(200)
 );
 
 CREATE INDEX IF NOT EXISTS idx_products_name ON products (name);
@@ -299,7 +304,7 @@ CREATE TABLE IF NOT EXISTS extraction_requests (
     id            SERIAL PRIMARY KEY,
     product_id    INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
     quantity      INTEGER NOT NULL,
-    requester_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE SET NULL,
+    requester_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     status        VARCHAR(10) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     processed_at  TIMESTAMPTZ
@@ -308,10 +313,53 @@ CREATE TABLE IF NOT EXISTS extraction_requests (
 CREATE INDEX IF NOT EXISTS idx_extraction_requests_status ON extraction_requests (status);
 CREATE INDEX IF NOT EXISTS idx_users_telegram_id ON users (telegram_id);
 
+CREATE TABLE IF NOT EXISTS incoming_orders (
+    id             SERIAL PRIMARY KEY,
+    requester_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    product_name   VARCHAR(500) NOT NULL,
+    quantity       INTEGER NOT NULL DEFAULT 1,
+    status         VARCHAR(12) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'received', 'completed')),
+    photo_file_id  TEXT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at   TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_incoming_orders_status ON incoming_orders (status);
+
+
+CREATE TABLE IF NOT EXISTS bot_updates (
+    id          SERIAL PRIMARY KEY,
+    description TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 CREATE TABLE IF NOT EXISTS bot_settings (
     key         VARCHAR(100) PRIMARY KEY,
     value       TEXT
 );
+
+CREATE TABLE IF NOT EXISTS invoices (
+    id              SERIAL PRIMARY KEY,
+    customer_name   VARCHAR(500) NOT NULL,
+    worker_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    admin_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    total_amount    NUMERIC(12,2) NOT NULL DEFAULT 0,
+    status          VARCHAR(15) NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','approved','cancelled')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    approved_at     TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS invoice_items (
+    id              SERIAL PRIMARY KEY,
+    invoice_id      INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+    product_id      INTEGER REFERENCES products(id) ON DELETE CASCADE,
+    product_name    VARCHAR(500) NOT NULL,
+    quantity        INTEGER NOT NULL,
+    unit_price      NUMERIC(12,2) NOT NULL DEFAULT 0,
+    subtotal        NUMERIC(12,2) NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
+CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice ON invoice_items(invoice_id);
 """
 
 
@@ -338,22 +386,95 @@ def init_db():
                     ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(255);
                 EXCEPTION WHEN OTHERS THEN NULL;
                 END $$;
+                -- Migration: update incoming_orders status to include 'received'
+                DO $$ BEGIN
+                    ALTER TABLE incoming_orders DROP CONSTRAINT IF EXISTS incoming_orders_status_check;
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$;
+                ALTER TABLE incoming_orders ADD CONSTRAINT incoming_orders_status_check
+                    CHECK (status IN ('pending', 'received', 'completed'));
+                -- Migration: add photo_file_id column for receipt photos
+                DO $$ BEGIN
+                    ALTER TABLE incoming_orders ADD COLUMN IF NOT EXISTS photo_file_id TEXT;
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$;
                 -- Migration: create extraction_requests table
                 CREATE TABLE IF NOT EXISTS extraction_requests (
                     id            SERIAL PRIMARY KEY,
                     product_id    INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
                     quantity      INTEGER NOT NULL,
-                    requester_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE SET NULL,
+                    requester_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
                     status        VARCHAR(10) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
                     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     processed_at  TIMESTAMPTZ
                 );
                 CREATE INDEX IF NOT EXISTS idx_extraction_requests_status ON extraction_requests (status);
             -- Migration: create bot_settings table
-            CREATE TABLE IF NOT EXISTS bot_settings (
+            
+CREATE TABLE IF NOT EXISTS bot_updates (
+    id          SERIAL PRIMARY KEY,
+    description TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+            -- Seed: insert bot updates if table is empty
+            INSERT INTO bot_updates (description) VALUES
+            ('✅ تم إضافة طلبات التوريد مع خاصية تصوير الوصل' || chr(10) || chr(10) || '📦 يمكن للمستخدمين الآن إرسال طلبات توريد جديدة عن طريق تصوير وصل التوريد' || chr(10) || '📋 الطلب يظهر تلقائياً للمدير مع صورة الوصل' || chr(10) || '✅ المدير يضغط جاهز أو غير جاهز ويوصلك إشعار')
+            ON CONFLICT DO NOTHING;
+            INSERT INTO bot_updates (description) VALUES
+            ('✅ تم إضافة زر الحركة بالتاريخ' || chr(10) || chr(10) || '📋 الآن زر الحركة يعرض آخر 7 أيام' || chr(10) || '📅 اضغط على أي تاريخ لعرض كل عمليات الإضافة والإخراج في ذلك اليوم')
+            ON CONFLICT DO NOTHING;
+            INSERT INTO bot_updates (description) VALUES
+            ('✅ تم إضافة نظام طلبات التوريد' || chr(10) || chr(10) || '📦 زر جديد: طلب توريد للمستخدمين' || chr(10) || '📋 الطلب يظهر للمدير مع تفاصيل كاملة')
+            ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS bot_settings (
                 key         VARCHAR(100) PRIMARY KEY,
                 value       TEXT
             );
+            -- Migration: add selling_price to products
+            DO $$ BEGIN
+                ALTER TABLE products ADD COLUMN IF NOT EXISTS selling_price NUMERIC(12,2) NOT NULL DEFAULT 0;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            -- Migration: allow invoice_items.product_id to be NULL (for manual products)
+            DO $$ BEGIN
+                ALTER TABLE invoice_items ALTER COLUMN product_id DROP NOT NULL;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            -- Seed: add invoice update notification
+            INSERT INTO bot_updates (description) VALUES
+            ('✅ تم إضافة نظام الفواتير' || chr(10) || chr(10) || '🧾 زر جديد: إنشاء فاتورة' || chr(10) || '💰 يمكن للمدير إنشاء فاتورة عن بُعد' || chr(10) || '📎 توليد PDF احترافي تلقائياً' || chr(10) || '📨 إشعار تلقائي للعامل المختار')
+            ON CONFLICT DO NOTHING;
+            -- Migration: add reason column to transactions table
+            DO $$ BEGIN
+                ALTER TABLE transactions ADD COLUMN IF NOT EXISTS reason VARCHAR(200);
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            -- Migration: fix contradictory FK constraints (NOT NULL + ON DELETE SET NULL → RESTRICT)
+            -- These require dropping and re-adding the FK constraint
+            DO $$ BEGIN
+                ALTER TABLE transactions DROP CONSTRAINT transactions_user_id_fkey;
+                ALTER TABLE transactions ADD CONSTRAINT transactions_user_id_fkey
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            DO $$ BEGIN
+                ALTER TABLE extraction_requests DROP CONSTRAINT extraction_requests_requester_id_fkey;
+                ALTER TABLE extraction_requests ADD CONSTRAINT extraction_requests_requester_id_fkey
+                    FOREIGN KEY (requester_id) REFERENCES users(id) ON DELETE RESTRICT;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            DO $$ BEGIN
+                ALTER TABLE incoming_orders DROP CONSTRAINT incoming_orders_requester_id_fkey;
+                ALTER TABLE incoming_orders ADD CONSTRAINT incoming_orders_requester_id_fkey
+                    FOREIGN KEY (requester_id) REFERENCES users(id) ON DELETE RESTRICT;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            DO $$ BEGIN
+                ALTER TABLE invoices DROP CONSTRAINT invoices_admin_id_fkey;
+                ALTER TABLE invoices ADD CONSTRAINT invoices_admin_id_fkey
+                    FOREIGN KEY (admin_id) REFERENCES users(id) ON DELETE RESTRICT;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
             """)
         conn.commit()
         print("[DB] Schema initialized successfully.")
@@ -361,31 +482,6 @@ def init_db():
         conn.rollback()
         print("[DB] Schema init failed: " + str(e))
         raise
-    finally:
-        release_connection(conn)
-
-
-def seed_sample_products():
-    """Insert sample products if they don't exist."""
-    conn = get_connection()
-    try:
-        with conn.cursor() as cur:
-            samples = [
-                ("plante pcs", 0, "", 5),
-                ("120/60pcs", 0, "", 5),
-            ]
-            for name, qty, loc, min_stk in samples:
-                cur.execute(
-                    "INSERT INTO products (name, quantity, location, minimum_stock)"
-                    " VALUES (%s, %s, %s, %s)"
-                    " ON CONFLICT DO NOTHING",
-                    (name, qty, loc, min_stk),
-                )
-        conn.commit()
-        print("[DB] Sample products seeded.")
-    except Exception as e:
-        conn.rollback()
-        print("[DB] Sample seed failed: " + str(e))
     finally:
         release_connection(conn)
 
@@ -419,6 +515,22 @@ def register_user(telegram_id, username=None, first_name=None):
     finally:
         release_connection(conn)
 
+
+
+_STATE_TIMEOUT_SECONDS = 600
+
+def _is_state_expired(context):
+    """Check if current state has been active longer than timeout. Returns True if expired."""
+    set_at = context.user_data.get("state_set_at")
+    if not set_at:
+        return False
+    elapsed = datetime.datetime.now(datetime.timezone.utc).timestamp() - set_at
+    return elapsed > _STATE_TIMEOUT_SECONDS
+
+def _set_state(context, state):
+    """Set state and record timestamp for timeout tracking."""
+    context.user_data["state"] = state
+    context.user_data["state_set_at"] = datetime.datetime.now(datetime.timezone.utc).timestamp()
 
 def sync_user_info(user):
     """تحديث اسم المستخدم تلقائياً عند أي تفاعل.
@@ -474,6 +586,129 @@ def is_approved(telegram_id):
     return user is not None and user["role"] in ("admin", "customer")
 
 
+# ═══════════════════════════════════════════════════════════
+#  INCOMING ORDERS (طلبات التوريد)
+# ═══════════════════════════════════════════════════════════
+
+def create_incoming_order(requester_id, product_name, quantity, photo_file_id=None):
+    """إنشاء طلب توريد جديد من صاحب المحل."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""\n                INSERT INTO incoming_orders (requester_id, product_name, quantity, photo_file_id)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id, requester_id, product_name, quantity, status, created_at, photo_file_id
+                """, (requester_id, product_name, quantity, photo_file_id))
+            order = cur.fetchone()
+        conn.commit()
+        return dict(order)
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+def get_pending_incoming_orders():
+    """جلب كل طلبات التوريد المعلّقة."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""\n                SELECT io.*, u.first_name, u.username, u.telegram_id
+                FROM incoming_orders io
+                LEFT JOIN users u ON u.id = io.requester_id
+                WHERE io.status = 'pending'
+                ORDER BY io.created_at ASC
+                """)
+            rows = cur.fetchall()
+        conn.commit()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+def get_user_pending_orders(user_db_id):
+    """جلب طلبات التوريد المعلّقة + قيد التجهيز لمستخدم محدد."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""\n                SELECT * FROM incoming_orders
+                WHERE requester_id = %s AND status IN ('pending', 'received')
+                ORDER BY created_at ASC
+                """, (user_db_id,))
+            rows = cur.fetchall()
+        conn.commit()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+def complete_incoming_order(order_id):
+    """تحديث طلب توريد إلى 'مكتمل' (من pending أو received)."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""\n                UPDATE incoming_orders
+                SET status = 'completed', completed_at = NOW()
+                WHERE id = %s AND status IN ('pending', 'received')
+                RETURNING *
+                """, (order_id,))
+            order = cur.fetchone()
+        conn.commit()
+        return dict(order) if order else None
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+def receive_incoming_order(order_id):
+    """تحديث طلب توريد إلى 'تم الاستلام' (جاري التجهيز)."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""\n                UPDATE incoming_orders
+                SET status = 'received'
+                WHERE id = %s AND status = 'pending'
+                RETURNING *
+                """, (order_id,))
+            order = cur.fetchone()
+        conn.commit()
+        return dict(order) if order else None
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+def complete_all_pending_orders():
+    """تحديث كل طلبات التوريد المعلّقة إلى 'مكتمل'."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""\n                UPDATE incoming_orders
+                SET status = 'completed', completed_at = NOW()
+                WHERE status = 'pending'
+                RETURNING *
+                """)
+            rows = cur.fetchall()
+        conn.commit()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
 def get_pending_users():
     conn = get_connection()
     try:
@@ -523,7 +758,7 @@ def reject_user(telegram_id):
 
 
 def db_export_backup():
-    """Export all data as a dict (products + transactions + users)."""
+    """Export ALL data as a dict for full backup/restore."""
     import datetime as _dt
     conn = get_connection()
     try:
@@ -532,15 +767,27 @@ def db_export_backup():
             products = [dict(r) for r in cur.fetchall()]
             cur.execute("SELECT * FROM transactions ORDER BY id")
             transactions = [dict(r) for r in cur.fetchall()]
-            cur.execute("SELECT id, telegram_id, username, role, active, created_at FROM users ORDER BY id")
+            cur.execute("SELECT id, telegram_id, username, role, active, can_extract, first_name, created_at FROM users ORDER BY id")
             users = [dict(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM invoices ORDER BY id")
+            invoices = [dict(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM invoice_items ORDER BY id")
+            invoice_items = [dict(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM extraction_requests ORDER BY id")
+            extraction_requests = [dict(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM incoming_orders ORDER BY id")
+            incoming_orders = [dict(r) for r in cur.fetchall()]
         conn.commit()
         return {
-            "version": 2,
-            "date": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "version": 4,
+            "date": _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=1))).isoformat(),
             "products": products,
             "transactions": transactions,
             "users": users,
+            "invoices": invoices,
+            "invoice_items": invoice_items,
+            "extraction_requests": extraction_requests,
+            "incoming_orders": incoming_orders,
         }
     except Exception as e:
         conn.rollback()
@@ -550,12 +797,30 @@ def db_export_backup():
 
 
 def db_import_backup(data):
-    """Restore data from a backup dict. Returns summary string."""
+    """Restore data from a backup dict. Returns summary string.
+
+    Handles all tables that reference users(id) with NOT NULL constraints:
+      - transactions.user_id NOT NULL
+      - extraction_requests.requester_id NOT NULL
+      - incoming_orders.requester_id NOT NULL
+      - invoices.admin_id NOT NULL
+    Must delete ALL dependent tables BEFORE deleting users.
+    Supports old backup versions (2,3) that lack some tables.
+    """
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            # ── DELETE in reverse dependency order to avoid NOT NULL violations ──
+            # Level 1: tables that reference invoices
+            cur.execute("DELETE FROM invoice_items")
+            # Level 2: tables that reference products AND/OR users
+            cur.execute("DELETE FROM invoices")
+            cur.execute("DELETE FROM extraction_requests")
+            cur.execute("DELETE FROM incoming_orders")
             cur.execute("DELETE FROM transactions")
+            # Level 3: tables with no user-dependent FK
             cur.execute("DELETE FROM products")
+            # Level 4: users (no remaining FKs point here)
             cur.execute("DELETE FROM users")
 
             # ── Import users with their ORIGINAL ids ──
@@ -565,6 +830,11 @@ def db_import_backup(data):
                     "INSERT INTO users (id, telegram_id, username, role, active, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
                     (u["id"], u["telegram_id"], u.get("username"), u.get("role", "customer"),
                      u.get("active", True), u.get("created_at")))
+                # Restore can_extract and first_name if present (version 4+)
+                if "can_extract" in u:
+                    cur.execute("UPDATE users SET can_extract = %s WHERE id = %s", (u["can_extract"], u["id"]))
+                if "first_name" in u and u["first_name"] is not None:
+                    cur.execute("UPDATE users SET first_name = %s WHERE id = %s", (u["first_name"], u["id"]))
                 user_count += 1
             if user_count > 0:
                 max_uid = max(u["id"] for u in data.get("users", []))
@@ -574,9 +844,9 @@ def db_import_backup(data):
             prod_count = 0
             for p in data.get("products", []):
                 cur.execute(
-                    "INSERT INTO products (id, name, quantity, location, minimum_stock, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
+                    "INSERT INTO products (id, name, quantity, location, minimum_stock, created_at, selling_price) VALUES (%s, %s, %s, %s, %s, %s, %s)",
                     (p["id"], p["name"], p["quantity"], p.get("location", ""),
-                     p.get("minimum_stock", 5), p.get("created_at")))
+                     p.get("minimum_stock", 5), p.get("created_at"), p.get("selling_price", 0)))
                 prod_count += 1
             if prod_count > 0:
                 max_pid = max(p["id"] for p in data.get("products", []))
@@ -586,18 +856,77 @@ def db_import_backup(data):
             tx_count = 0
             for t in data.get("transactions", []):
                 cur.execute(
-                    "INSERT INTO transactions (id, product_id, type, quantity, user_id, date) VALUES (%s, %s, %s, %s, %s, %s)",
-                    (t["id"], t["product_id"], t["type"], t["quantity"], t.get("user_id"), t.get("date")))
+                    "INSERT INTO transactions (id, product_id, type, quantity, user_id, date, reason) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (t["id"], t["product_id"], t["type"], t["quantity"], t.get("user_id"), t.get("date"), t.get("reason")))
                 tx_count += 1
             if tx_count > 0:
                 max_tid = max(t["id"] for t in data.get("transactions", []))
                 cur.execute("SELECT setval('transactions_id_seq', %s)", (max_tid,))
 
+            # ── Import invoices (users already exist with correct ids) ──
+            inv_count = 0
+            for inv in data.get("invoices", []):
+                cur.execute(
+                    "INSERT INTO invoices (id, customer_name, worker_id, admin_id, total_amount, status, created_at, approved_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    (inv["id"], inv["customer_name"], inv.get("worker_id"), inv.get("admin_id"),
+                     inv.get("total_amount", 0), inv.get("status", "approved"),
+                     inv.get("created_at"), inv.get("approved_at")))
+                inv_count += 1
+            if inv_count > 0:
+                max_iid = max(inv["id"] for inv in data.get("invoices", []))
+                cur.execute("SELECT setval('invoices_id_seq', %s)", (max_iid,))
+
+            # ── Import invoice_items (invoices already exist with correct ids) ──
+            ii_count = 0
+            for ii in data.get("invoice_items", []):
+                cur.execute(
+                    "INSERT INTO invoice_items (id, invoice_id, product_id, product_name, quantity, unit_price, subtotal) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (ii["id"], ii["invoice_id"], ii.get("product_id"), ii["product_name"],
+                     ii["quantity"], ii.get("unit_price", 0), ii.get("subtotal", 0)))
+                ii_count += 1
+            if ii_count > 0:
+                max_iiid = max(ii["id"] for ii in data.get("invoice_items", []))
+                cur.execute("SELECT setval('invoice_items_id_seq', %s)", (max_iiid,))
+
+            # ── Import extraction_requests (version 4+) ──
+            er_count = 0
+            for er in data.get("extraction_requests", []):
+                cur.execute(
+                    "INSERT INTO extraction_requests (id, product_id, quantity, requester_id, status, created_at, processed_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (er["id"], er["product_id"], er["quantity"], er.get("requester_id"),
+                     er.get("status", "pending"), er.get("created_at"), er.get("processed_at")))
+                er_count += 1
+            if er_count > 0:
+                max_erid = max(er["id"] for er in data.get("extraction_requests", []))
+                cur.execute("SELECT setval('extraction_requests_id_seq', %s)", (max_erid,))
+
+            # ── Import incoming_orders (version 4+) ──
+            io_count = 0
+            for io in data.get("incoming_orders", []):
+                cur.execute(
+                    "INSERT INTO incoming_orders (id, requester_id, product_name, quantity, status, photo_file_id, created_at, completed_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    (io["id"], io.get("requester_id"), io["product_name"], io["quantity"],
+                     io.get("status", "pending"), io.get("photo_file_id"),
+                     io.get("created_at"), io.get("completed_at")))
+                io_count += 1
+            if io_count > 0:
+                max_ioid = max(io["id"] for io in data.get("incoming_orders", []))
+                cur.execute("SELECT setval('incoming_orders_id_seq', %s)", (max_ioid,))
+
         conn.commit()
-        return ("✅ تم استيراد البيانات:\n"
+        summary = ("✅ تم استيراد البيانات:\n"
             "  المستخدمين: " + str(user_count) + "\n"
             "  السلع: " + str(prod_count) + "\n"
             "  العمليات: " + str(tx_count))
+        if inv_count > 0:
+            summary += "\n  الفواتير: " + str(inv_count)
+        if ii_count > 0:
+            summary += "\n  عناصر الفواتير: " + str(ii_count)
+        if er_count > 0:
+            summary += "\n  طلبات الاستخراج: " + str(er_count)
+        if io_count > 0:
+            summary += "\n  طلبات التوريد: " + str(io_count)
+        return summary
     except Exception as e:
         conn.rollback()
         raise
@@ -609,16 +938,33 @@ def db_import_backup(data):
 # ═══════════════════════════════════════════════════════════
 
 def db_add_product(name, quantity=0, location="", minimum_stock=5):
+    """Add a new product. Returns (product_dict, is_new)."""
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("اسم المنتج فارغ.")
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("""\n                INSERT INTO products (name, quantity, location, minimum_stock)
+            cur.execute("""
+                INSERT INTO products (name, quantity, location, minimum_stock)
                 VALUES (%s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
                 RETURNING id, name, quantity, location, minimum_stock, created_at
-            """, (name.strip(), quantity, location.strip(), minimum_stock))
+            """, (clean_name, quantity, location.strip(), minimum_stock))
             product = cur.fetchone()
-        conn.commit()
-        return dict(product)
+            if product:
+                conn.commit()
+                return dict(product), True
+            # Product already exists — try to find and update
+            cur.execute("SELECT * FROM products WHERE name = %s LIMIT 1", (clean_name,))
+            existing = cur.fetchone()
+            if existing:
+                cur.execute("UPDATE products SET quantity = quantity + %s WHERE id = %s RETURNING *", (quantity, existing["id"]))
+                updated = cur.fetchone()
+                conn.commit()
+                return dict(updated), False
+            conn.commit()
+            raise ValueError("Could not add or find product: " + clean_name)
     except Exception as e:
         conn.rollback()
         raise
@@ -689,12 +1035,31 @@ def _fuzzy_score(name, query_tokens):
 
 
 def search_products(query):
-    """Smart search: fuzzy matching with typo tolerance, normalized text,
-    slash/x interchangeability, and accent handling."""
+    """Smart search: ILIKE fast path, then fuzzy matching with typo tolerance.
+    Normalized text, slash/x interchangeability, and accent handling."""
+    if not query or not query.strip():
+        return []
+    # ── FAST PATH: ILIKE exact/partial match in database (no full scan) ──
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            # Fetch all products (fuzzy matching needs full scan)
+            cur.execute(
+                "SELECT * FROM products WHERE name ILIKE %s ORDER BY id",
+                ("%" + query.strip() + "%",),
+            )
+            ilike_rows = cur.fetchall()
+        conn.commit()
+        ilike_results = [dict(r) for r in ilike_rows]
+        if ilike_results:
+            return ilike_results
+    except Exception as e:
+        conn.rollback()
+        logging.warning("[SEARCH] ILIKE fast path failed: " + str(e))
+    finally:
+        release_connection(conn)
+    # ── SLOW PATH: Fuzzy matching (full scan, typo tolerance) ──
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("SELECT * FROM products ORDER BY id")
             all_rows = cur.fetchall()
         conn.commit()
@@ -704,8 +1069,6 @@ def search_products(query):
         raise
     finally:
         release_connection(conn)
-    if not query or not query.strip():
-        return []
     query_tokens = _normalize_text(query).split()
     if not query_tokens:
         return []
@@ -717,17 +1080,7 @@ def search_products(query):
             scored.append((s, p))
     # Sort by score descending, then by id ascending
     scored.sort(key=lambda x: (-x[0], x[1]["id"]))
-    # Determine the best score to filter low-quality matches
-    if scored:
-        best_score = scored[0][0]
-        # Keep results that are at least 50% of the best score (minimum 15)
-        threshold = max(15, best_score * 0.5)
-        scored = [(s, p) for s, p in scored if s >= threshold]
-    # If the query is very short (1-2 chars), only return very good matches
-    if len(query.strip()) <= 2:
-        scored = [(s, p) for s, p in scored if s >= 30]
-    # Limit to top 50 results max
-    scored = scored[:50]
+    # Return all matched results (no limit)
     return [p for s, p in scored]
 
 
@@ -818,6 +1171,28 @@ def db_delete_product(product_id):
         release_connection(conn)
 
 
+def db_bulk_delete_products(id_list):
+    """Delete multiple products by IDs. Returns (deleted_count, not_found_ids)."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            deleted_count = 0
+            not_found = []
+            for pid in id_list:
+                cur.execute("DELETE FROM products WHERE id = %s RETURNING id", (pid,))
+                if cur.fetchone():
+                    deleted_count += 1
+                else:
+                    not_found.append(pid)
+        conn.commit()
+        return deleted_count, not_found
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
 def get_low_stock_products():
     conn = get_connection()
     try:
@@ -852,7 +1227,7 @@ def get_all_products():
 #  TRANSACTION FUNCTIONS
 # ═══════════════════════════════════════════════════════════
 
-def log_transaction(product_id, transaction_type, quantity, user_id):
+def log_transaction(product_id, transaction_type, quantity, user_id, reason=None):
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -918,6 +1293,44 @@ def get_product_transactions(product_id, limit=15):
     finally:
         release_connection(conn)
 
+
+async def _send_product_list(update, products, context, state_key="id_map"):
+    """Send product list with sequential numbering (#1, #2...) and store ID mapping."""
+    id_map = {}
+    lines = ["\U0001f4e6 قائمة السلع" + chr(10)]
+    for idx, p in enumerate(products, 1):
+        id_map[str(idx)] = p["id"]
+        lines.append("  #" + str(idx) + " " + p["name"])
+    context.user_data[state_key] = id_map
+    full = chr(10).join(lines)
+    if len(full) <= 4096:
+        await update.message.reply_text(full)
+    else:
+        chunks = []
+        cur_chunk = []
+        cur_len = 0
+        for ln in lines:
+            if cur_len + len(ln) + 1 > 4000 and cur_chunk:
+                chunks.append(chr(10).join(cur_chunk))
+                cur_chunk = []
+                cur_len = 0
+            cur_chunk.append(ln)
+            cur_len += len(ln) + 1
+        if cur_chunk:
+            chunks.append(chr(10).join(cur_chunk))
+        for chunk in chunks:
+            await update.message.reply_text(chunk)
+
+
+def _resolve_product_id(context, display_num, state_key="id_map"):
+    """Convert sequential display number to real DB ID."""
+    id_map = context.user_data.get(state_key, {})
+    real_id = id_map.get(str(display_num))
+    if real_id is None:
+        raise ValueError("رقم السلعة غير موجود: " + str(display_num))
+    return real_id
+
+
 # ═══════════════════════════════════════════════════════════
 #  CONSTANTS
 # ═══════════════════════════════════════════════════════════
@@ -938,6 +1351,12 @@ STATE_ADD_NAME_MOTIF = "waiting_add_name_motif"
 STATE_ADD_NAME_12060 = "waiting_add_name_12060"
 STATE_ADD_NAME_PLANTE = "waiting_add_name_plante"
 STATE_ALERT_MSG = "waiting_alert_msg"
+STATE_INVOICE_CUSTOMER = "waiting_invoice_customer"
+STATE_INVOICE_PRODUCT = "waiting_invoice_product"
+STATE_INVOICE_QTY = "waiting_invoice_qty"
+STATE_INVOICE_PRICE = "waiting_invoice_price_m2"
+STATE_INVOICE_AREA = "waiting_invoice_area"
+STATE_INVOICE_REVIEW = "waiting_invoice_review"
 
 BTN_ADD = "\U0001f4e6 \u0625\u0636\u0627\u0641\u0629 \u0633\u0644\u0639\u0629"
 BTN_SEARCH = "\U0001f50d \u0628\u062d\u062b"
@@ -949,9 +1368,11 @@ BTN_CANCEL = "\u274c \u0625\u0644\u063a\u0627\u0621"
 BTN_USERS = "⚙️ المستخدمين"
 BTN_BACKUP = "💾 نسخ احتياطي"
 BTN_ALERT = "🔔 تنبيه"
+BTN_UPDATE = "📢 إشعار تحديث"
 BTN_LOW_STOCK = "📊 المخزون المنخفض"
 BTN_MOVEMENTS = "📋 الحركة"
-
+BTN_INCOMING = "🚚 طلبات التوريد"
+BTN_INVOICE = "🧾 إنشاء فاتورة"
 # Customer buttons
 BTN_CUST_ALERT = "🔔 تنبيه المخزون"
 BTN_CUST_ADD = "➕ إضافة"
@@ -959,6 +1380,8 @@ BTN_CUST_REMOVE = "➖ إخراج"
 BTN_CUST_SEARCH = "🔍 بحث"
 BTN_CUST_MOVEMENTS = "📋 الحركة"
 BTN_CUST_CANCEL = "❌ إلغاء"
+BTN_CUST_ORDER = "📦 طلب توريد"
+BTN_CUST_MY_ORDERS = "📋 طلباتي"
 
 
 # ═══════════════════════════════════════════════════════════
@@ -988,95 +1411,114 @@ def format_product_customer(product):
         return "\U0001f4e6 " + product["name"] + "\n\U0001f534 \u063a\u064a\u0631 \u0645\u062a\u0648\u0641\u0631 \u062d\u0627\u0644\u064a\u0627\u064b"
 
 
-async def _broadcast_to_all_users(bot, text):
-    """Send a message to all approved users (admin + customer)."""
+async def _broadcast_update_notification(update, context):
+    """إرسال إشعار آخر تحديث تلقائياً بدون كتابة من المدير."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT description FROM bot_updates ORDER BY id DESC LIMIT 1")
+            row = cur.fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        row = None
+    finally:
+        release_connection(conn)
+
+    if not row:
+        await update.message.reply_text(
+            "📭 لا يوجد تحديثات مسجلة.",
+            reply_markup=get_admin_keyboard(),
+        )
+        return
+
+    update_desc = row["description"]
+
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT telegram_id FROM users WHERE role IN ('admin', 'customer')")
+            user_rows = cur.fetchall()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        user_rows = []
+    finally:
+        release_connection(conn)
+
+    if not user_rows:
+        await update.message.reply_text(
+            "📭 لا يوجد مستخدمين مفعلين.",
+            reply_markup=get_admin_keyboard(),
+        )
+        return
+
+    broadcast_text = (
+        "🆕 <b>تحديث جديد!</b>\n\n"
+        + update_desc + "\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "👉 اضغط الزر أدناه لتحديث الواجهة\n"
+        "⚡ تم التطوير بواسطة <a href=\"tg://resolve?screen=YOUSSEF_D1\">@YOUSSEF_D1</a>"
+    )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 تحديث الواجهة", callback_data="go_start")]
+    ])
+    sent = 0
+    for r in user_rows:
+        uid = r[0]
+        try:
+            await context.bot.send_message(
+                chat_id=uid, text=broadcast_text,
+                reply_markup=keyboard,
+                parse_mode=ParseMode.HTML,
+            )
+            sent += 1
+        except Exception:
+            pass
+
+    await update.message.reply_text(
+        "✅ تم إرسال إشعار التحديث إلى <b>" + str(sent) + "</b> مستخدم.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=get_admin_keyboard(),
+    )
+    logging.info("[UPDATE] Auto-broadcast sent to " + str(sent) + " users")
+
+
+async def _broadcast_to_all_users(bot, message):
+    """Send a message to ALL active users (admin + customer)."""
     try:
         conn = get_connection()
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT telegram_id FROM users WHERE role IN ('admin', 'customer')")
+                cur.execute("SELECT telegram_id FROM users WHERE role IN ('admin', 'customer') AND active = TRUE")
                 rows = cur.fetchall()
             conn.commit()
         except Exception:
             conn.rollback()
-            raise
+            rows = []
         finally:
             release_connection(conn)
-        for row in rows:
-            uid = row[0]
+        for r in rows:
             try:
-                await bot.send_message(chat_id=uid, text=text)
-            except Exception as e:
-                logging.warning("[BROADCAST] Failed for " + str(uid) + ": " + str(e))
+                await bot.send_message(chat_id=r[0], text=message)
+            except Exception:
+                pass
     except Exception as e:
-        logging.warning("[BROADCAST] Error: " + str(e))
+        logging.warning("[BROADCAST] Failed: " + str(e))
 
 
-async def _broadcast_add_notification(bot, product, qty, actor_user, reason="truck"):
-    """Broadcast an automatic notification when stock is added.
-    reason: 'truck' for truck delivery, 'return' for customer return.
-    Sends to all users EXCEPT the person who added the stock."""
-    name = product["name"]
-    unit_ar = _get_unit_ar(name)
-    new_qty = product["quantity"]
-
-    # Build actor info
-    if actor_user:
-        actor_name = actor_user.get("username") or "مجهول"
-        actor_link = "<a href=\"tg://user?id=" + str(actor_user["telegram_id"]) + "\">" + actor_name + "</a>"
+async def _broadcast_add_notification(bot, product, qty, actor, reason="truck"):
+    """Broadcast add-notification to all users with reason (truck arrival or customer return)."""
+    pname = product.get("name", "") if isinstance(product, dict) else str(product)
+    if reason == "truck":
+        msg = ("🚚 وصول بضاعة جديدة!" + chr(10) + chr(10)
+               + "📦 " + pname + chr(10)
+               + "➕ الكمية: " + str(qty))
     else:
-        actor_link = "النظام"
-
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M")
-
-    if reason == "return":
-        msg = ("↩️ إرجاع سلعة من زبون"
-            + chr(10) + chr(10)
-            + "📦 " + name
-            + chr(10)
-            + "➕ الكمية المرجوعة: " + str(qty) + " " + unit_ar
-            + chr(10)
-            + "📊 المخزون الحالي: " + str(new_qty) + " " + unit_ar
-            + chr(10)
-            + "👤 بواسطة: " + actor_link
-            + chr(10)
-            + "🕐 " + now)
-    else:
-        msg = ("🚚 وصول بضاعة جديدة من الشاحنة"
-            + chr(10) + chr(10)
-            + "📦 " + name
-            + chr(10)
-            + "➕ الكمية المضافة: " + str(qty) + " " + unit_ar
-            + chr(10)
-            + "📊 المخزون الحالي: " + str(new_qty) + " " + unit_ar
-            + chr(10)
-            + "👤 بواسطة: " + actor_link
-            + chr(10)
-            + "🕐 " + now)
-
-    try:
-        conn = get_connection()
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT telegram_id FROM users WHERE role IN ('admin', 'customer')")
-                rows = cur.fetchall()
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            release_connection(conn)
-        for row in rows:
-            uid = row[0]
-            # Don't notify the person who added the stock
-            if actor_user and uid == actor_user["telegram_id"]:
-                continue
-            try:
-                await bot.send_message(chat_id=uid, text=msg, parse_mode=ParseMode.HTML)
-            except Exception as e:
-                logging.warning("[ADD-NOTIFY] Failed for " + str(uid) + ": " + str(e))
-    except Exception as e:
-        logging.warning("[ADD-NOTIFY] Error: " + str(e))
+        msg = ("↩️ إرجاع سلعة من زبون" + chr(10) + chr(10)
+               + "📦 " + pname + chr(10)
+               + "➕ الكمية: " + str(qty))
+    await _broadcast_to_all_users(bot, msg)
 
 
 async def send_low_stock_alerts(bot):
@@ -1329,7 +1771,7 @@ async def _weekly_report_loop(bot):
     """Send weekly report every Sunday at 23:00 Algeria time (22:00 UTC)."""
     last_report = ""
     while True:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
         # Sunday = weekday 6, send at 22:00 UTC = 23:00 Algeria
         today = now.strftime("%Y-%m-%d")
         is_sunday = now.weekday() == 6
@@ -1344,14 +1786,37 @@ async def _weekly_report_loop(bot):
 
 
 def get_admin_keyboard():
+    """لوحة المفاتيح الديناميكية - تعرض عدادات الطلبات والمستخدمين المعلّقين."""
+    # عداد طلبات التوريد المعلّقة
+    incoming_count = 0
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM incoming_orders WHERE status = 'pending'")
+            incoming_count = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM incoming_orders WHERE status = 'received'")
+            incoming_count += cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM users WHERE role = 'pending'")
+            pending_users_count = cur.fetchone()[0]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        pending_users_count = 0
+    finally:
+        release_connection(conn)
+
+    # نص الأزرار مع العدادات
+    users_btn = ("⚙️ المستخدمين (" + str(pending_users_count) + ")") if pending_users_count > 0 else BTN_USERS
+    incoming_btn = ("🚚 طلبات التوريد (" + str(incoming_count) + ")") if incoming_count > 0 else BTN_INCOMING
+
     return ReplyKeyboardMarkup(
         [
             [BTN_ADD, BTN_SEARCH],
             [BTN_ADD_QTY, BTN_REMOVE_QTY],
             [BTN_EDIT, BTN_DELETE],
-            [BTN_USERS, BTN_BACKUP, BTN_ALERT],
-            [BTN_LOW_STOCK, BTN_MOVEMENTS],
-            [BTN_CANCEL],
+            [users_btn, BTN_BACKUP, BTN_ALERT],
+            [BTN_LOW_STOCK, BTN_MOVEMENTS, incoming_btn],
+            [BTN_INVOICE, BTN_UPDATE, BTN_CANCEL],
         ],
         resize_keyboard=True,
     )
@@ -1367,9 +1832,10 @@ def get_input_keyboard():
 def get_customer_keyboard():
     return ReplyKeyboardMarkup(
         [
+            [BTN_CUST_SEARCH, BTN_CUST_REMOVE, BTN_CUST_ADD],
+            [BTN_CUST_ORDER],
+            [BTN_CUST_MY_ORDERS],
             [BTN_CUST_ALERT],
-            [BTN_CUST_ADD, BTN_CUST_REMOVE],
-            [BTN_CUST_SEARCH],
             [BTN_CUST_MOVEMENTS],
             [BTN_CUST_CANCEL],
         ],
@@ -1407,7 +1873,7 @@ async def confirm_add_product(update, context, product_name, qty, is_motif=False
     """Step 3: Show summary with inline confirm button."""
     context.user_data["add_qty"] = qty
     context.user_data["add_is_motif"] = is_motif
-    context.user_data["state"] = "waiting_add_confirm"
+    _set_state(context, "waiting_add_confirm")
     unit = "pcs" if is_motif else "crt"
     text = (
         "\U0001f4cb \u062a\u0623\u0643\u064a\u062f \u0625\u0636\u0627\u0641\u0629 \u0633\u0644\u0639\u0629:\n\n"
@@ -1490,7 +1956,7 @@ async def callback_add_handler(update, context):
         qty = user_data.get("add_qty", 0)
         telegram_id = query.from_user.id
         try:
-            product = db_add_product(name=name, quantity=qty)
+            product, _ = db_add_product(name=name, quantity=qty)
             msg = "\u2705 \u062a\u0645\u062a \u0625\u0636\u0627\u0641\u0629 \u0627\u0644\u0633\u0644\u0639\u0629 \u0628\u0646\u062c\u0627\u062d!\n\n" + format_product_admin(product)
             await query.edit_message_text(msg)
             await context.bot.send_message(chat_id=query.message.chat_id, text="\u2714\ufe0f", reply_markup=get_admin_keyboard())
@@ -1567,6 +2033,11 @@ async def process_edit_product(update, context, text, telegram_id):
         await update.message.reply_text(err_msg, reply_markup=get_input_keyboard())
         return
     product_id = int(parts[0])
+    try:
+        product_id = _resolve_product_id(context, product_id, "edit_id_map")
+    except ValueError as e:
+        await update.message.reply_text("❌ " + str(e), reply_markup=get_input_keyboard())
+        return
     new_name = parts[1]
     if not new_name:
         await update.message.reply_text("❌ أرسل الاسم الجديد.", reply_markup=get_input_keyboard())
@@ -1583,23 +2054,63 @@ async def process_edit_product(update, context, text, telegram_id):
     context.user_data.clear()
 
 async def process_delete_product(update, context, text, telegram_id):
+    """Process delete: supports single (5) or bulk (5, 10, 15) or range (360-362)."""
     text = text.strip()
-    if not text.isdigit():
+    if not text:
         await update.message.reply_text(
-            "\u274c \u0623\u0631\u0633\u0644 \u0631\u0642\u0645 \u0627\u0644\u0633\u0644\u0639\u0629 \u0641\u0642\u0637.\n\u0645\u062b\u0627\u0644: 5",
+            "❌ أرسل رقم السلعة.\nمثال: 5 أو 5, 10, 15 أو 360-362",
             reply_markup=get_input_keyboard(),
         )
         return
-    product_id = int(text)
-    try:
-        deleted = db_delete_product(product_id)
-        if deleted:
-            await update.message.reply_text("\u2705 \u062a\u0645 \u062d\u0630\u0641 \u0627\u0644\u0633\u0644\u0639\u0629 \u0628\u0646\u062c\u0627\u062d.", reply_markup=get_admin_keyboard())
+
+    # Parse display numbers from input
+    display_nums = set()
+    import re as _re
+    range_match = _re.findall(r"(\d+)\s*-\s*(\d+)", text)
+    for start_s, end_s in range_match:
+        for i in range(int(start_s), int(end_s) + 1):
+            display_nums.add(i)
+    comma_parts = _re.split(r"[,\s]+", text)
+    for part in comma_parts:
+        part = part.strip()
+        if part.isdigit():
+            display_nums.add(int(part))
+
+    if not display_nums:
+        await update.message.reply_text(
+            "❌ أرسل رقم صحيح.\nمثال: 5 أو 5, 10, 15 أو 360-362",
+            reply_markup=get_input_keyboard(),
+        )
+        return
+
+    # Resolve display numbers to real DB IDs
+    delete_map = context.user_data.get("delete_id_map", {})
+    to_delete = []
+    not_found = []
+    for dn in sorted(display_nums):
+        real_id = delete_map.get(str(dn))
+        if real_id:
+            to_delete.append(real_id)
         else:
-            await update.message.reply_text("\u274c \u0644\u0645 \u064a\u062a\u0645 \u0627\u0644\u0639\u062b\u0648\u0631 \u0639\u0644\u0649 \u0627\u0644\u0633\u0644\u0639\u0629.", reply_markup=get_input_keyboard())
-    except Exception as e:
-        await update.message.reply_text("\u274c \u062d\u062f\u062b \u062e\u0637\u0623: " + str(e), reply_markup=get_input_keyboard())
+            not_found.append(dn)
+
+    if not to_delete:
+        msg = "❌ لا توجد سلع بهذه الأرقام."
+        if not_found:
+            msg += "\nأرقام غير موجودة: " + ", ".join(str(x) for x in not_found)
+        await update.message.reply_text(msg, reply_markup=get_input_keyboard())
+        return
+
+    # Delete all
+    deleted_count, _ = db_bulk_delete_products(to_delete)
+    if len(to_delete) == 1:
+        msg = "✅ تم حذف سلعة واحدة بنجاح."
+    else:
+        msg = "✅ تم حذف " + str(deleted_count) + " سلعة بنجاح."
+    await update.message.reply_text(msg, reply_markup=get_admin_keyboard())
     context.user_data.clear()
+
+
 
 
 async def process_search(update, context, text, admin_view=False):
@@ -1675,6 +2186,22 @@ def _is_pcs_product(name):
     return (n.startswith("motif") or n.startswith("plante")
             or n.startswith("120/60") or n.startswith("120x60")
             or n.startswith("120×60"))
+
+
+def _invoice_product_type(name):
+    """Detect invoice product type from name. Returns:
+       'm2'    -> sold by m² with box area (باقي السلع)
+       'pcs'   -> sold by piece with unit price (motif, 120/60)
+       'plant' -> sold by linear meter with length choice (plante)
+    """
+    if not name or not isinstance(name, str):
+        return "m2"
+    n = name.strip().lower()
+    if n.startswith("motif") or n.startswith("120/60") or n.startswith("120x60") or n.startswith("120×60"):
+        return "pcs"
+    if n.startswith("plante"):
+        return "plant"
+    return "m2"
 
 
 def _get_unit_code(product_name):
@@ -1762,46 +2289,137 @@ def _fetch_today_movements():
         release_connection(conn)
 
 
-async def _show_all_movements(update, context, admin_view=True):
-    """Show ALL movements for today - visible to ALL users. Called from keyboard button."""
+
+
+def _fetch_movements_by_date(target_date):
+    """Fetch movements for a specific date from DB."""
+    conn = get_connection()
     try:
-        rows = _fetch_today_movements()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT t.type AS tx_type, t.quantity, t.date, p.name AS product_name, "
+                "u.username AS user_name, u.telegram_id AS user_tid "
+                "FROM transactions t "
+                "JOIN products p ON p.id = t.product_id "
+                "LEFT JOIN users u ON u.id = t.user_id "
+                "WHERE t.date >= %s AND t.date < %s "
+                "ORDER BY t.date DESC",
+                (target_date, target_date + datetime.timedelta(days=1)))
+            col_names = [desc[0] for desc in cur.description]
+            rows = [dict(zip(col_names, row)) for row in cur.fetchall()]
+        conn.commit()
+        return rows
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+async def _show_all_movements(update, context, admin_view=True):
+    """Show date picker for last 7 days - user picks a date to see movements."""
+    try:
+        today = datetime.date.today()
+        buttons = []
+        weekday_ar = {
+            0: "الاثنين", 1: "الثلاثاء", 2: "الأربعاء",
+            3: "الخميس", 4: "الجمعة", 5: "السبت", 6: "الأحد"
+        }
+        for d in range(6, -1, -1):
+            day = today - datetime.timedelta(days=d)
+            day_str = day.strftime("%Y-%m-%d")
+            wd = day.weekday()
+            if d == 0:
+                label = "📅 " + weekday_ar.get(wd, "") + " " + day.strftime("%d/%m") + " (اليوم)"
+            else:
+                label = "📅 " + weekday_ar.get(wd, "") + " " + day.strftime("%d/%m")
+            buttons.append([InlineKeyboardButton(label, callback_data="movd_" + day_str)])
+
+        text = "📋 اختار التاريخ لعرض الحركة:"
+        markup = InlineKeyboardMarkup(buttons)
+        await update.message.reply_text(text, reply_markup=markup)
+    except Exception as e:
+        logging.error("[MOVEMENTS_DATE] Error: " + str(e))
         kb = get_admin_keyboard() if admin_view else get_customer_keyboard()
+        await update.message.reply_text("❌ حدث خطأ في عرض الحركات.", reply_markup=kb)
+
+
+async def callback_mov_date_handler(update, context):
+    """Handle date selection from movements date picker."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data  # "movd_2025-01-15"
+
+    # Back button
+    if data == "movd_back":
+        today = datetime.date.today()
+        buttons = []
+        weekday_ar = {
+            0: "الاثنين", 1: "الثلاثاء", 2: "الأربعاء",
+            3: "الخميس", 4: "الجمعة", 5: "السبت", 6: "الأحد"
+        }
+        for d in range(6, -1, -1):
+            day = today - datetime.timedelta(days=d)
+            day_str = day.strftime("%Y-%m-%d")
+            wd = day.weekday()
+            if d == 0:
+                label = "📅 " + weekday_ar.get(wd, "") + " " + day.strftime("%d/%m") + " (اليوم)"
+            else:
+                label = "📅 " + weekday_ar.get(wd, "") + " " + day.strftime("%d/%m")
+            buttons.append([InlineKeyboardButton(label, callback_data="movd_" + day_str)])
+        await query.edit_message_text(
+            "📋 اختار التاريخ لعرض الحركة:",
+            reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
+    date_str = data.replace("movd_", "")
+    try:
+        target_date = datetime.date.fromisoformat(date_str)
+    except ValueError:
+        await query.edit_message_text("❌ تاريخ غير صالح.")
+        return
+
+    try:
+        rows = _fetch_movements_by_date(target_date)
+        weekday_ar = {
+            0: "الاثنين", 1: "الثلاثاء", 2: "الأربعاء",
+            3: "الخميس", 4: "الجمعة", 5: "السبت", 6: "الأحد"
+        }
+        wd = target_date.weekday()
+        date_display = weekday_ar.get(wd, "") + " " + target_date.strftime("%d/%m/%Y")
 
         if not rows:
-            await update.message.reply_text(
-                "📋 حركة اليوم: لا توجد عمليات حتى الآن.",
-                reply_markup=kb)
+            await query.edit_message_text(
+                "📋 حركة " + date_display + ":\n\nلا توجد عمليات في هذا اليوم.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 رجوع للتواريخ", callback_data="movd_back")]
+                ]))
             return
 
         text = _build_movements_text(rows)
-        if len(text) <= 4096:
-            await update.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
-        else:
-            chunks = []
-            current = []
-            cur_len = 0
-            for line in text.split(chr(10)):
-                line_len = len(line) + 1
-                if cur_len + line_len > 3900 and current:
-                    chunks.append(chr(10).join(current))
-                    current = []
-                    cur_len = 0
-                current.append(line)
-                cur_len += line_len
-            if current:
-                chunks.append(chr(10).join(current))
-            await update.message.reply_text(chunks[0], parse_mode=ParseMode.HTML)
-            for chunk in chunks[1:]:
-                await context.bot.send_message(chat_id=update.effective_chat.id, text=chunk, parse_mode=ParseMode.HTML)
-            await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text="📦 القائمة الرئيسية:", reply_markup=kb)
+        # Replace header to show date
+        header = "📋 حركة " + date_display + " (" + str(len(rows)) + "):"
+        body_lines = text.split("\n")[2:]  # skip old header and blank line
+        text = header + "\n" + "\n".join(body_lines)
 
+        back_button = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔙 رجوع للتواريخ", callback_data="movd_back")]
+        ])
+
+        if len(text) <= 4096:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=back_button)
+        else:
+            await query.edit_message_text(text[:3900], parse_mode=ParseMode.HTML, reply_markup=back_button)
+            remaining = text[3900:]
+            while remaining:
+                chunk = remaining[:4096]
+                remaining = remaining[4096:]
+                await context.bot.send_message(
+                    chat_id=query.effective_chat.id,
+                    text=chunk,
+                    parse_mode=ParseMode.HTML)
     except Exception as e:
-        logging.error("[ALL_MOVEMENTS] Error: " + str(e))
-        kb = get_admin_keyboard() if admin_view else get_customer_keyboard()
-        await update.message.reply_text("❌ حدث خطأ في عرض الحركات.", reply_markup=kb)
+        logging.error("[MOV_DATE_HANDLER] Error: " + str(e))
+        await query.edit_message_text("❌ حدث خطأ في عرض الحركات.")
 
 
 async def callback_product_select_handler(update, context):
@@ -1917,7 +2535,7 @@ async def callback_product_action_handler(update, context):
                 + "\u2796 \u0625\u062e\u0631\u0627\u062c " + unit_ar + "\n\n"
                 + "\u0623\u0631\u0633\u0644 \u0627\u0644\u0639\u062f\u062f (" + unit + "):")
         context.user_data["pact_action"] = "remove" if action == "rem" else action
-        context.user_data["state"] = "waiting_pact_qty"
+        _set_state(context, "waiting_pact_qty")
         await query.edit_message_text(text)
     except Exception as e:
         logging.error("[PACT] Error: " + str(e))
@@ -2060,6 +2678,66 @@ async def callback_approval_handler(update, context):
             await query.edit_message_text("⚠️ المستخدم غير موجود.")
 
 
+async def callback_promote_handler(update, context):
+    """ترقية مستخدم إلى مدير أو إزالة صلاحية الإدارة."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data  # "promote_123456" or "demote_123456"
+    parts = data.split("_", 1)
+    if len(parts) != 2:
+        return
+    action, tid_str = parts[0], parts[1]
+    if not tid_str.isdigit():
+        return
+    target_id = int(tid_str)
+
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            if action == "promote":
+                cur.execute("UPDATE users SET role = 'admin' WHERE telegram_id = %s AND role = 'customer' RETURNING *", (target_id,))
+                user = cur.fetchone()
+            elif action == "demote":
+                cur.execute("UPDATE users SET role = 'customer' WHERE telegram_id = %s AND role = 'admin' AND telegram_id NOT IN %s RETURNING *",
+                    (target_id, tuple(ADMIN_IDS)))
+                user = cur.fetchone()
+            else:
+                return
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        user = None
+    finally:
+        release_connection(conn)
+
+    if user:
+        user = dict(user)
+        name = user.get("first_name") or user.get("username") or str(user["telegram_id"])
+        if action == "promote":
+            await query.edit_message_text("👑 تم ترقية <b>" + name + "</b> إلى مدير!", parse_mode=ParseMode.HTML)
+            try:
+                await context.bot.send_message(
+                    chat_id=target_id,
+                    text="👑 تم ترقيتك إلى مدير!\nالآن يمكنك إدارة المخزون.",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        else:
+            await query.edit_message_text("👤 تم إزالة صلاحية الإدارة من <b>" + name + "</b>.", parse_mode=ParseMode.HTML)
+            try:
+                await context.bot.send_message(
+                    chat_id=target_id,
+                    text="👤 تم إزالة صلاحية الإدارة من حسابك.",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        logging.info("[USERS] " + action + " user " + str(target_id))
+    else:
+        await query.edit_message_text("⚠️ لم يتم تطبيق التغيير.")
+
+
 # ── Backup Command ─────────────────────────────────────
 
 async def backup_command(update, context):
@@ -2074,14 +2752,21 @@ async def backup_command(update, context):
         _last_backup_data = backup
         json_str = json.dumps(backup, ensure_ascii=False, indent=2, default=str)
         file_bytes = json_str.encode("utf-8")
-        now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M")
+        now_str = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1))).strftime("%Y-%m-%d_%H-%M")
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🔄 استيراد هذه النسخة", callback_data="restore_last")],
             [InlineKeyboardButton("✉️ استيراد من البريد", callback_data="restore_from_email")],
         ])
         await update.message.reply_document(
             document=InputFile(io.BytesIO(file_bytes), filename="backup_" + now_str + ".json"),
-            caption="💾 نسخة احتياطية كاملة\n" + "📄 السلع: " + str(len(backup["products"])) + "\n" + "📜 العمليات: " + str(len(backup["transactions"])) + "\n" + "👥 المستخدمين: " + str(len(backup["users"])) + "\n" + "💡 حفظ الملف. لإستيراد البيانات أرسله للبوت.",
+            caption=("💾 نسخة احتياطية كاملة\n"
+                + "📄 السلع: " + str(len(backup["products"]))
+                + "\n📜 العمليات: " + str(len(backup["transactions"]))
+                + "\n👥 المستخدمين: " + str(len(backup["users"]))
+                + "\n🧾 الفواتير: " + str(len(backup.get("invoices", [])))
+                + "\n🚚 طلبات التوريد: " + str(len(backup.get("incoming_orders", [])))
+                + "\n📤 طلبات الاستخراج: " + str(len(backup.get("extraction_requests", [])))
+                + "\n💡 حفظ الملف. لإستيراد البيانات أرسله للبوت."),
             reply_markup=keyboard,
         )
     except Exception as e:
@@ -2111,12 +2796,17 @@ async def handle_backup_document(update, context):
         ])
         prod_count = len(data.get("products", []))
         tx_count = len(data.get("transactions", []))
-        await update.message.reply_text(
+        inv_count = len(data.get("invoices", []))
+        confirm_msg = (
             "⚠️ تأكيد استيراد البيانات:\n\n"
             "📦 السلع: " + str(prod_count) + "\n"
-            "📜 العمليات: " + str(tx_count) + "\n\n"
-
-            "\U0001f534 \u062a\u0646\u0628\u064a\u0647: \u0633\u064a\u062a\u0645 \u062d\u0630\u0641 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u062d\u0627\u0644\u064a\u0629 \u0648\u0627\u0633\u062a\u0628\u062f\u0627\u0644\u0647\u0627!",
+            "📜 العمليات: " + str(tx_count) + "\n"
+        )
+        if inv_count > 0:
+            confirm_msg += "🧾 الفواتير: " + str(inv_count) + "\n"
+        confirm_msg += "\n\U0001f534 \u062a\u0646\u0628\u064a\u0647: \u0633\u064a\u062a\u0645 \u062d\u0630\u0641 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u062d\u0627\u0644\u064a\u0629 \u0648\u0627\u0633\u062a\u0628\u062f\u0627\u0644\u0647\u0627!"
+        await update.message.reply_text(
+            confirm_msg,
             reply_markup=keyboard,
         )
     except Exception as e:
@@ -2220,14 +2910,21 @@ async def callback_add_notify_handler(update, context):
     product = pending["product"]
     qty = pending["qty"]
     actor = pending["user"]
-    # Broadcast the notification with the chosen reason
-    await _broadcast_add_notification(context.bot, product, qty, actor, reason=reason)
-    # Confirm to the user
-    if reason == "truck":
-        confirm = "🚚 تم إرسال تنبيه وصول بضاعة من الشاحنة للجميع ✅"
-    else:
-        confirm = "↩️ تم إرسال تنبيه إرجاع سلعة من زبون للجميع ✅"
-    await query.edit_message_text(confirm)
+    try:
+        # Broadcast the notification with the chosen reason
+        await _broadcast_add_notification(context.bot, product, qty, actor, reason=reason)
+        # Confirm to the user
+        if reason == "truck":
+            confirm = "🚚 تم إرسال تنبيه وصول بضاعة من الشاحنة للجميع ✅"
+        else:
+            confirm = "↩️ تم إرسال تنبيه إرجاع سلعة من زبون للجميع ✅"
+        await query.edit_message_text(confirm)
+    except Exception as e:
+        logging.error("[ADD_NOTIFY] Broadcast failed: " + str(e))
+        try:
+            await query.edit_message_text("❌ حدث خطأ في إرسال التنبيه.")
+        except Exception:
+            pass
     context.user_data.pop("pending_add_notify", None)
 
 
@@ -2302,11 +2999,36 @@ async def users_command(update, context):
         approved = []
     finally:
         release_connection(conn)
+
+    # أزرار الموافقة/الرفض للمعلّقين
+    buttons = []
+    if pending:
+        for u in pending:
+            name = u.get("first_name") or u.get("username") or str(u["telegram_id"])
+            date_str = u["created_at"].strftime("%m/%d %H:%M") if u.get("created_at") else ""
+            buttons.append([
+                InlineKeyboardButton("✅ " + name + " (" + date_str + ")", callback_data="approve_" + str(u["telegram_id"])),
+                InlineKeyboardButton("❌", callback_data="reject_" + str(u["telegram_id"])),
+            ])
+
+    # أزرار الترقية/الإزالة للمفعلين
+    promote_buttons = []
+    for u in approved:
+        name = (u.get("first_name") or u.get("username") or str(u["telegram_id"]))[:18]
+        if u["role"] == "customer":
+            promote_buttons.append([InlineKeyboardButton(
+                "👑 ترقية: " + name, callback_data="promote_" + str(u["telegram_id"])
+            )])
+        elif u["role"] == "admin" and u["telegram_id"] not in ADMIN_IDS:
+            promote_buttons.append([InlineKeyboardButton(
+                "👤 إزالة إدارة: " + name, callback_data="demote_" + str(u["telegram_id"])
+            )])
+
     msg_lines = ["⚙️ إدارة المستخدمين\n"]
     if pending:
         msg_lines.append("🔔 منتظرين الموافقة (" + str(len(pending)) + "):")
         for u in pending:
-            name = u.get("username") or str(u["telegram_id"])
+            name = u.get("first_name") or u.get("username") or str(u["telegram_id"])
             date_str = u["created_at"].strftime("%m/%d %H:%M")
             msg_lines.append("  • " + name + " (" + date_str + ")")
         msg_lines.append("")
@@ -2316,16 +3038,725 @@ async def users_command(update, context):
     msg_lines.append("✅ المستخدمون المفعلين (" + str(len(approved)) + "):")
     for u in approved:
         role_icon = "👑" if u["role"] == "admin" else "👤"
-        name = u.get("username") or str(u["telegram_id"])
+        name = u.get("first_name") or u.get("username") or str(u["telegram_id"])
         msg_lines.append("  " + role_icon + " " + name)
-    await update.message.reply_text("\n".join(msg_lines), reply_markup=get_admin_keyboard())
 
-async def handle_admin_message(update, context):
+    # أزرار الترقية أسفل الرسالة
+    if promote_buttons:
+        buttons.extend(promote_buttons)
+
+    markup = InlineKeyboardMarkup(buttons) if buttons else None
+    await update.message.reply_text("\n".join(msg_lines), reply_markup=markup)
+
+
+# ═══════════════════════════════════════════════════════════
+#  INVOICE SYSTEM FUNCTIONS
+# ═══════════════════════════════════════════════════════════
+
+async def _invoice_add_item(update, context, product_id, product_name, qty, unit_price, ptype, extra_info=None):
+    """Add item to invoice draft. ptype: 'm2', 'pcs', 'plant'."""
+    items = context.user_data.get("invoice_items", [])
+    item = {
+        "product_id": product_id,
+        "product_name": product_name,
+        "ptype": ptype,
+        "quantity": qty,
+        "unit_price": unit_price,
+    }
+    if ptype == "m2":
+        # qty_m2 is the user-requested area; subtotal = area × price/m²
+        item["qty_m2"] = extra_info.get("requested_area", qty) if extra_info else qty
+        item["box_area"] = extra_info.get("box_area", 1) if extra_info else 1
+        item["num_boxes"] = extra_info.get("num_boxes", qty) if extra_info else qty
+        item["subtotal"] = item["qty_m2"] * unit_price
+    elif ptype == "pcs":
+        item["subtotal"] = qty * unit_price
+    elif ptype == "plant":
+        import math
+        item["length_m"] = extra_info.get("length_m", 0.45) if extra_info else 0.45
+        item["qty_m"] = qty
+        item["num_pieces"] = math.ceil(qty / item["length_m"])
+        item["subtotal"] = qty * unit_price
+    items.append(item)
+    context.user_data["invoice_items"] = items
+    chat_id = update.effective_chat.id
+    total = sum(i["subtotal"] for i in items)
+    msg = "✅ تمت الإضافة (" + str(len(items)) + " عناصر)" + chr(10) + chr(10)
+    if ptype == "m2":
+        msg += "📦 " + product_name + " → " + str(round(item["qty_m2"], 2)) + " m² × " + _fmt_price(unit_price) + " = " + _fmt_price(item["subtotal"]) + " د.ج" + chr(10)
+    elif ptype == "pcs":
+        msg += "📦 " + product_name + " → " + str(qty) + " قطعة = " + _fmt_price(item["subtotal"]) + " د.ج" + chr(10)
+    elif ptype == "plant":
+        msg += "📦 " + product_name + " → " + str(qty) + " م.ط = " + str(item["num_pieces"]) + " قطعة (" + str(item["length_m"]) + " م) = " + _fmt_price(item["subtotal"]) + " د.ج" + chr(10)
+    msg += chr(10) + "💰 الإجمالي الحالي: " + _fmt_price(total) + " د.ج"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ إضافة منتج جديد", callback_data="invoice_add_new")],
+        [InlineKeyboardButton("📋 إنهاء الفاتورة", callback_data="invoice_review"),
+         InlineKeyboardButton("🗑 حذف آخر عنصر", callback_data="invoice_remove_last")],
+        [InlineKeyboardButton("❌ إلغاء الفاتورة", callback_data="invoice_cancel")],
+    ])
+    context.user_data["state"] = STATE_INVOICE_PRODUCT
+    await context.bot.send_message(chat_id=chat_id, text=msg, reply_markup=keyboard)
+
+
+def _fmt_price(val):
+    """Format price with Algerian convention (comma as decimal separator)."""
+    return "{:,.2f}".format(val).replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+async def _invoice_show_review(update_or_query, context, from_callback=False):
+    """Show invoice draft for approval."""
+    items = context.user_data.get("invoice_items", [])
+    customer = context.user_data.get("invoice_customer", "")
+    if not items:
+        if from_callback:
+            await update_or_query.edit_message_text("❌ لا توجد عناصر في الفاتورة.")
+        else:
+            await update_or_query.message.reply_text("❌ لا توجد عناصر.")
+        return
+    total = sum(i["subtotal"] for i in items)
+    now_str = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1))).strftime("%Y/%m/%d %H:%M")
+    msg = "🧾 مسودة فاتورة" + chr(10) + chr(10)
+    msg += "👤 الزبون: " + customer + chr(10)
+    msg += "📅 التاريخ: " + now_str + chr(10)
+    msg += "━" * 20 + chr(10)
+    for i, item in enumerate(items, 1):
+        msg += str(i) + ". " + item["product_name"] + chr(10)
+        pt = item.get("ptype", "m2")
+        if pt == "m2":
+            msg += "   📐 " + str(item.get("qty_m2", "")) + " m² → " + str(item["quantity"]) + " علبة" + chr(10)
+            msg += "   💰 " + _fmt_price(item["unit_price"]) + " د.ج/m² × " + str(round(item.get("qty_m2", 0), 2)) + " m² = " + _fmt_price(item["subtotal"]) + " د.ج" + chr(10)
+        elif pt == "pcs":
+            msg += "   📦 " + str(item["quantity"]) + " قطعة" + chr(10)
+            msg += "   💰 " + _fmt_price(item["unit_price"]) + " د.ج/قطعة × " + str(item["quantity"]) + " = " + _fmt_price(item["subtotal"]) + " د.ج" + chr(10)
+        elif pt == "plant":
+            msg += "   📏 " + str(item.get("qty_m", item["quantity"])) + " م.ط = " + str(item.get("num_pieces", "")) + " قطعة (" + str(item.get("length_m", "")) + " م)" + chr(10)
+            msg += "   💰 " + _fmt_price(item["unit_price"]) + " د.ج/م.ط × " + str(item.get("qty_m", item["quantity"])) + " = " + _fmt_price(item["subtotal"]) + " د.ج" + chr(10)
+    msg += "━" * 20 + chr(10)
+    msg += "💰 الإجمالي: " + _fmt_price(total) + " د.ج"
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ اعتماد الفاتورة والخصم", callback_data="invoice_approve"),
+            InlineKeyboardButton("❌ إلغاء وتعديل", callback_data="invoice_cancel"),
+        ],
+    ])
+    if from_callback:
+        await update_or_query.edit_message_text(msg, reply_markup=keyboard)
+    else:
+        await update_or_query.message.reply_text(msg, reply_markup=keyboard)
+
+
+async def _invoice_show_workers(update_or_query, context, from_callback=False):
+    """Show worker selection list after invoice approval."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, telegram_id, username, first_name FROM users "
+                "WHERE role IN ('admin', 'customer') AND active = TRUE "
+                "ORDER BY first_name"
+            )
+            workers = cur.fetchall()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        workers = []
+    finally:
+        release_connection(conn)
+
+    if not workers:
+        msg = "❌ لا يوجد عمال مسجلين في النظام."
+        if from_callback:
+            await update_or_query.edit_message_text(msg)
+        else:
+            await update_or_query.message.reply_text(msg)
+        return
+
+    msg = "👷 اختر العامل المسؤول عن تجهيز الطلبية:" + chr(10) + chr(10)
+    buttons = []
+    for w in workers:
+        name = w["first_name"] or w["username"] or str(w["telegram_id"])
+        msg += "  👤 " + name + chr(10)
+        buttons.append([InlineKeyboardButton("👤 " + name, callback_data="inv_worker_" + str(w["id"]) + "_" + str(w["telegram_id"]))])
+
+    if from_callback:
+        await update_or_query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(buttons))
+    else:
+        await update_or_query.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def _generate_invoice_pdf(invoice_id, customer_name, items, total, worker_name=None):
+    """Generate a professional PDF invoice file. Returns file path."""
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import mm, cm
+        from reportlab.lib import colors
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        import tempfile
+        import os
+
+        # Register fonts - try multiple paths for compatibility across servers
+        font_path = None
+        _font_candidates = [
+            "/usr/share/fonts/truetype/chinese/NotoSansSC-Regular.ttf",
+            "/usr/share/fonts/truetype/noto-serif-sc/NotoSerifSC-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ]
+        for _fp in _font_candidates:
+            if os.path.isfile(_fp):
+                font_path = _fp
+                break
+        if not font_path:
+            # Try to find any TTF font on the system
+            import subprocess
+            try:
+                result = subprocess.run(["find", "/usr/share/fonts", "-name", "*.ttf"],
+                                        capture_output=True, text=True, timeout=5)
+                if result.returncode == 0 and result.stdout.strip():
+                    font_path = result.stdout.strip().split("\n")[0]
+            except Exception:
+                pass
+        if not font_path:
+            logging.error("[INVOICE] No TTF font found on system for PDF generation")
+            return None
+        pdfmetrics.registerFont(TTFont("NotoSans", font_path))
+
+        # Create temp file
+        fd, pdf_path = tempfile.mkstemp(suffix=".pdf", prefix="invoice_")
+        os.close(fd)
+
+        doc = SimpleDocTemplate(
+            pdf_path, pagesize=A4,
+            rightMargin=15*mm, leftMargin=15*mm,
+            topMargin=15*mm, bottomMargin=15*mm,
+        )
+
+        styles = getSampleStyleSheet()
+        title_style = ParagraphStyle("ArabicTitle", parent=styles["Title"], fontName="NotoSans", fontSize=22, alignment=1, spaceAfter=5*mm)
+        subtitle_style = ParagraphStyle("ArabicSubtitle", parent=styles["Normal"], fontName="NotoSans", fontSize=11, alignment=1, spaceAfter=3*mm)
+        body_style = ParagraphStyle("ArabicBody", parent=styles["Normal"], fontName="NotoSans", fontSize=10, leading=14)
+        small_style = ParagraphStyle("ArabicSmall", parent=styles["Normal"], fontName="NotoSans", fontSize=8, alignment=1)
+
+        elements = []
+        elements.append(Paragraph("Produit Le Roi", title_style))
+        elements.append(Paragraph("Facture de Vente", subtitle_style))
+
+        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
+        date_str = now.strftime("%Y/%m/%d %H:%M")
+
+        info_data = [
+            [Paragraph("N° Facture", body_style), Paragraph("#" + str(invoice_id), body_style)],
+            [Paragraph("Date", body_style), Paragraph(date_str, body_style)],
+            [Paragraph("Client", body_style), Paragraph(customer_name, body_style)],
+        ]
+        if worker_name:
+            info_data.append([Paragraph("Livreur", body_style), Paragraph(worker_name, body_style)])
+
+        info_table = Table(info_data, colWidths=[60*mm, 80*mm])
+        info_table.setStyle(TableStyle([
+            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3*mm),
+            ("TOPPADDING", (0, 0), (-1, -1), 3*mm),
+            ("LINEBELOW", (0, -1), (-1, -1), 1, colors.grey),
+        ]))
+        elements.append(info_table)
+        elements.append(Spacer(1, 5*mm))
+
+        # Items table - dynamic columns based on product types
+        header = [
+            Paragraph("Produit", body_style),
+            Paragraph("Quantité", body_style),
+            Paragraph("Prix", body_style),
+            Paragraph("Total (DA)", body_style),
+        ]
+        table_data = [header]
+        for item in items:
+            pt = item.get("ptype", "m2")
+            if pt == "pcs":
+                table_data.append([
+                    Paragraph(item["product_name"], body_style),
+                    Paragraph(str(item["quantity"]) + " pcs", body_style),
+                    Paragraph("{:,.2f}".format(item["unit_price"]) + " DA/pcs", body_style),
+                    Paragraph("{:,.2f}".format(item["subtotal"]), body_style),
+                ])
+            elif pt == "plant":
+                n_pcs = item.get("num_pieces", "")
+                qty_txt = str(item.get("qty_m", item["quantity"])) + " m. lin."
+                if n_pcs:
+                    qty_txt += " (" + str(n_pcs) + " pcs)"
+                table_data.append([
+                    Paragraph(item["product_name"], body_style),
+                    Paragraph(qty_txt, body_style),
+                    Paragraph("{:,.2f}".format(item["unit_price"]) + " DA/m", body_style),
+                    Paragraph("{:,.2f}".format(item["subtotal"]), body_style),
+                ])
+            else:
+                qty_display = str(round(item.get("qty_m2", item["quantity"]), 2)) + " m²"
+                crt_info = item.get("num_boxes") and item.get("num_boxes") != item.get("qty_m2")
+                if crt_info:
+                    qty_display += " (" + str(item["num_boxes"]) + " crt)"
+                table_data.append([
+                    Paragraph(item["product_name"], body_style),
+                    Paragraph(qty_display, body_style),
+                    Paragraph("{:,.2f}".format(item["unit_price"]) + " DA/m²", body_style),
+                    Paragraph("{:,.2f}".format(item["subtotal"]), body_style),
+                ])
+
+        table_data.append([
+            Paragraph("TOTAL", body_style), "", "",
+            Paragraph("{:,.2f}".format(total), body_style),
+        ])
+
+        items_table = Table(table_data, colWidths=[55*mm, 35*mm, 35*mm, 30*mm])
+        items_table.setStyle(TableStyle([
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+            ("ALIGN", (0, 0), (0, -1), "LEFT"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.Color(0.2, 0.3, 0.5)),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3*mm),
+            ("TOPPADDING", (0, 0), (-1, -1), 3*mm),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+            ("LINEBELOW", (0, -1), (-1, -1), 2, colors.Color(0.2, 0.3, 0.5)),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.Color(0.9, 0.9, 0.9)),
+        ]))
+        elements.append(items_table)
+        elements.append(Spacer(1, 10*mm))
+        elements.append(Paragraph("Merci pour votre confiance !", small_style))
+
+        doc.build(elements)
+        return pdf_path
+    except Exception as e:
+        logging.error("[INVOICE] PDF generation failed: " + str(e))
+        return None
+
+
+async def _invoice_finalize(update, context, worker_id, worker_tid, worker_name):
+    """Finalize invoice: save to DB, deduct stock, generate PDF, notify worker."""
+    items = context.user_data.get("invoice_items", [])
+    customer = context.user_data.get("invoice_customer", "")
+    admin = update.effective_user
+    chat_id = update.effective_chat.id
+    total = sum(i["subtotal"] for i in items)
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
+
+    async def _send(text, markup=None):
+        """Safe send helper — works for both Update and CallbackQuery."""
+        await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+
+    conn = get_connection()
+    try:
+        # Get admin DB id first (admin.id is telegram_id, not DB id)
+        admin_user = get_user(admin.id)
+        admin_db_id = admin_user["id"] if admin_user else None
+        if not admin_db_id:
+            await _send("❌ حدث خطأ: لم يتم العثور على بيانات المدير.", get_admin_keyboard())
+            return
+
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # Create invoice record
+            cur.execute(
+                "INSERT INTO invoices (customer_name, worker_id, admin_id, total_amount, status, approved_at) "
+                "VALUES (%s, %s, %s, %s, 'approved', NOW()) RETURNING id",
+                (customer, worker_id, admin_db_id, total)
+            )
+            invoice = cur.fetchone()
+            invoice_id = invoice["id"]
+            for item in items:
+                # For m2 products, quantity is the area (m²); use num_boxes for stock deduction
+                stock_qty = item.get("num_boxes", item["quantity"]) if item.get("ptype") == "m2" else item["quantity"]
+                cur.execute(
+                    "INSERT INTO invoice_items (invoice_id, product_id, product_name, quantity, unit_price, subtotal) "
+                    "VALUES (%s, %s, %s, %s, %s, %s)",
+                    (invoice_id, item["product_id"], item["product_name"], item["quantity"], item["unit_price"], item["subtotal"])
+                )
+                # Deduct from stock if product exists in DB
+                if item["product_id"]:
+                    cur.execute(
+                        "UPDATE products SET quantity = quantity - %s WHERE id = %s AND quantity >= %s",
+                        (stock_qty, item["product_id"], stock_qty)
+                    )
+                    # Log transaction
+                    cur.execute(
+                        "INSERT INTO transactions (product_id, type, quantity, user_id) VALUES (%s, 'remove', %s, %s)",
+                        (item["product_id"], stock_qty, admin_db_id)
+                    )
+
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logging.error("[INVOICE] DB save failed: " + str(e))
+        await _send("❌ حدث خطأ في حفظ الفاتورة: " + str(e), get_admin_keyboard())
+        return
+
+    # Generate PDF
+    pdf_path = _generate_invoice_pdf(invoice_id, customer, items, total, worker_name)
+
+    # Send PDF to admin
+    if pdf_path:
+        try:
+            with open(pdf_path, "rb") as f:
+                await context.bot.send_document(
+                    chat_id=update.effective_chat.id,
+                    document=f,
+                    filename="invoice_" + str(invoice_id) + ".pdf",
+                    caption="🧾 فاتورة #" + str(invoice_id) + " - " + customer + chr(10)
+                    + "💰 الإجمالي: " + _fmt_price(total) + " د.ج" + chr(10)
+                    + "👷 العامل: " + worker_name
+                )
+            os.remove(pdf_path)
+        except Exception as e:
+            logging.error("[INVOICE] PDF send failed: " + str(e))
+
+    # Notify worker
+    worker_notified = False
+    try:
+        worker_msg = "🧾 فاتورة جديدة للتجهيز!" + chr(10) + chr(10)
+        worker_msg += "👤 الزبون: " + customer + chr(10)
+        worker_msg += "📅 " + now.strftime("%Y/%m/%d %H:%M") + chr(10)
+        worker_msg += "━" * 15 + chr(10)
+        for i, item in enumerate(items, 1):
+            pt = item.get("ptype", "m2")
+            if pt == "pcs":
+                worker_msg += str(i) + ". " + item["product_name"] + " — " + str(item["quantity"]) + " قطعة" + chr(10)
+            elif pt == "plant":
+                worker_msg += str(i) + ". " + item["product_name"] + " — " + str(item.get("qty_m", item["quantity"])) + " م.ط" + chr(10)
+            else:
+                worker_msg += str(i) + ". " + item["product_name"] + " — " + str(item.get("qty_m2", "")) + "m² → " + str(item["quantity"]) + " علبة" + chr(10)
+        worker_msg += "━" * 15 + chr(10)
+        worker_msg += "💰 الإجمالي: " + _fmt_price(total) + " د.ج" + chr(10) + chr(10)
+        worker_msg += "⚙️ يرجى تجهيز البضاعة فوراً"
+        await context.bot.send_message(chat_id=worker_tid, text=worker_msg)
+        worker_notified = True
+    except Exception as e:
+        logging.error("[INVOICE] Worker notification failed: " + str(e))
+
+    # Clear state and return to admin panel
+    context.user_data.clear()
+    result_msg = "✅ تم إنشاء الفاتورة بنجاح!" + chr(10) + chr(10)
+    result_msg += "🧾 #" + str(invoice_id) + chr(10)
+    result_msg += "👤 " + customer + chr(10)
+    result_msg += "💰 " + _fmt_price(total) + " د.ج" + chr(10)
+    result_msg += "👷 " + worker_name + chr(10) + chr(10)
+    if pdf_path:
+        result_msg += "📎 تم إرسال الفاتورة PDF" + chr(10)
+    if worker_notified:
+        result_msg += "📨 تم إشعار العامل" + chr(10)
+    result_msg += "✅ تم الخصم من المخزون"
+    await _send(result_msg, get_admin_keyboard())
+
+
+async def callback_invoice_handler(update, context):
+    """Handle invoice-related callback queries."""
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ للمديرين فقط.", show_alert=True)
+        return
+    data = query.data
+
+    if data == "invoice_review":
+        await _invoice_show_review(query, context, from_callback=True)
+
+    elif data == "invoice_approve":
+        await _invoice_show_workers(query, context, from_callback=True)
+
+    elif data == "invoice_cancel":
+        context.user_data.clear()
+        try:
+            await query.edit_message_text(
+                "❌ تم إلغاء الفاتورة.",
+                reply_markup=None
+            )
+        except Exception:
+            pass
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text="📦 القائمة الرئيسية:",
+            reply_markup=get_admin_keyboard()
+        )
+
+    elif data == "invoice_back_customer":
+        context.user_data["state"] = STATE_INVOICE_CUSTOMER
+        context.user_data.pop("invoice_customer", None)
+        try:
+            await query.edit_message_text(
+                "\U0001f9fe \u0625\u0646\u0634\u0627\u0621 \u0641\u0627\u062a\u0648\u0631\u0629" + chr(10) + chr(10)
+                + "\U0001f464 \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0632\u0628\u0648\u0646 \u0623\u0648 \u0631\u0642\u0645 \u0647\u0627\u062a\u0641\u0647:",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("\u274c \u0625\u0644\u063a\u0627\u0621", callback_data="invoice_cancel")]
+                ]))
+        except Exception:
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text="\U0001f464 \u0623\u0639\u062f \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0632\u0628\u0648\u0646:")
+
+    elif data == "invoice_back_product":
+        context.user_data["state"] = STATE_INVOICE_PRODUCT
+        context.user_data.pop("invoice_tmp_product", None)
+        context.user_data.pop("invoice_tmp_pid", None)
+        try:
+            await query.edit_message_text(
+                "\U0001f4e6 \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0645\u0646\u062a\u062c:" + chr(10) + chr(10)
+                + "\U0001f50d \u0627\u0643\u062a\u0628 \u0627\u0633\u0645 \u0627\u0644\u0633\u0644\u0639\u0629 \u0644\u0644\u0628\u062d\u062b \u0641\u064a \u0627\u0644\u0645\u062e\u0632\u0648\u0646" + chr(10)
+                + "\U0001f4cb \u0623\u0648 \u0627\u0643\u062a\u0628 \u0627\u0644\u0633\u0644\u0639\u0629 \u0645\u0628\u0627\u0634\u0631\u0629 \u0625\u0630\u0627 \u0644\u0645 \u062a\u0643\u0646 \u0641\u064a \u0627\u0644\u0645\u062e\u0632\u0648\u0646",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("\U0001f519 \u062a\u0631\u0627\u062c\u0639", callback_data="invoice_back_customer"),
+                     InlineKeyboardButton("\u274c \u0625\u0644\u063a\u0627\u0621", callback_data="invoice_cancel")]
+                ]))
+        except Exception:
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text="\U0001f4e6 \u0623\u0639\u062f \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0645\u0646\u062a\u062c:")
+
+    elif data == "invoice_back_qty":
+        context.user_data["state"] = STATE_INVOICE_QTY
+        context.user_data.pop("invoice_tmp_qty", None)
+        product_name = context.user_data.get("invoice_tmp_product", "\u0627\u0644\u0645\u0646\u062a\u062c")
+        ptype = context.user_data.get("invoice_tmp_ptype", "m2")
+        if ptype == "pcs":
+            q_text = "📦 " + product_name + chr(10) + chr(10) + "🔢 أرسل عدد القطع:"
+        elif ptype == "plant":
+            q_text = "📦 " + product_name + chr(10) + chr(10) + "🔢 أرسل الطول بالمتر (م.ط):"
+        else:
+            q_text = "📦 " + product_name + chr(10) + chr(10) + "🔢 أرسل الكمية المطلوبة (m²):"
+        try:
+            await query.edit_message_text(
+                q_text,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("\U0001f519 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+        except Exception:
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=q_text)
+
+    elif data == "invoice_remove_last":
+        items = context.user_data.get("invoice_items", [])
+        if items:
+            removed = items.pop()
+            context.user_data["invoice_items"] = items
+            msg = "\U0001f5d1 \u062a\u0645 \u062d\u0630\u0641: " + removed["product_name"] + " \u00d7 " + str(removed["quantity"])
+            if items:
+                total = sum(i["subtotal"] for i in items)
+                msg += chr(10) + chr(10) + "\U0001f4cb \u0627\u0644\u0639\u0646\u0627\u0635\u0631 \u0627\u0644\u0645\u062a\u0628\u0642\u064a\u0629 (" + str(len(items)) + "):" + chr(10)
+                for i, item in enumerate(items, 1):
+                    msg += "  " + str(i) + ". " + item["product_name"] + " \u00d7 " + str(item["quantity"]) + chr(10)
+                msg += chr(10) + "\U0001f4b0 \u0627\u0644\u0625\u062c\u0645\u0627\u0644\u064a: " + _fmt_price(total) + " \u062f.\u062c" + chr(10)
+                msg += chr(10) + "\U0001f4dd \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0645\u0646\u062a\u062c \u0627\u0644\u062a\u0627\u0644\u064a"
+                keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("\U0001f4cb \u0645\u0631\u0627\u062c\u0639\u0629 \u0627\u0644\u0641\u0627\u062a\u0648\u0631\u0629", callback_data="invoice_review"),
+                     InlineKeyboardButton("\U0001f5d1 \u062d\u0630\u0641 \u0622\u062e\u0631 \u0639\u0646\u0635\u0631", callback_data="invoice_remove_last")],
+                ])
+            else:
+                msg += chr(10) + chr(10) + "\U0001f4dd \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0645\u0646\u062a\u062c:"
+                keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("\u274c \u0625\u0644\u063a\u0627\u0621", callback_data="invoice_cancel")]
+                ])
+            try:
+                await query.edit_message_text(msg, reply_markup=keyboard)
+            except Exception:
+                await context.bot.send_message(chat_id=query.message.chat_id, text=msg, reply_markup=keyboard)
+        else:
+            try:
+                await query.edit_message_text("\u274c \u0644\u0627 \u062a\u0648\u062c\u062f \u0639\u0646\u0627\u0635\u0631 \u0644\u0644\u062d\u0630\u0641.")
+            except Exception:
+                pass
+
+    elif data.startswith("invsel_"):
+        # Product selection callback from invoice product search
+        if data.startswith("invsel_manual_"):
+            # Manual entry - go to qty step
+            manual_name = data[len("invsel_manual_"):]
+            ptype = _invoice_product_type(manual_name)
+            context.user_data["invoice_tmp_product"] = manual_name
+            context.user_data["invoice_tmp_pid"] = None
+            context.user_data["invoice_tmp_ptype"] = ptype
+            context.user_data["state"] = STATE_INVOICE_QTY
+            if ptype == "pcs":
+                q_text = "✍️ إدخال يدوي: " + manual_name + chr(10) + chr(10) + "🔢 أرسل عدد القطع:"
+            elif ptype == "plant":
+                q_text = "✍️ إدخال يدوي: " + manual_name + chr(10) + chr(10) + "🔢 أرسل الطول بالمتر (م.ط):"
+            else:
+                q_text = "✍️ إدخال يدوي: " + manual_name + chr(10) + chr(10) + "🔢 أرسل المساحة المطلوبة (m²):"
+            try:
+                await query.edit_message_text(
+                    q_text,
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("\U0001f519 تراجع", callback_data="invoice_back_product"),
+                         InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                    ]))
+            except Exception:
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=q_text,
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("\U0001f519 تراجع", callback_data="invoice_back_product"),
+                         InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                    ]))
+        else:
+            # Selected from DB - extract product id
+            try:
+                product_id = int(data[len("invsel_"):])
+            except ValueError:
+                return
+            conn = get_connection()
+            try:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute("SELECT id, name, quantity, selling_price FROM products WHERE id = %s", (product_id,))
+                    prod = cur.fetchone()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                prod = None
+            finally:
+                release_connection(conn)
+            if not prod:
+                try:
+                    await query.edit_message_text("❌ المنتج غير موجود.")
+                except Exception:
+                    pass
+                return
+            ptype = _invoice_product_type(prod["name"])
+            context.user_data["invoice_tmp_product"] = prod["name"]
+            context.user_data["invoice_tmp_pid"] = prod["id"]
+            context.user_data["invoice_tmp_ptype"] = ptype
+            context.user_data["state"] = STATE_INVOICE_QTY
+            stock_info = " (المتوفر: " + str(prod["quantity"]) + ")" if prod["quantity"] > 0 else " (غير متوفر! ⚠️)"
+            if ptype == "pcs":
+                q_text = "🔢 أرسل عدد القطع:"
+            elif ptype == "plant":
+                q_text = "🔢 أرسل الطول بالمتر (م.ط):"
+            else:
+                q_text = "🔢 أرسل المساحة المطلوبة (m²):"
+            try:
+                await query.edit_message_text(
+                    "📦 " + prod["name"] + stock_info + chr(10) + chr(10) + q_text,
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("\U0001f519 تراجع", callback_data="invoice_back_product"),
+                         InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                    ]))
+            except Exception:
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text="📦 " + prod["name"] + stock_info + chr(10) + chr(10) + q_text)
+
+    elif data == "invoice_add_new":
+        # Add new product to invoice
+        context.user_data["state"] = STATE_INVOICE_PRODUCT
+        try:
+            await query.edit_message_text("📦 أرسل اسم المنتج:")
+        except Exception:
+            await context.bot.send_message(chat_id=query.message.chat_id, text="📦 أرسل اسم المنتج:")
+
+    elif data.startswith("inv_plen_"):
+        # Plante length selection
+        try:
+            length_m = float(data[len("inv_plen_"):])
+        except ValueError:
+            return
+        context.user_data["invoice_tmp_plant_len"] = length_m
+        qty = context.user_data.get("invoice_tmp_qty", 0)
+        product_name = context.user_data.get("invoice_tmp_product", "")
+        context.user_data["state"] = STATE_INVOICE_PRICE
+        try:
+            await query.edit_message_text(
+                "💰 أرسل سعر المتر الطولي (د.ج/م.ط):" + chr(10) + chr(10)
+                + "📦 " + product_name + chr(10)
+                + "📏 " + str(qty) + " م.ط (شريط " + str(length_m) + " م)",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+        except Exception:
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text="💰 أرسل سعر المتر الطولي (د.ج/م.ط):" + chr(10) + chr(10)
+                + "📦 " + product_name + chr(10)
+                + "📏 " + str(qty) + " م.ط (شريط " + str(length_m) + " م)",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+
+    elif data.startswith("inv_area_"):
+        # Box area selection callback - no longer used, but keep for compatibility
+        try:
+            box_area = float(data[len("inv_area_"):])
+        except ValueError:
+            return
+        product_name = context.user_data.get("invoice_tmp_product", "")
+        product_id = context.user_data.get("invoice_tmp_pid")
+        qty_m2 = context.user_data.get("invoice_tmp_qty", 0)
+        price_m2 = context.user_data.get("invoice_tmp_price", 0)
+        # Calculate number of boxes (informational only)
+        import math
+        raw_boxes = qty_m2 / box_area
+        num_boxes = math.ceil(raw_boxes)
+        # Subtotal = user-requested area × price/m² (exact)
+        total_price = qty_m2 * price_m2
+        # Show summary and add item
+        summary = "📦 " + product_name + chr(10) + chr(10)
+        summary += "📐 المساحة المطلوبة: " + str(qty_m2) + " m²" + chr(10)
+        summary += "💰 السعر/m²: " + _fmt_price(price_m2) + " د.ج" + chr(10)
+        summary += "━" * 20 + chr(10)
+        summary += "💵 الإجمالي: " + _fmt_price(total_price) + " د.ج"
+        try:
+            await query.edit_message_text(summary)
+        except Exception:
+            pass
+        await _invoice_add_item(update, context, product_id, product_name, qty_m2, price_m2, "m2",
+                                 extra_info={"requested_area": qty_m2, "box_area": box_area, "num_boxes": num_boxes})
+
+    elif data.startswith("inv_worker_"):
+        parts = data.split("_")
+        worker_id = int(parts[2])
+        worker_tid = int(parts[3])
+        # Get worker name
+        conn = get_connection()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT first_name, username FROM users WHERE id = %s", (worker_id,))
+                w = cur.fetchone()
+                worker_name = (w["first_name"] or w["username"] or str(worker_tid)) if w else str(worker_tid)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            worker_name = str(worker_tid)
+        finally:
+            release_connection(conn)
+        # Show processing message
+        try:
+            await query.edit_message_text("⏳ جاري معالجة الفاتورة...")
+        except Exception:
+            pass
+        # Finalize
+        try:
+            await _invoice_finalize(update, context, worker_id, worker_tid, worker_name)
+        except Exception as e:
+            logging.error("[INVOICE] Finalize unexpected error: " + str(e), exc_info=True)
+            try:
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text="❌ حدث خطأ أثناء إنشاء الفاتورة: " + str(e),
+                    reply_markup=get_admin_keyboard()
+                )
+            except Exception:
+                pass
 
 
 # ═══════════════════════════════════════════════════════════
 #  MESSAGE ROUTER
 # ═══════════════════════════════════════════════════════════
+
+async def handle_admin_message(update, context):
 
     state = context.user_data.get("state")
     text = update.message.text.strip()
@@ -2334,8 +3765,10 @@ async def handle_admin_message(update, context):
     bot = context.bot
 
     # In a state - if user clicks an admin button, clear state first
-    admin_buttons = [BTN_ADD, BTN_SEARCH, BTN_ADD_QTY, BTN_REMOVE_QTY, BTN_EDIT, BTN_DELETE, BTN_USERS, BTN_BACKUP, BTN_ALERT, BTN_LOW_STOCK, BTN_MOVEMENTS]
-    if text in admin_buttons:
+    admin_buttons = [BTN_ADD, BTN_SEARCH, BTN_ADD_QTY, BTN_REMOVE_QTY, BTN_EDIT, BTN_DELETE, BTN_BACKUP, BTN_ALERT, BTN_UPDATE, BTN_LOW_STOCK, BTN_MOVEMENTS, BTN_INVOICE]
+    # هذه الأزرار ديناميكية (قد تحتوي عدادات)
+    dynamic_prefixes = [BTN_USERS, BTN_INCOMING]
+    if text in admin_buttons or any(text.startswith(p) for p in dynamic_prefixes):
         context.user_data.clear()
         state = None
 
@@ -2364,27 +3797,7 @@ async def handle_admin_message(update, context):
             if not products:
                 await update.message.reply_text("\U0001f4ed لا توجد سلع.", reply_markup=get_admin_keyboard())
                 return
-            lines = ["\U0001f4e6 قائمة السلع" + chr(10)]
-            for p in products:
-                lines.append("  #" + str(p["id"]) + " " + p["name"])
-            full = chr(10).join(lines)
-            if len(full) <= 4096:
-                await update.message.reply_text(full)
-            else:
-                chunks = []
-                cur = []
-                cur_len = 0
-                for ln in lines:
-                    if cur_len + len(ln) + 1 > 4000 and cur:
-                        chunks.append(chr(10).join(cur))
-                        cur = []
-                        cur_len = 0
-                    cur.append(ln)
-                    cur_len += len(ln) + 1
-                if cur:
-                    chunks.append(chr(10).join(cur))
-                for chunk in chunks:
-                    await update.message.reply_text(chunk)
+            await _send_product_list(update, products, context, "edit_id_map")
             context.user_data["state"] = STATE_EDIT_PRODUCT
             edit_prompt = ("\u270f\ufe0f تعديل سلعة" + chr(10) + chr(10)
                 + "أرسل: رقم_السلعة, الاسم الجديد" + chr(10) + chr(10)
@@ -2396,27 +3809,7 @@ async def handle_admin_message(update, context):
             if not products:
                 await update.message.reply_text("\U0001f4ed لا توجد سلع.", reply_markup=get_admin_keyboard())
                 return
-            lines = ["\U0001f4e6 قائمة السلع" + chr(10)]
-            for p in products:
-                lines.append("  #" + str(p["id"]) + " " + p["name"])
-            full = chr(10).join(lines)
-            if len(full) <= 4096:
-                await update.message.reply_text(full)
-            else:
-                chunks = []
-                cur = []
-                cur_len = 0
-                for ln in lines:
-                    if cur_len + len(ln) + 1 > 4000 and cur:
-                        chunks.append(chr(10).join(cur))
-                        cur = []
-                        cur_len = 0
-                    cur.append(ln)
-                    cur_len += len(ln) + 1
-                if cur:
-                    chunks.append(chr(10).join(cur))
-                for chunk in chunks:
-                    await update.message.reply_text(chunk)
+            await _send_product_list(update, products, context, "delete_id_map")
             context.user_data["state"] = STATE_DELETE_PRODUCT
             del_prompt = ("\U0001f5d1\ufe0f حذف سلعة" + chr(10) + chr(10)
                 + "أرسل رقم السلعة فقط:" + chr(10)
@@ -2430,14 +3823,30 @@ async def handle_admin_message(update, context):
                 + "سيتم إرساله لجميع المستخدمين.")
             await update.message.reply_text(alert_prompt, reply_markup=get_input_keyboard())
             return
+        if text == BTN_UPDATE:
+            await _broadcast_update_notification(update, context)
+            return
         if text == BTN_LOW_STOCK:
             await send_low_stock_list(update, context)
             return
         if text == BTN_MOVEMENTS:
             await _show_all_movements(update, context, admin_view=True)
             return
+        if text == BTN_INVOICE:
+            context.user_data["state"] = STATE_INVOICE_CUSTOMER
+            context.user_data["invoice_items"] = []
+            await update.message.reply_text(
+                "\U0001f9fe \u0625\u0646\u0634\u0627\u0621 \u0641\u0627\u062a\u0648\u0631\u0629" + chr(10) + chr(10)
+                + "\U0001f464 \u0623\u0631\u0633\u0644 \u0627\u0633\u0645 \u0627\u0644\u0632\u0628\u0648\u0646 \u0623\u0648 \u0631\u0642\u0645 \u0647\u0627\u062a\u0641\u0647:",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("\u274c \u0625\u0644\u063a\u0627\u0621", callback_data="invoice_cancel")]
+                ]))
+            return
+        if text == BTN_INCOMING or text.startswith(BTN_INCOMING):
+            await _show_admin_incoming_orders(update, context)
+            return
 
-        if text == BTN_USERS:
+        if text == BTN_USERS or text.startswith(BTN_USERS):
             await users_command(update, context)
             return
         if text == BTN_BACKUP:
@@ -2456,6 +3865,189 @@ async def handle_admin_message(update, context):
         context.user_data.clear()
         await update.message.reply_text("\u274c تم الإلغاء.", reply_markup=get_admin_keyboard())
         return
+
+    # ── Invoice FSM States ──
+    if state == STATE_INVOICE_CUSTOMER:
+        customer_name = text.strip()
+        if not customer_name:
+            await update.message.reply_text("❌ أرسل اسم الزبون.", reply_markup=get_input_keyboard())
+            return
+        context.user_data["invoice_customer"] = customer_name
+        context.user_data["state"] = STATE_INVOICE_PRODUCT
+        await update.message.reply_text(
+            "📦 أرسل اسم المنتج:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_customer"),
+                 InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+            ]))
+        return
+
+    if state == STATE_INVOICE_PRODUCT:
+        product_name = text.strip()
+        if not product_name:
+            await update.message.reply_text("❌ أرسل اسم المنتج.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_customer"), InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]]))
+            return
+        results = search_products(product_name)
+        if not results:
+            context.user_data["invoice_tmp_product"] = product_name
+            context.user_data["invoice_tmp_pid"] = None
+            ptype = _invoice_product_type(product_name)
+            context.user_data["invoice_tmp_ptype"] = ptype
+            context.user_data["state"] = STATE_INVOICE_QTY
+            if ptype == "pcs":
+                q = "🔢 أرسل عدد القطع:"
+            elif ptype == "plant":
+                q = "🔢 أرسل الطول بالمتر (م.ط):"
+            else:
+                q = "🔢 أرسل المساحة المطلوبة (m²):"
+            await update.message.reply_text(
+                "❓ \"" + product_name + "\" غير موجود في المخزون" + chr(10) + chr(10) + q,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+            return
+        if len(results) == 1:
+            found = results[0]
+            context.user_data["invoice_tmp_product"] = found["name"]
+            context.user_data["invoice_tmp_pid"] = found["id"]
+            ptype = _invoice_product_type(found["name"])
+            context.user_data["invoice_tmp_ptype"] = ptype
+            context.user_data["state"] = STATE_INVOICE_QTY
+            stock_info = " (" + str(found["quantity"]) + ")" if found["quantity"] > 0 else " (غير متوفر! ⚠️)"
+            if ptype == "pcs":
+                q = "🔢 أرسل عدد القطع:"
+            elif ptype == "plant":
+                q = "🔢 أرسل الطول بالمتر (م.ط):"
+            else:
+                q = "🔢 أرسل المساحة المطلوبة (m²):"
+            await update.message.reply_text(
+                "📦 " + found["name"] + stock_info + chr(10) + chr(10) + q,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+            return
+        msg = "🔍 " + str(len(results)) + " نتائج:" + chr(10) + chr(10)
+        buttons = []
+        for p in results:
+            stock = str(p["quantity"])
+            label = p["name"] + " [" + stock + "]"
+            if len(label) > 40:
+                label = label[:37] + "..."
+            buttons.append([InlineKeyboardButton(label, callback_data="invsel_" + str(p["id"]))])
+        buttons.append([InlineKeyboardButton("✍️ كتابة يدوية", callback_data="invsel_manual_" + product_name)])
+        buttons.append([InlineKeyboardButton("🔍 بحث آخر", callback_data="invoice_back_product")])
+        await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
+    if state == STATE_INVOICE_QTY:
+        try:
+            qty = float(text.strip())
+            if qty <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ أرسل رقم صحيح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"), InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]]))
+            return
+        product_name = context.user_data.get("invoice_tmp_product", "")
+        product_id = context.user_data.get("invoice_tmp_pid")
+        ptype = context.user_data.get("invoice_tmp_ptype", "m2")
+        context.user_data["invoice_tmp_qty"] = qty
+
+        if ptype == "pcs":
+            context.user_data["state"] = STATE_INVOICE_PRICE
+            await update.message.reply_text(
+                "💰 أرسل سعر القطعة (د.ج):" + chr(10) + chr(10)
+                + "📦 " + product_name + " × " + str(int(qty)) + " قطعة",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+            return
+        elif ptype == "plant":
+            _set_state(context, "waiting_invoice_plant_length")
+            await update.message.reply_text(
+                "📏 اختر طول الشريط:" + chr(10) + chr(10)
+                + "📦 " + product_name + " × " + str(qty) + " م.ط",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("0.45 م", callback_data="inv_plen_0.45"),
+                     InlineKeyboardButton("0.60 م", callback_data="inv_plen_0.60")],
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+            return
+        else:
+            context.user_data["state"] = STATE_INVOICE_PRICE
+            await update.message.reply_text(
+                "💰 أرسل سعر المتر المربع (د.ج/m²):" + chr(10) + chr(10)
+                + "📦 " + product_name + chr(10)
+                + "📐 المساحة: " + str(qty) + " m²",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_product"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+            return
+
+    if state == "waiting_invoice_plant_length":
+        await update.message.reply_text("❌ اختر الطول من الأزرار أعلاه.")
+        return
+
+    if state == STATE_INVOICE_PRICE:
+        try:
+            price = float(text.strip())
+            if price < 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ أرسل سعر صحيح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_qty"), InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]]))
+            return
+        product_name = context.user_data.get("invoice_tmp_product", "")
+        product_id = context.user_data.get("invoice_tmp_pid")
+        qty = context.user_data.get("invoice_tmp_qty", 0)
+        ptype = context.user_data.get("invoice_tmp_ptype", "m2")
+
+        if ptype == "pcs":
+            await _invoice_add_item(update, context, product_id, product_name, int(qty), price, "pcs")
+            return
+        elif ptype == "plant":
+            length_m = context.user_data.get("invoice_tmp_plant_len", 0.45)
+            await _invoice_add_item(update, context, product_id, product_name, qty, price, "plant",
+                                     extra_info={"length_m": length_m, "qty_m": qty})
+            return
+        else:
+            context.user_data["invoice_tmp_price"] = price
+            context.user_data["state"] = STATE_INVOICE_AREA
+            await update.message.reply_text(
+                "📦 " + product_name + chr(10) + chr(10)
+                + "📐 المساحة: " + str(qty) + " m²" + chr(10)
+                + "💰 السعر: " + _fmt_price(price) + " د.ج/m²" + chr(10) + chr(10)
+                + "📏 أرسل مساحة العلبة (m²):",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_qty"),
+                     InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]
+                ]))
+            return
+
+    if state == STATE_INVOICE_AREA:
+        try:
+            box_area = float(text.strip())
+            if box_area <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("❌ أرسل مساحة العلبة صحيحة (مثلاً: 1.44).", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 تراجع", callback_data="invoice_back_qty"), InlineKeyboardButton("❌ إلغاء", callback_data="invoice_cancel")]]))
+            return
+        product_name = context.user_data.get("invoice_tmp_product", "")
+        product_id = context.user_data.get("invoice_tmp_pid")
+        qty_m2 = context.user_data.get("invoice_tmp_qty", 0)
+        price_m2 = context.user_data.get("invoice_tmp_price", 0)
+        import math
+        raw_boxes = qty_m2 / box_area
+        num_boxes = math.ceil(raw_boxes)
+        # Subtotal = user-requested area × price/m² (exact, not box-rounded)
+        total_price = qty_m2 * price_m2
+        await _invoice_add_item(update, context, product_id, product_name, qty_m2, price_m2, "m2",
+                                 extra_info={"requested_area": qty_m2, "box_area": box_area, "num_boxes": num_boxes})
+        return
+
     if state == STATE_ADD_NAME:
         product_name = text.strip()
         if not product_name:
@@ -2641,7 +4233,7 @@ async def handle_customer_message(update, context):
     user = update.effective_user
 
     # Handle customer buttons (clear state first)
-    cust_buttons = [BTN_CUST_ALERT, BTN_CUST_ADD, BTN_CUST_REMOVE, BTN_CUST_SEARCH, BTN_CUST_MOVEMENTS, BTN_CUST_CANCEL]
+    cust_buttons = [BTN_CUST_ALERT, BTN_CUST_ADD, BTN_CUST_REMOVE, BTN_CUST_SEARCH, BTN_CUST_MOVEMENTS, BTN_CUST_CANCEL, BTN_CUST_ORDER, BTN_CUST_MY_ORDERS]
     if text in cust_buttons:
         context.user_data.clear()
         state = None
@@ -2654,8 +4246,21 @@ async def handle_customer_message(update, context):
             await send_low_stock_list(update, context)
             return
 
+        if text == BTN_CUST_ORDER:
+            _set_state(context, "waiting_order_photo")
+            await update.message.reply_text(
+                "📦 طلب توريد جديد\n\n"
+                "📷 صوّر الوصل وأرسله مباشرة",
+                reply_markup=get_input_keyboard(),
+            )
+            return
+
+        if text == BTN_CUST_MY_ORDERS:
+            await _show_customer_orders(update, context)
+            return
+
         if text in (BTN_CUST_ADD, BTN_CUST_REMOVE, BTN_CUST_SEARCH):
-            context.user_data["state"] = "waiting_cust_search"
+            _set_state(context, "waiting_cust_search")
             await update.message.reply_text("🔍 اكتب اسم السلعة:")
             return
 
@@ -2671,6 +4276,19 @@ async def handle_customer_message(update, context):
             return
         await process_search(update, context, text, admin_view=False)
         context.user_data.clear()
+        return
+
+    # State: waiting_order_photo - صورة وصل فقط
+    if state in ("waiting_order_photo", "waiting_order_input", "waiting_order_name"):
+        if text == BTN_CUST_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_customer_keyboard())
+            return
+        await update.message.reply_text(
+            "📷 يرجى إرسال صورة الوصل فقط.\n"
+            "أو اضغط ❌ إلغاء.",
+            reply_markup=get_input_keyboard(),
+        )
         return
 
     # State: waiting_pact_qty
@@ -2777,7 +4395,16 @@ async def handle_customer_message(update, context):
 async def route_message(update, context):
     user = update.effective_user
     text = update.message.text.strip()
-    if not is_admin(user.id) and not is_approved(user.id):
+    # ── Efficient: check role with single DB call instead of 4 ──
+    try:
+        db_user = await asyncio.to_thread(get_user, user.id)
+        is_adm = user.id in ADMIN_IDS or (db_user and db_user.get('role') == 'admin')
+        is_appr = is_adm or (db_user and db_user.get("role") in ("admin", "customer"))
+    except Exception as e:
+        logging.error("[ROUTE] DB check failed: " + str(e))
+        is_adm = False
+        is_appr = False
+    if not is_adm and not is_appr:
         if text == "/cancel":
             await update.message.reply_text("\u274c \u062a\u0645 \u0627\u0644\u0625\u0644\u063a\u0627\u0621.")
         elif text != "/start":
@@ -2785,13 +4412,13 @@ async def route_message(update, context):
         return
     if text == "/cancel":
         context.user_data.clear()
-        if is_admin(user.id):
-            await update.message.reply_text("\u274c \u062a\u0645 \u0627\u0644\u0625\u0644\u063a\u0627\u0621.", reply_markup=get_admin_keyboard())
+        if is_adm:
+            await update.message.reply_text("\u274c \u062a\u0645 \u0627\u0644\u0625\u0644\u063a\u0627\u0621.", reply_markup=await asyncio.to_thread(get_admin_keyboard))
         else:
             await update.message.reply_text("\u274c \u062a\u0645 \u0627\u0644\u0625\u0644\u063a\u0627\u0621.")
         return
-    register_user(telegram_id=user.id, username=user.username, first_name=user.first_name)
-    if is_admin(user.id):
+    await asyncio.to_thread(register_user, telegram_id=user.id, username=user.username, first_name=user.first_name)
+    if is_adm:
         await handle_admin_message(update, context)
     else:
         await handle_customer_message(update, context)
@@ -2918,7 +4545,7 @@ async def callback_extract_request_handler(update, context):
         return
     product = dict(row)
     context.user_data["cust_product"] = product
-    context.user_data["state"] = "waiting_extract_qty"
+    _set_state(context, "waiting_extract_qty")
     unit = _get_unit_code(product["name"])
     unit_ar = _get_unit_ar(product["name"])
     text = (
@@ -3014,12 +4641,330 @@ logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s
 async def callback_admin_done_handler(update, context):
     query = update.callback_query
     await query.answer()
-    context.user_data.clear()
     try:
-        await query.edit_message_text("✅ تم.")
+        await query.delete_message()
     except Exception:
         pass
     await context.bot.send_message(chat_id=query.message.chat_id, text="✅ القائمة الرئيسية:", reply_markup=get_admin_keyboard())
+
+
+async def callback_go_start_handler(update, context):
+    """ينفّذ /start عند ضغط المستخدم على زر التحديث."""
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    sync_user_info(user)
+
+    db_user = get_user(user.id)
+    name = user.first_name or ""
+
+    if is_admin(user.id):
+        try:
+            await query.edit_message_text(
+                "\U0001f44b مرحباً <b>" + name + "</b>\n\n"
+                "\U0001f3e2 أنت مدير النظام.\n"
+                "\U0001f4cb استخدم الأزرار أدناه لإدارة المخزون.\n\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━\n"
+                "⚡ تم التطوير بواسطة <a href=\"tg://resolve?screen=YOUSSEF_D1\">@YOUSSEF_D1</a>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=get_admin_keyboard(),
+            )
+        except Exception:
+            await query.message.reply_text("🔄 اضغط /start", reply_markup=get_admin_keyboard())
+    elif db_user and db_user.get("role") == "pending":
+        try:
+            await query.edit_message_text(
+                "👋 مرحباً <b>" + name + "</b>\n\n"
+                "⏳ حسابك قيد المراجعة.\n"
+                "يجب الانتظار حتى يفعلك المدير.\n\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━\n"
+                "⚡ تم التطوير بواسطة <a href=\"tg://resolve?screen=YOUSSEF_D1\">@YOUSSEF_D1</a>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            await query.edit_message_text(
+                "👋 مرحباً <b>" + name + "</b>\n\n"
+                "⌛ بحث عن المنتجات المتاحة\n"
+                "📁 استخدم الأزرار أدناه.\n\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━\n"
+                "⚡ تم التطوير بواسطة <a href=\"tg://resolve?screen=YOUSSEF_D1\">@YOUSSEF_D1</a>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=get_customer_keyboard(),
+            )
+        except Exception:
+            await query.message.reply_text("🔄 اضغط /start", reply_markup=get_customer_keyboard())
+
+
+# ═══════════════════════════════════════════════════════════
+#  INCOMING ORDERS DISPLAY & CALLBACKS
+# ═══════════════════════════════════════════════════════════
+
+async def _show_admin_incoming_orders(update, context):
+    """عرض طلبات التوريد - كل طلب برسالة منفصلة: صورة + أزرار جاهز/غير جاهز."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("""\
+                SELECT io.*, u.first_name, u.username, u.telegram_id
+                FROM incoming_orders io
+                LEFT JOIN users u ON u.id = io.requester_id
+                WHERE io.status IN ('pending', 'received')
+                ORDER BY io.created_at ASC
+                """)
+            all_orders = [dict(r) for r in cur.fetchall()]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        all_orders = []
+    finally:
+        release_connection(conn)
+
+    if not all_orders:
+        await update.message.reply_text("📭 لا توجد طلبات توريد حالياً.", reply_markup=get_admin_keyboard())
+        return
+
+    bot = context.bot
+    for o in all_orders:
+        order_id = o["id"]
+        req_name = o.get("first_name") or o.get("username") or "مستخدم"
+        caption = (
+            "🚚 طلب #" + str(order_id) +
+            "  |  👤 " + req_name +
+            "  |  📦 " + o["product_name"]
+        )
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ جاهز", callback_data="io_ready_" + str(order_id)),
+                InlineKeyboardButton("⏳ غير جاهز", callback_data="io_notready_" + str(order_id)),
+            ]
+        ])
+        if o.get("photo_file_id"):
+            try:
+                await bot.send_photo(
+                    chat_id=update.effective_chat.id,
+                    photo=o["photo_file_id"],
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+            except Exception:
+                await update.message.reply_text(caption, reply_markup=keyboard)
+        else:
+            await update.message.reply_text(caption + "\n\n⚠️ بدون صورة وصل", reply_markup=keyboard)
+
+    await update.message.reply_text("📤 عدد الطلبات: " + str(len(all_orders)), reply_markup=get_admin_keyboard())
+
+
+async def _show_customer_orders(update, context):
+    """عرض طلبات التوريد المعلّقة + قيد التجهيز للمستخدم."""
+    user = update.effective_user
+    db_user = get_user(user.id)
+    if not db_user:
+        await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_customer_keyboard())
+        return
+    orders = get_user_pending_orders(db_user["id"])
+    if not orders:
+        await update.message.reply_text("📭 لا توجد طلبات توريد حالياً.", reply_markup=get_customer_keyboard())
+        return
+
+    lines = ["📋 طلباتك (" + str(len(orders)) + ")\n"]
+    for o in orders:
+        created = o["created_at"].strftime("%H:%M %d/%m") if o.get("created_at") else ""
+        status_txt = "⏳ قيد التوريد" if o["status"] == "pending" else "🔧 جاري التجهيز"
+        photo_icon = "  📷" if o.get("photo_file_id") else ""
+        lines.append(
+            "📋 #" + str(o["id"]) +
+            "  |  📦 " + o["product_name"] +
+            "  |  🔢 " + str(o["quantity"]) +
+            "  |  " + status_txt +
+            "  |  ⏰ " + created + photo_icon
+        )
+    lines.append("\n📡 سيتم إشعارك تلقائياً بأي تحديث.")
+    await update.message.reply_text("\n".join(lines), reply_markup=get_customer_keyboard())
+
+
+async def handle_receipt_photo(update, context):
+    """معالجة صورة الوصل - إنشاء طلب جديد مباشرة."""
+    user = update.effective_user
+    state = context.user_data.get("state")
+    photo = update.message.photo
+    if not photo:
+        return
+    file_id = photo[-1].file_id
+    req_name = user.first_name or user.username or str(user.id)
+
+    if state not in ("waiting_order_photo", "waiting_order_input", "waiting_order_name"):
+        return
+
+    db_user = get_user(user.id)
+    if not db_user:
+        await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_customer_keyboard())
+        context.user_data.clear()
+        return
+    try:
+        order = create_incoming_order(db_user["id"], "طلب بوصل صورة", 1, photo_file_id=file_id)
+        order_id = order["id"]
+        caption = (
+            "🚚 طلب توريد جديد!\n\n"
+            "👤 من: <b>" + req_name + "</b>\n"
+            "📋 رقم الطلب: <b>#" + str(order_id) + "</b>"
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_photo(
+                    chat_id=admin_id,
+                    photo=file_id,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        await update.message.reply_text(
+            "✅ تم تسجيل طلب التوريد!\n\n"
+            "📋 رقم الطلب: <b>#" + str(order_id) + "</b>\n"
+            "⏳ الحالة: <b>قيد التوريد</b>\n\n"
+            "📡 سيتم إشعارك تلقائياً عند التحديث.\n"
+            "تابع طلبك من 📋 طلباتي",
+            parse_mode=ParseMode.HTML,
+            reply_markup=get_customer_keyboard(),
+        )
+        logging.info("[INCOMING] Photo order #" + str(order_id) + " by user " + str(user.id))
+    except Exception as e:
+        logging.error("[INCOMING] Failed: " + str(e))
+        await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_customer_keyboard())
+    context.user_data.clear()
+
+
+async def callback_incoming_order_handler(update, context):
+    """معالجة أزرار المدير: جاهز / غير جاهز."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    bot = context.bot
+
+    # ── 1. طلب جاهز في المخزن ──
+    if data.startswith("io_ready_"):
+        order_id = int(data.split("_")[-1])
+        order = complete_incoming_order(order_id)
+        if not order:
+            try:
+                await query.edit_message_caption(caption="❌ الطلب غير موجود.")
+            except Exception:
+                try:
+                    await query.edit_message_text("❌ الطلب غير موجود.")
+                except Exception:
+                    pass
+            return
+
+        tg_id = _get_telegram_id(order["requester_id"])
+        if tg_id:
+            try:
+                await bot.send_message(
+                    chat_id=tg_id,
+                    text="✅ طلبك جاهز في المخزن الآن!\n\n"
+                         "📦 السلعة: <b>" + order["product_name"] + "</b>\n"
+                         "📋 رقم الطلب: <b>#" + str(order_id) + "</b>\n\n"
+                         "🏃 تقدر تيجان تأخذه!",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+
+        # Edit caption (photo) or text depending on message type
+        try:
+            await query.edit_message_caption(
+                caption="✅ تم تأكيد - الطلب #" + str(order_id) + " جاهز في المخزن\n"
+                "📦 " + order["product_name"] +
+                "\n\n📱 تم إشعار صاحب الطلب.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            try:
+                await query.edit_message_text(
+                    "✅ تم تأكيد - الطلب #" + str(order_id) + " جاهز في المخزن\n"
+                    "📦 " + order["product_name"] +
+                    "\n\n📱 تم إشعار صاحب الطلب."
+                )
+            except Exception:
+                pass
+        logging.info("[INCOMING] Ready order #" + str(order_id))
+        return
+
+    # ── 2. طلب ليس جاهز بعد ──
+    if data.startswith("io_notready_"):
+        order_id = int(data.split("_")[-1])
+
+        tg_id = None
+        conn = get_connection()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT io.*, u.telegram_id FROM incoming_orders io LEFT JOIN users u ON u.id = io.requester_id WHERE io.id = %s", (order_id,))
+                order = cur.fetchone()
+                if order:
+                    tg_id = order.get("telegram_id")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        finally:
+            release_connection(conn)
+
+        if tg_id:
+            try:
+                await bot.send_message(
+                    chat_id=tg_id,
+                    text="⏳ طلبك ليس جاهزاً بعد.\n\n"
+                         "📋 رقم الطلب: <b>#" + str(order_id) + "</b>\n"
+                         "سيتم إشعارك فور الجاهزية.",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+
+        if order:
+            try:
+                await query.edit_message_caption(
+                    caption="⏳ الطلب #" + str(order_id) + " ليس جاهزاً بعد.\n"
+                    "📦 " + dict(order).get("product_name", "") +
+                    "\n\n📱 تم إشعار المستخدم.",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                try:
+                    await query.edit_message_text(
+                        "⏳ الطلب #" + str(order_id) + " ليس جاهزاً بعد.\n"
+                        "📦 " + dict(order).get("product_name", "") +
+                        "\n\n📱 تم إشعار المستخدم."
+                    )
+                except Exception:
+                    pass
+        else:
+            try:
+                await query.edit_message_caption(caption="❌ الطلب غير موجود.")
+            except Exception:
+                try:
+                    await query.edit_message_text("❌ الطلب غير موجود.")
+                except Exception:
+                    pass
+        logging.info("[INCOMING] Not ready - order #" + str(order_id))
+        return
+
+def _get_telegram_id(user_db_id):
+    """جلب telegram_id من user_db_id."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT telegram_id FROM users WHERE id = %s", (user_db_id,))
+            row = cur.fetchone()
+        conn.commit()
+        return row[0] if row else None
+    except Exception:
+        conn.rollback()
+        return None
+    finally:
+        release_connection(conn)
 
 
 def build_application():
@@ -3029,10 +4974,13 @@ def build_application():
     async def auto_sync_user(update, context):
         user = update.effective_user
         if user:
-            sync_user_info(user)
+            try:
+                await asyncio.to_thread(sync_user_info, user)
+            except Exception as e:
+                logging.warning("[SYNC] Failed to sync user " + str(user.id) + ": " + str(e))
 
-    # يشغل sync_user_info قبل أي handler آخر
-    app.add_handler(MessageHandler(filters.ALL, auto_sync_user), group=-1)
+    # يشغل sync_user_info قبل أي handler آخر (non-blocking)
+    app.add_handler(MessageHandler(filters.ALL, auto_sync_user, block=False), group=-1)
     app.add_handler(CallbackQueryHandler(auto_sync_user, block=False), group=-1)
 
     app.add_handler(CommandHandler("start", start_command))
@@ -3041,8 +4989,10 @@ def build_application():
     app.add_handler(CommandHandler("add", add_command))
     app.add_handler(CommandHandler("search", search_command))
     app.add_handler(CallbackQueryHandler(callback_addtype_handler, pattern="^addtype_"))
-    app.add_handler(CallbackQueryHandler(callback_add_handler, pattern="^add_"))
+    app.add_handler(CallbackQueryHandler(callback_add_handler, pattern="^add_(confirm|cancel)$"))
     app.add_handler(CallbackQueryHandler(callback_approval_handler, pattern="^(approve|reject)_"))
+    app.add_handler(CallbackQueryHandler(callback_promote_handler, pattern="^promote_"))
+    app.add_handler(CallbackQueryHandler(callback_promote_handler, pattern="^demote_"))
     # Restore handlers - specific patterns first, then generic
     app.add_handler(CallbackQueryHandler(callback_restore_from_email_handler, pattern="^restore_from_email$"))
     app.add_handler(CallbackQueryHandler(callback_add_notify_handler, pattern="^addnotify_"))
@@ -3059,9 +5009,21 @@ def build_application():
     app.add_handler(CallbackQueryHandler(callback_extract_request_handler, pattern="^req_ext_"))
     app.add_handler(CallbackQueryHandler(callback_extract_approve_handler, pattern="^ext_approve_"))
     app.add_handler(CallbackQueryHandler(callback_extract_approve_handler, pattern="^ext_reject_"))
+    app.add_handler(CallbackQueryHandler(callback_incoming_order_handler, pattern="^io_ready_"))
+    app.add_handler(CallbackQueryHandler(callback_incoming_order_handler, pattern="^io_notready_"))
+    app.add_handler(CallbackQueryHandler(callback_go_start_handler, pattern="^go_start$"))
+    app.add_handler(CallbackQueryHandler(callback_mov_date_handler, pattern="^mov[d,p]_"))
+    app.add_handler(CallbackQueryHandler(callback_invoice_handler, pattern="^invoice_"))
+    app.add_handler(CallbackQueryHandler(callback_invoice_handler, pattern="^inv_worker_"))
+    app.add_handler(CallbackQueryHandler(callback_invoice_handler, pattern="^inv_area_"))
+    app.add_handler(CallbackQueryHandler(callback_invoice_handler, pattern="^invoice_back_"))
+    app.add_handler(CallbackQueryHandler(callback_invoice_handler, pattern="^invoice_remove_"))
+    app.add_handler(CallbackQueryHandler(callback_invoice_handler, pattern="^invsel_"))
+    app.add_handler(CallbackQueryHandler(callback_invoice_handler, pattern="^inv_plen_"))
     app.add_handler(CommandHandler("backup", backup_command))
     app.add_handler(CommandHandler("users", users_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_backup_document))
+    app.add_handler(MessageHandler(filters.PHOTO & ~filters.UpdateType.EDITED, handle_receipt_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_message))
     app.add_error_handler(error_handler)
     return app
@@ -3126,7 +5088,7 @@ def _send_backup_email(backup_bytes, filename):
         msg = MIMEMultipart()
         msg["From"] = SMTP_EMAIL
         msg["To"] = BACKUP_EMAIL
-        msg["Subject"] = "\U0001f4be \u0646\u0633\u062e\u0629 \u0627\u062d\u062a\u064a\u0627\u0637\u064a\u0629 - \u0627\u0644\u0645\u062e\u0632\u0646 " + datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        msg["Subject"] = "\U0001f4be \u0646\u0633\u062e\u0629 \u0627\u062d\u062a\u064a\u0627\u0637\u064a\u0629 - \u0627\u0644\u0645\u062e\u0632\u0646 " + datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1))).strftime("%Y-%m-%d")
         body = ("\u0645\u0631\u062d\u0628\u0627\n"
                 + "\n"
                 + "\u0647\u0630\u0627 \u0645\u0644\u0641 \u0627\u0644\u0646\u0633\u062e \u0627\u0644\u0627\u062d\u062a\u064a\u0627\u0637\u064a \u0627\u0644\u064a\u0648\u0645\u064a \u0644\u0644\u0645\u062e\u0632\u0646.\n"
@@ -3152,13 +5114,13 @@ def _send_backup_email(backup_bytes, filename):
 
 async def _daily_backup(bot):
     global _last_backup_data
-    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1))).strftime("%Y-%m-%d")
     try:
         backup = db_export_backup()
         _last_backup_data = backup
         json_str = json.dumps(backup, ensure_ascii=False, indent=2, default=str)
         file_bytes = json_str.encode("utf-8")
-        now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H-%M")
+        now_str = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1))).strftime("%Y-%m-%d_%H-%M")
         filename = "backup_" + now_str + ".json"
         sent = _send_backup_email(file_bytes, filename)
         if sent:
@@ -3172,7 +5134,7 @@ async def _daily_backup(bot):
 async def _daily_backup_loop(bot):
     last_backup = ""
     while True:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
         today = now.strftime("%Y-%m-%d")
         # 5-minute window (23:00-23:04 UTC = midnight Algeria)
         if today != last_backup and 23 <= now.hour <= 23 and now.minute < 5:
@@ -3218,7 +5180,6 @@ async def _keep_alive(app):
 
 if __name__ == "__main__":
     init_db()
-    seed_sample_products()
     init_pool()
     _init_low_stock_ids()
     tg_app = build_application()
