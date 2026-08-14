@@ -799,133 +799,147 @@ def db_export_backup():
 def db_import_backup(data):
     """Restore data from a backup dict. Returns summary string.
 
-    Handles all tables that reference users(id) with NOT NULL constraints:
-      - transactions.user_id NOT NULL
-      - extraction_requests.requester_id NOT NULL
-      - incoming_orders.requester_id NOT NULL
-      - invoices.admin_id NOT NULL
-    Must delete ALL dependent tables BEFORE deleting users.
+    Uses executemany for bulk inserts — much faster than row-by-row.
+    Handles all tables that reference users(id) with NOT NULL constraints.
     Supports old backup versions (2,3) that lack some tables.
     """
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            # ── DELETE in reverse dependency order to avoid NOT NULL violations ──
-            # Level 1: tables that reference invoices
+            # ── DELETE in reverse dependency order ──
             cur.execute("DELETE FROM invoice_items")
-            # Level 2: tables that reference products AND/OR users
             cur.execute("DELETE FROM invoices")
             cur.execute("DELETE FROM extraction_requests")
             cur.execute("DELETE FROM incoming_orders")
             cur.execute("DELETE FROM transactions")
-            # Level 3: tables with no user-dependent FK
             cur.execute("DELETE FROM products")
-            # Level 4: users (no remaining FKs point here)
             cur.execute("DELETE FROM users")
 
-            # ── Import users with their ORIGINAL ids ──
-            user_count = 0
-            for u in data.get("users", []):
-                cur.execute(
-                    "INSERT INTO users (id, telegram_id, username, role, active, created_at) VALUES (%s, %s, %s, %s, %s, %s)",
-                    (u["id"], u["telegram_id"], u.get("username"), u.get("role", "customer"),
-                     u.get("active", True), u.get("created_at")))
-                # Restore can_extract and first_name if present (version 4+)
-                if "can_extract" in u:
-                    cur.execute("UPDATE users SET can_extract = %s WHERE id = %s", (u["can_extract"], u["id"]))
-                if "first_name" in u and u["first_name"] is not None:
-                    cur.execute("UPDATE users SET first_name = %s WHERE id = %s", (u["first_name"], u["id"]))
-                user_count += 1
-            if user_count > 0:
-                max_uid = max(u["id"] for u in data.get("users", []))
+            # ── Import users (single INSERT with can_extract + first_name) ──
+            users = data.get("users", [])
+            if users:
+                rows = []
+                for u in users:
+                    rows.append((
+                        u["id"], u["telegram_id"], u.get("username"),
+                        u.get("role", "customer"), u.get("active", True),
+                        u.get("created_at"),
+                        u.get("can_extract", False),
+                        u.get("first_name"),
+                    ))
+                cur.executemany("""
+                    INSERT INTO users (id, telegram_id, username, role, active, created_at, can_extract, first_name)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """, rows)
+                max_uid = max(u["id"] for u in users)
                 cur.execute("SELECT setval('users_id_seq', %s)", (max_uid,))
 
-            # ── Import products with their ORIGINAL ids ──
-            prod_count = 0
-            for p in data.get("products", []):
-                cur.execute(
-                    "INSERT INTO products (id, name, quantity, location, minimum_stock, created_at, selling_price) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            # ── Import products ──
+            products = data.get("products", [])
+            if products:
+                rows = [
                     (p["id"], p["name"], p["quantity"], p.get("location", ""),
-                     p.get("minimum_stock", 5), p.get("created_at"), p.get("selling_price", 0)))
-                prod_count += 1
-            if prod_count > 0:
-                max_pid = max(p["id"] for p in data.get("products", []))
+                     p.get("minimum_stock", 5), p.get("created_at"), p.get("selling_price", 0))
+                    for p in products
+                ]
+                cur.executemany("""
+                    INSERT INTO products (id, name, quantity, location, minimum_stock, created_at, selling_price)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """, rows)
+                max_pid = max(p["id"] for p in products)
                 cur.execute("SELECT setval('products_id_seq', %s)", (max_pid,))
 
-            # ── Import transactions (users & products already exist with correct ids) ──
-            tx_count = 0
-            for t in data.get("transactions", []):
-                cur.execute(
-                    "INSERT INTO transactions (id, product_id, type, quantity, user_id, date, reason) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                    (t["id"], t["product_id"], t["type"], t["quantity"], t.get("user_id"), t.get("date"), t.get("reason")))
-                tx_count += 1
-            if tx_count > 0:
-                max_tid = max(t["id"] for t in data.get("transactions", []))
+            # ── Import transactions ──
+            transactions = data.get("transactions", [])
+            if transactions:
+                rows = [
+                    (t["id"], t["product_id"], t["type"], t["quantity"],
+                     t.get("user_id"), t.get("date"), t.get("reason"))
+                    for t in transactions
+                ]
+                cur.executemany("""
+                    INSERT INTO transactions (id, product_id, type, quantity, user_id, date, reason)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """, rows)
+                max_tid = max(t["id"] for t in transactions)
                 cur.execute("SELECT setval('transactions_id_seq', %s)", (max_tid,))
 
-            # ── Import invoices (users already exist with correct ids) ──
-            inv_count = 0
-            for inv in data.get("invoices", []):
-                cur.execute(
-                    "INSERT INTO invoices (id, customer_name, worker_id, admin_id, total_amount, status, created_at, approved_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            # ── Import invoices ──
+            invoices = data.get("invoices", [])
+            if invoices:
+                rows = [
                     (inv["id"], inv["customer_name"], inv.get("worker_id"), inv.get("admin_id"),
                      inv.get("total_amount", 0), inv.get("status", "approved"),
-                     inv.get("created_at"), inv.get("approved_at")))
-                inv_count += 1
-            if inv_count > 0:
-                max_iid = max(inv["id"] for inv in data.get("invoices", []))
+                     inv.get("created_at"), inv.get("approved_at"))
+                    for inv in invoices
+                ]
+                cur.executemany("""
+                    INSERT INTO invoices (id, customer_name, worker_id, admin_id, total_amount, status, created_at, approved_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """, rows)
+                max_iid = max(inv["id"] for inv in invoices)
                 cur.execute("SELECT setval('invoices_id_seq', %s)", (max_iid,))
 
-            # ── Import invoice_items (invoices already exist with correct ids) ──
-            ii_count = 0
-            for ii in data.get("invoice_items", []):
-                cur.execute(
-                    "INSERT INTO invoice_items (id, invoice_id, product_id, product_name, quantity, unit_price, subtotal) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            # ── Import invoice_items ──
+            invoice_items = data.get("invoice_items", [])
+            if invoice_items:
+                rows = [
                     (ii["id"], ii["invoice_id"], ii.get("product_id"), ii["product_name"],
-                     ii["quantity"], ii.get("unit_price", 0), ii.get("subtotal", 0)))
-                ii_count += 1
-            if ii_count > 0:
-                max_iiid = max(ii["id"] for ii in data.get("invoice_items", []))
+                     ii["quantity"], ii.get("unit_price", 0), ii.get("subtotal", 0))
+                    for ii in invoice_items
+                ]
+                cur.executemany("""
+                    INSERT INTO invoice_items (id, invoice_id, product_id, product_name, quantity, unit_price, subtotal)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """, rows)
+                max_iiid = max(ii["id"] for ii in invoice_items)
                 cur.execute("SELECT setval('invoice_items_id_seq', %s)", (max_iiid,))
 
             # ── Import extraction_requests (version 4+) ──
-            er_count = 0
-            for er in data.get("extraction_requests", []):
-                cur.execute(
-                    "INSERT INTO extraction_requests (id, product_id, quantity, requester_id, status, created_at, processed_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            ext_reqs = data.get("extraction_requests", [])
+            if ext_reqs:
+                rows = [
                     (er["id"], er["product_id"], er["quantity"], er.get("requester_id"),
-                     er.get("status", "pending"), er.get("created_at"), er.get("processed_at")))
-                er_count += 1
-            if er_count > 0:
-                max_erid = max(er["id"] for er in data.get("extraction_requests", []))
+                     er.get("status", "pending"), er.get("created_at"), er.get("processed_at"))
+                    for er in ext_reqs
+                ]
+                cur.executemany("""
+                    INSERT INTO extraction_requests (id, product_id, quantity, requester_id, status, created_at, processed_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """, rows)
+                max_erid = max(er["id"] for er in ext_reqs)
                 cur.execute("SELECT setval('extraction_requests_id_seq', %s)", (max_erid,))
 
             # ── Import incoming_orders (version 4+) ──
-            io_count = 0
-            for io in data.get("incoming_orders", []):
-                cur.execute(
-                    "INSERT INTO incoming_orders (id, requester_id, product_name, quantity, status, photo_file_id, created_at, completed_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            inc_orders = data.get("incoming_orders", [])
+            if inc_orders:
+                rows = [
                     (io["id"], io.get("requester_id"), io["product_name"], io["quantity"],
                      io.get("status", "pending"), io.get("photo_file_id"),
-                     io.get("created_at"), io.get("completed_at")))
-                io_count += 1
-            if io_count > 0:
-                max_ioid = max(io["id"] for io in data.get("incoming_orders", []))
+                     io.get("created_at"), io.get("completed_at"))
+                    for io in inc_orders
+                ]
+                cur.executemany("""
+                    INSERT INTO incoming_orders (id, requester_id, product_name, quantity, status, photo_file_id, created_at, completed_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """, rows)
+                max_ioid = max(io["id"] for io in inc_orders)
                 cur.execute("SELECT setval('incoming_orders_id_seq', %s)", (max_ioid,))
 
         conn.commit()
+
         summary = ("✅ تم استيراد البيانات:\n"
-            "  المستخدمين: " + str(user_count) + "\n"
-            "  السلع: " + str(prod_count) + "\n"
-            "  العمليات: " + str(tx_count))
-        if inv_count > 0:
-            summary += "\n  الفواتير: " + str(inv_count)
-        if ii_count > 0:
-            summary += "\n  عناصر الفواتير: " + str(ii_count)
-        if er_count > 0:
-            summary += "\n  طلبات الاستخراج: " + str(er_count)
-        if io_count > 0:
-            summary += "\n  طلبات التوريد: " + str(io_count)
+            "  المستخدمين: " + str(len(users)) + "\n"
+            "  السلع: " + str(len(products)) + "\n"
+            "  العمليات: " + str(len(transactions)))
+        if len(invoices) > 0:
+            summary += "\n  الفواتير: " + str(len(invoices))
+        if len(invoice_items) > 0:
+            summary += "\n  عناصر الفواتير: " + str(len(invoice_items))
+        if len(ext_reqs) > 0:
+            summary += "\n  طلبات الاستخراج: " + str(len(ext_reqs))
+        if len(inc_orders) > 0:
+            summary += "\n  طلبات التوريد: " + str(len(inc_orders))
         return summary
     except Exception as e:
         conn.rollback()
