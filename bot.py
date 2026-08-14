@@ -1359,6 +1359,7 @@ STATE_INVOICE_QTY = "waiting_invoice_qty"
 STATE_INVOICE_PRICE = "waiting_invoice_price_m2"
 STATE_INVOICE_AREA = "waiting_invoice_area"
 STATE_INVOICE_REVIEW = "waiting_invoice_review"
+STATE_RESET_PIN = "waiting_reset_pin"
 
 BTN_ADD = "\U0001f4e6 \u0625\u0636\u0627\u0641\u0629 \u0633\u0644\u0639\u0629"
 BTN_SEARCH = "\U0001f50d \u0628\u062d\u062b"
@@ -1376,6 +1377,7 @@ BTN_LOW_STOCK = "📊 المخزون المنخفض"
 BTN_MOVEMENTS = "📋 الحركة"
 BTN_INCOMING = "🚚 طلبات التوريد"
 BTN_INVOICE = "🧾 إنشاء فاتورة"
+BTN_RESET_STOCK = "🗑 تصفير المخزون"
 # Customer buttons
 BTN_CUST_ALERT = "🔔 تنبيه المخزون"
 BTN_CUST_ADD = "➕ إضافة"
@@ -1819,7 +1821,7 @@ def get_admin_keyboard():
             [BTN_EDIT, BTN_DELETE],
             [users_btn, BTN_BACKUP, BTN_ALERT],
             [BTN_LOW_STOCK, BTN_MOVEMENTS, incoming_btn],
-            [BTN_INVOICE, BTN_UPDATE, BTN_CANCEL],
+            [BTN_INVOICE, BTN_UPDATE, BTN_RESET_STOCK],
         ],
         resize_keyboard=True,
     )
@@ -1976,6 +1978,50 @@ async def callback_add_handler(update, context):
         await query.edit_message_text("\u274c \u062a\u0645 \u0627\u0644\u0625\u0644\u063a\u0627\u0621.")
         user_data.clear()
         await context.bot.send_message(chat_id=query.message.chat_id, text="\U0001f4e6 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629:", reply_markup=get_admin_keyboard())
+
+
+def db_reset_all_stock():
+    """Delete all stock data: products, transactions, invoices, orders, extraction requests."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM invoice_items")
+            cur.execute("DELETE FROM invoices")
+            cur.execute("DELETE FROM extraction_requests")
+            cur.execute("DELETE FROM incoming_orders")
+            cur.execute("DELETE FROM transactions")
+            cur.execute("DELETE FROM products")
+            # Reset sequences
+            cur.execute("SELECT setval('products_id_seq', 1, false)")
+            cur.execute("SELECT setval('transactions_id_seq', 1, false)")
+            cur.execute("SELECT setval('invoices_id_seq', 1, false)")
+            cur.execute("SELECT setval('invoice_items_id_seq', 1, false)")
+            cur.execute("SELECT setval('extraction_requests_id_seq', 1, false)")
+            cur.execute("SELECT setval('incoming_orders_id_seq', 1, false)")
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+async def process_reset_stock(update, context):
+    """Execute full stock reset after confirmation."""
+    try:
+        db_reset_all_stock()
+        await update.message.reply_text(
+            "✅ تم تصفير المخزون بالكامل.\n\n"
+            "📦 السلع: 0\n"
+            "📜 العمليات: 0\n"
+            "🧾 الفواتير: 0\n"
+            "🚚 طلبات التوريد: 0\n\n"
+            "يمكنك البدء بإضافة سلع جديدة.",
+            reply_markup=get_admin_keyboard(),
+        )
+    except Exception as e:
+        await update.message.reply_text("❌ فشل التصفير: " + str(e), reply_markup=get_admin_keyboard())
+    context.user_data.clear()
 
 
 async def process_seller_input(update, context, text):
@@ -3818,7 +3864,7 @@ async def handle_admin_message(update, context):
     bot = context.bot
 
     # In a state - if user clicks an admin button, clear state first
-    admin_buttons = [BTN_ADD, BTN_SEARCH, BTN_ADD_QTY, BTN_REMOVE_QTY, BTN_EDIT, BTN_DELETE, BTN_BACKUP, BTN_ALERT, BTN_UPDATE, BTN_LOW_STOCK, BTN_MOVEMENTS, BTN_INVOICE]
+    admin_buttons = [BTN_ADD, BTN_SEARCH, BTN_ADD_QTY, BTN_REMOVE_QTY, BTN_EDIT, BTN_DELETE, BTN_BACKUP, BTN_ALERT, BTN_UPDATE, BTN_LOW_STOCK, BTN_MOVEMENTS, BTN_INVOICE, BTN_RESET_STOCK]
     # هذه الأزرار ديناميكية (قد تحتوي عدادات)
     dynamic_prefixes = [BTN_USERS, BTN_INCOMING]
     if text in admin_buttons or any(text.startswith(p) for p in dynamic_prefixes):
@@ -3905,6 +3951,21 @@ async def handle_admin_message(update, context):
         if text == BTN_BACKUP:
             await backup_command(update, context)
             return
+        if text == BTN_RESET_STOCK:
+            context.user_data["state"] = STATE_RESET_PIN
+            await update.message.reply_text(
+                "⚠️ تصفير المخزون\n\n"
+                "سيتم حذف:\n"
+                "  • جميع السلع (" + str(len(get_all_products())) + ")\n"
+                "  • جميع العمليات\n"
+                "  • جميع الفواتير\n"
+                "  • جميع طلبات التوريد والاستخراج\n\n"
+                "💾 نصيحة: صدّر نسخة احتياطية أولاً!\n\n"
+                "🔐 أرسل رمز PIN للتأكيد:\n"
+                "(أو أرسل ❌ للإلغاء)",
+                reply_markup=get_input_keyboard(),
+            )
+            return
         if text == BTN_CANCEL:
             await update.message.reply_text("\u274c تم الإلغاء.", reply_markup=get_admin_keyboard())
             return
@@ -3917,6 +3978,19 @@ async def handle_admin_message(update, context):
     if text == BTN_CANCEL:
         context.user_data.clear()
         await update.message.reply_text("\u274c تم الإلغاء.", reply_markup=get_admin_keyboard())
+        return
+
+    # ── Reset Stock PIN Confirmation ──
+    if state == STATE_RESET_PIN:
+        pin = text.strip()
+        if pin == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_admin_keyboard())
+        elif pin == "5614":
+            await process_reset_stock(update, context)
+        else:
+            await update.message.reply_text("❌ رمز PIN خاطئ. تم الإلغاء.", reply_markup=get_admin_keyboard())
+            context.user_data.clear()
         return
 
     # ── Invoice FSM States ──
