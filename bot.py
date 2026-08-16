@@ -1937,6 +1937,7 @@ def get_admin_keyboard():
             [users_btn, BTN_BACKUP, BTN_ALERT],
             [BTN_LOW_STOCK, BTN_MOVEMENTS, incoming_btn],
             [BTN_INVOICE, BTN_UPDATE, BTN_RESET_STOCK],
+            [BTN_CUST_PRICES],
         ],
         resize_keyboard=True,
     )
@@ -3097,6 +3098,16 @@ async def callback_price_tier_handler(update, context):
         await query.edit_message_text("❌ المستخدم غير موجود.")
 
 
+async def callback_prices_close_handler(update, context):
+    """Handle close button on prices list."""
+    query = update.callback_query
+    await query.answer()
+    try:
+        await query.edit_message_text("❌ تم إغلاق قائمة الأسعار.")
+    except Exception:
+        pass
+
+
 async def callback_price_manager_handler(update, context):
     """Toggle price manager permission for a user."""
     query = update.callback_query
@@ -4210,7 +4221,7 @@ async def handle_admin_message(update, context):
     bot = context.bot
 
     # In a state - if user clicks an admin button, clear state first
-    admin_buttons = [BTN_ADD, BTN_SEARCH, BTN_ADD_QTY, BTN_REMOVE_QTY, BTN_EDIT, BTN_DELETE, BTN_BACKUP, BTN_ALERT, BTN_UPDATE, BTN_LOW_STOCK, BTN_MOVEMENTS, BTN_INVOICE, BTN_RESET_STOCK]
+    admin_buttons = [BTN_ADD, BTN_SEARCH, BTN_ADD_QTY, BTN_REMOVE_QTY, BTN_EDIT, BTN_DELETE, BTN_BACKUP, BTN_ALERT, BTN_UPDATE, BTN_LOW_STOCK, BTN_MOVEMENTS, BTN_INVOICE, BTN_RESET_STOCK, BTN_CUST_PRICES]
     # هذه الأزرار ديناميكية (قد تحتوي عدادات)
     dynamic_prefixes = [BTN_USERS, BTN_INCOMING]
     if text in admin_buttons or any(text.startswith(p) for p in dynamic_prefixes):
@@ -4312,6 +4323,16 @@ async def handle_admin_message(update, context):
                 reply_markup=get_input_keyboard(),
             )
             return
+        if text == BTN_CUST_PRICES:
+            context.user_data["state"] = "waiting_admin_price_search"
+            await update.message.reply_text(
+                "💰 بحث في الأسعار\n\n"
+                "🔍 اكتب اسم السلعة لمعرفة أسعارها:\n"
+                "(متوسط السعر وأعلى سعر)\n\n"
+                "أو أرسل * لعرض جميع الأسعار",
+                reply_markup=get_input_keyboard(),
+            )
+            return
         if text == BTN_CANCEL:
             await update.message.reply_text("\u274c تم الإلغاء.", reply_markup=get_admin_keyboard())
             return
@@ -4397,6 +4418,79 @@ async def handle_admin_message(update, context):
             )
         except Exception as e:
             await update.message.reply_text("❌ فشل التحديث: " + str(e), reply_markup=get_admin_keyboard())
+        context.user_data.clear()
+        return
+
+    # State: waiting_admin_price_search
+    if state == "waiting_admin_price_search":
+        if text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_admin_keyboard())
+            return
+        if text.strip() == "*":
+            # Show all products with prices
+            products = get_all_products()
+            if not products:
+                await update.message.reply_text("📭 لا توجد سلع.", reply_markup=get_admin_keyboard())
+                context.user_data.clear()
+                return
+            lines = ["💰 جميع الأسعار:\n"]
+            for p in products:
+                price_low = p.get("price_low")
+                price_high = p.get("price_high")
+                name = p["name"]
+                qty_info = " [" + str(p["quantity"]) + "]"
+                if price_low and float(price_low) > 0 and price_high and float(price_high) > 0:
+                    avg = (float(price_low) + float(price_high)) / 2
+                    fmt_avg = str(int(avg)) if avg == int(avg) else str(avg)
+                    fmt_high = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+                    fmt_low = str(int(price_low)) if price_low == int(price_low) else str(price_low)
+                    lines.append("📦 " + name + qty_info)
+                    lines.append("   📉 أدنى: " + fmt_low + " | 📈 أعلى: " + fmt_high + " | 📊 متوسط: " + fmt_avg)
+                elif price_high and float(price_high) > 0:
+                    fmt = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+                    lines.append("📦 " + name + qty_info)
+                    lines.append("   💰 السعر: " + fmt)
+                else:
+                    lines.append("📦 " + name + qty_info)
+                    lines.append("   ❌ لا يوجد أسعار")
+                lines.append("")
+            await update.message.reply_text("\n".join(lines), reply_markup=get_admin_keyboard())
+            context.user_data.clear()
+            return
+        # Search products and show prices
+        results = search_products(text)
+        if not results:
+            await update.message.reply_text("🔍 لم يتم العثور على نتائج.", reply_markup=get_input_keyboard())
+            return
+        lines = ["💰 نتائج الأسعار:\n"]
+        buttons = []
+        for p in results:
+            price_low = p.get("price_low")
+            price_high = p.get("price_high")
+            name = p["name"]
+            qty_info = " [" + str(p["quantity"]) + "]"
+            if price_low and float(price_low) > 0 and price_high and float(price_high) > 0:
+                avg = (float(price_low) + float(price_high)) / 2
+                fmt_avg = str(int(avg)) if avg == int(avg) else str(avg)
+                fmt_high = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+                fmt_low = str(int(price_low)) if price_low == int(price_low) else str(price_low)
+                lines.append("📦 " + name + qty_info)
+                lines.append("   📉 أدنى: " + fmt_low + " | 📈 أعلى: " + fmt_high + " | 📊 متوسط: " + fmt_avg)
+            elif price_high and float(price_high) > 0:
+                fmt = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+                lines.append("📦 " + name + qty_info)
+                lines.append("   💰 السعر: " + fmt)
+            else:
+                lines.append("📦 " + name + qty_info)
+                lines.append("   ❌ لا يوجد أسعار")
+            lines.append("")
+            buttons.append([InlineKeyboardButton("💲 تعديل أسعار " + name, callback_data="setprice_" + str(p["id"]))])
+        if buttons:
+            buttons.append([InlineKeyboardButton("❌ إغلاق", callback_data="prices_close")])
+            await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+        else:
+            await update.message.reply_text("\n".join(lines), reply_markup=get_admin_keyboard())
         context.user_data.clear()
         return
 
@@ -5603,6 +5697,7 @@ def build_application():
     app.add_handler(CallbackQueryHandler(callback_promote_handler, pattern="^demote_"))
     app.add_handler(CallbackQueryHandler(callback_price_tier_handler, pattern="^ptier_"))
     app.add_handler(CallbackQueryHandler(callback_price_manager_handler, pattern="^pmgr_"))
+    app.add_handler(CallbackQueryHandler(callback_prices_close_handler, pattern="^prices_close$"))
     # Restore handlers - specific patterns first, then generic
     app.add_handler(CallbackQueryHandler(callback_restore_from_email_handler, pattern="^restore_from_email$"))
     app.add_handler(CallbackQueryHandler(callback_add_notify_handler, pattern="^addnotify_"))
