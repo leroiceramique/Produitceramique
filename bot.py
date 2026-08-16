@@ -4464,7 +4464,6 @@ async def handle_admin_message(update, context):
             await update.message.reply_text("🔍 لم يتم العثور على نتائج.", reply_markup=get_input_keyboard())
             return
         lines = ["💰 نتائج الأسعار:\n"]
-        buttons = []
         for p in results:
             price_low = p.get("price_low")
             price_high = p.get("price_high")
@@ -4485,12 +4484,9 @@ async def handle_admin_message(update, context):
                 lines.append("📦 " + name + qty_info)
                 lines.append("   ❌ لا يوجد أسعار")
             lines.append("")
-            buttons.append([InlineKeyboardButton("💲 تعديل أسعار " + name, callback_data="setprice_" + str(p["id"]))])
-        if buttons:
-            buttons.append([InlineKeyboardButton("❌ إغلاق", callback_data="prices_close")])
-            await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
-        else:
-            await update.message.reply_text("\n".join(lines), reply_markup=get_admin_keyboard())
+        lines.append("━━━━━━━━━━━━━━━")
+        lines.append("💡 لتعديل الأسعار: استخدم 🔍 البحث العادي")
+        await update.message.reply_text("\n".join(lines), reply_markup=get_admin_keyboard())
         context.user_data.clear()
         return
 
