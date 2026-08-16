@@ -3108,6 +3108,107 @@ async def callback_prices_close_handler(update, context):
         pass
 
 
+async def callback_user_menu_handler(update, context):
+    """Open sub-menu for managing a single user's permissions."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data  # "umenu_{telegram_id}"
+    try:
+        tid = int(data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        return
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM users WHERE telegram_id = %s", (tid,))
+            row = cur.fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+    if not row:
+        await query.edit_message_text("❌ المستخدم غير موجود.")
+        return
+    u = dict(row)
+    name = u.get("first_name") or u.get("username") or str(tid)
+    # Build current status
+    status_lines = ["⚙️ إدارة: " + name + "\n"]
+    status_lines.append("👤 الحساب: @" + str(tid))
+    # Role
+    if u["role"] == "admin":
+        status_lines.append("🔑 الرتبة: 👑 مدير")
+    else:
+        status_lines.append("🔑 الرتبة: 👤 مستخدم")
+    # Extract
+    if u.get("can_extract"):
+        status_lines.append("📤 الإخراج: ✅ مسموح")
+    else:
+        status_lines.append("📤 الإخراج: ❌ غير مسموح")
+    # Price tier
+    tier = u.get("price_tier") or "none"
+    tier_names = {"low": "💰 سعر أدنى", "high": "💰 سعر أعلى", "none": "💳 بدون"}
+    status_lines.append("💲 المستوى: " + tier_names.get(tier, "💳 بدون"))
+    # Price manager
+    if u.get("can_manage_prices"):
+        status_lines.append("📊 إدارة الأسعار: ✅ مسموح")
+    else:
+        status_lines.append("📊 إدارة الأسعار: ❌ غير مسموح")
+
+    # Build action buttons
+    btns = []
+    # Row 1: Role (promote/demote) — only if not main admin
+    if tid not in ADMIN_IDS:
+        if u["role"] == "customer":
+            btns.append([InlineKeyboardButton("👑 ترقية لمدير", callback_data="promote_" + str(tid))])
+        elif u["role"] == "admin":
+            btns.append([InlineKeyboardButton("👤 إزالة إدارة", callback_data="demote_" + str(tid))])
+    # Row 2: Extract permission
+    if tid not in ADMIN_IDS:
+        if u.get("can_extract"):
+            btns.append([InlineKeyboardButton("📤❌ سحب صلاحية الإخراج", callback_data="extract_" + str(tid) + "_off")])
+        else:
+            btns.append([InlineKeyboardButton("📤✅ منح صلاحية الإخراج", callback_data="extract_" + str(tid) + "_on")])
+    # Row 3: Price tier
+    if tid not in ADMIN_IDS:
+        if tier == "none":
+            btns.append([InlineKeyboardButton("💰 تعيين سعر أدنى", callback_data="ptier_" + str(tid) + "_low"),
+                         InlineKeyboardButton("💰 تعيين سعر أعلى", callback_data="ptier_" + str(tid) + "_high")])
+        elif tier == "low":
+            btns.append([InlineKeyboardButton("💰 تحويل لسعر أعلى", callback_data="ptier_" + str(tid) + "_high"),
+                         InlineKeyboardButton("❌ إزالة المستوى", callback_data="ptier_" + str(tid) + "_none")])
+        elif tier == "high":
+            btns.append([InlineKeyboardButton("💰 تحويل لسعر أدنى", callback_data="ptier_" + str(tid) + "_low"),
+                         InlineKeyboardButton("❌ إزالة المستوى", callback_data="ptier_" + str(tid) + "_none")])
+    # Row 4: Price manager
+    if tid not in ADMIN_IDS:
+        if u.get("can_manage_prices"):
+            btns.append([InlineKeyboardButton("📊❌ سحب إدارة الأسعار", callback_data="pmgr_rev_" + str(tid))])
+        else:
+            btns.append([InlineKeyboardButton("📊➕ تعيين إدارة أسعار", callback_data="pmgr_" + str(tid))])
+    # Row 5: Close
+    btns.append([InlineKeyboardButton("🔙 رجوع للمستخدمين", callback_data="umenu_back")])
+
+    await query.edit_message_text("\n".join(status_lines), reply_markup=InlineKeyboardMarkup(btns))
+
+
+async def callback_user_menu_back_handler(update, context):
+    """Go back to users list from user sub-menu."""
+    query = update.callback_query
+    await query.answer()
+    # Re-run users_command to refresh the list
+    update.callback_query = query
+    # Create a fake update with the query's chat/user info
+    class FakeUpdate:
+        def __init__(self, query):
+            self.effective_user = query.from_user
+            self.effective_chat = query.message.chat
+            self.message = query.message
+    fake = FakeUpdate(query)
+    await users_command(fake, context)
+
+
 async def callback_price_manager_handler(update, context):
     """Toggle price manager permission for a user."""
     query = update.callback_query
@@ -3437,41 +3538,25 @@ async def users_command(update, context):
     promote_buttons = []
     for u in approved:
         name = (u.get("first_name") or u.get("username") or str(u["telegram_id"]))[:18]
+        # Build status tags
+        tags = []
+        if u["role"] == "admin":
+            tags.append("👑")
+        if u.get("can_extract"):
+            tags.append("📤")
         tier = u.get("price_tier") or "none"
-        tier_label = {"low": "💰ج", "high": "💰د", "none": "💳"}.get(tier, "💳")
-        if u["role"] == "customer":
-            promote_buttons.append([InlineKeyboardButton(
-                "👑 ترقية: " + name, callback_data="promote_" + str(u["telegram_id"])
-            )])
-        elif u["role"] == "admin" and u["telegram_id"] not in ADMIN_IDS:
-            promote_buttons.append([InlineKeyboardButton(
-                "👤 إزالة إدارة: " + name, callback_data="demote_" + str(u["telegram_id"])
-            )])
-        # Price tier button (skip ADMIN_IDS)
-        if u["telegram_id"] not in ADMIN_IDS:
-            if tier == "low":
-                tier_btn_label = tier_label + " سعر أدنى: " + name
-                tier_next = "high"
-            elif tier == "high":
-                tier_btn_label = tier_label + " سعر أعلى: " + name
-                tier_next = "none"
-            else:
-                tier_btn_label = tier_label + " بدون سعر: " + name
-                tier_next = "low"
-            promote_buttons.append([InlineKeyboardButton(
-                tier_btn_label, callback_data="ptier_" + str(u["telegram_id"]) + "_" + tier_next
-            )])
-        # Price manager button (skip ADMIN_IDS — they already have full access)
-        if u["telegram_id"] not in ADMIN_IDS:
-            is_pmgr = u.get("can_manage_prices", False)
-            if is_pmgr:
-                promote_buttons.append([InlineKeyboardButton(
-                    "💲❌ سحب إدارة أسعار: " + name, callback_data="pmgr_rev_" + str(u["telegram_id"])
-                )])
-            else:
-                promote_buttons.append([InlineKeyboardButton(
-                    "💲➕ تعيين إدارة أسعار: " + name, callback_data="pmgr_" + str(u["telegram_id"])
-                )])
+        if tier == "low":
+            tags.append("💰ج")
+        elif tier == "high":
+            tags.append("💰د")
+        if u.get("can_manage_prices"):
+            tags.append("📊")
+        tag_str = " ".join(tags) + " " if tags else ""
+        # Single button per user: opens sub-menu
+        promote_buttons.append([InlineKeyboardButton(
+            "⚙️ " + name + " " + tag_str,
+            callback_data="umenu_" + str(u["telegram_id"])
+        )])
 
     msg_lines = ["⚙️ إدارة المستخدمين\n"]
     if pending:
@@ -3485,17 +3570,12 @@ async def users_command(update, context):
         msg_lines.append("✅ لا يوجد طلبات معلقة.")
     msg_lines.append("")
     msg_lines.append("✅ المستخدمون المفعلين (" + str(len(approved)) + "):")
+    msg_lines.append("👑 مدير | 👤 مستخدم | 📤 إخراج | 📊 إدارة أسعار")
+    msg_lines.append("💰ج سعر أدنى | 💰د سعر أعلى\n")
+    msg_lines.append("اضغط ⚙️ بجانب أي مستخدم لإدارة صلاحياته:")
     for u in approved:
-        role_icon = "👑" if u["role"] == "admin" else "👤"
         name = u.get("first_name") or u.get("username") or str(u["telegram_id"])
-        tier = u.get("price_tier")
-        tier_txt = ""
-        if tier == "low":
-            tier_txt = " [سعر أدنى]"
-        elif tier == "high":
-            tier_txt = " [سعر أعلى]"
-        pmgr_txt = " 📊[مدير أسعار]" if u.get("can_manage_prices") else ""
-        msg_lines.append("  " + role_icon + " " + name + tier_txt + pmgr_txt)
+        msg_lines.append("  " + name)
 
     # أزرار الترقية أسفل الرسالة
     if promote_buttons:
@@ -5699,6 +5779,8 @@ def build_application():
     app.add_handler(CallbackQueryHandler(callback_price_tier_handler, pattern="^ptier_"))
     app.add_handler(CallbackQueryHandler(callback_price_manager_handler, pattern="^pmgr_"))
     app.add_handler(CallbackQueryHandler(callback_prices_close_handler, pattern="^prices_close$"))
+    app.add_handler(CallbackQueryHandler(callback_user_menu_handler, pattern="^umenu_"))
+    app.add_handler(CallbackQueryHandler(callback_user_menu_back_handler, pattern="^umenu_back$"))
     # Restore handlers - specific patterns first, then generic
     app.add_handler(CallbackQueryHandler(callback_restore_from_email_handler, pattern="^restore_from_email$"))
     app.add_handler(CallbackQueryHandler(callback_add_notify_handler, pattern="^addnotify_"))
