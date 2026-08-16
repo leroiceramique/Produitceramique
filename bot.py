@@ -273,8 +273,10 @@ SCHEMA_SQL = """\nCREATE TABLE IF NOT EXISTS users (
     first_name  VARCHAR(255),
     role        VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (role IN ('admin', 'customer', 'pending')),
     active      BOOLEAN NOT NULL DEFAULT TRUE,
-    can_extract   BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    can_extract       BOOLEAN NOT NULL DEFAULT FALSE,
+    can_manage_prices BOOLEAN NOT NULL DEFAULT FALSE,
+    price_tier        VARCHAR(10) DEFAULT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS products (
@@ -283,6 +285,9 @@ CREATE TABLE IF NOT EXISTS products (
     quantity       INTEGER NOT NULL DEFAULT 0,
     location       VARCHAR(255) DEFAULT '',
     minimum_stock  INTEGER NOT NULL DEFAULT 5,
+    selling_price  NUMERIC(12,2) NOT NULL DEFAULT 0,
+    price_low      NUMERIC(12,2) NOT NULL DEFAULT 0,
+    price_high     NUMERIC(12,2) NOT NULL DEFAULT 0,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -433,6 +438,25 @@ CREATE TABLE IF NOT EXISTS bot_settings (
             -- Migration: add selling_price to products
             DO $$ BEGIN
                 ALTER TABLE products ADD COLUMN IF NOT EXISTS selling_price NUMERIC(12,2) NOT NULL DEFAULT 0;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            -- Migration: add price_low and price_high to products
+            DO $$ BEGIN
+                ALTER TABLE products ADD COLUMN IF NOT EXISTS price_low NUMERIC(12,2) NOT NULL DEFAULT 0;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            DO $$ BEGIN
+                ALTER TABLE products ADD COLUMN IF NOT EXISTS price_high NUMERIC(12,2) NOT NULL DEFAULT 0;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            -- Migration: add price_tier to users
+            DO $$ BEGIN
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS price_tier VARCHAR(10) DEFAULT NULL;
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+            -- Migration: add can_manage_prices to users
+            DO $$ BEGIN
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS can_manage_prices BOOLEAN NOT NULL DEFAULT FALSE;
             EXCEPTION WHEN OTHERS THEN NULL;
             END $$;
             -- Migration: allow invoice_items.product_id to be NULL (for manual products)
@@ -767,7 +791,7 @@ def db_export_backup():
             products = [dict(r) for r in cur.fetchall()]
             cur.execute("SELECT * FROM transactions ORDER BY id")
             transactions = [dict(r) for r in cur.fetchall()]
-            cur.execute("SELECT id, telegram_id, username, role, active, can_extract, first_name, created_at FROM users ORDER BY id")
+            cur.execute("SELECT id, telegram_id, username, role, active, can_extract, can_manage_prices, first_name, price_tier, created_at FROM users ORDER BY id")
             users = [dict(r) for r in cur.fetchall()]
             cur.execute("SELECT * FROM invoices ORDER BY id")
             invoices = [dict(r) for r in cur.fetchall()]
@@ -825,11 +849,13 @@ def db_import_backup(data):
                         u.get("role", "customer"), u.get("active", True),
                         u.get("created_at"),
                         u.get("can_extract", False),
+                        u.get("can_manage_prices", False),
                         u.get("first_name"),
+                        u.get("price_tier"),
                     ))
                 cur.executemany("""
-                    INSERT INTO users (id, telegram_id, username, role, active, created_at, can_extract, first_name)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO users (id, telegram_id, username, role, active, created_at, can_extract, can_manage_prices, first_name, price_tier)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, rows)
                 max_uid = max(u["id"] for u in users)
                 cur.execute("SELECT setval('users_id_seq', %s)", (max_uid,))
@@ -839,12 +865,13 @@ def db_import_backup(data):
             if products:
                 rows = [
                     (p["id"], p["name"], p["quantity"], p.get("location", ""),
-                     p.get("minimum_stock", 5), p.get("created_at"), p.get("selling_price", 0))
+                     p.get("minimum_stock", 5), p.get("created_at"), p.get("selling_price", 0),
+                     p.get("price_low", 0), p.get("price_high", 0))
                     for p in products
                 ]
                 cur.executemany("""
-                    INSERT INTO products (id, name, quantity, location, minimum_stock, created_at, selling_price)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    INSERT INTO products (id, name, quantity, location, minimum_stock, created_at, selling_price, price_low, price_high)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, rows)
                 max_pid = max(p["id"] for p in products)
                 cur.execute("SELECT setval('products_id_seq', %s)", (max_pid,))
@@ -1170,6 +1197,64 @@ def db_update_quantity(product_id, change, transaction_type):
         release_connection(conn)
 
 
+def db_update_product_prices(product_id, price_low, price_high):
+    """Update price_low and price_high for a product."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "UPDATE products SET price_low = %s, price_high = %s WHERE id = %s "
+                "RETURNING id, name, quantity, price_low, price_high",
+                (price_low, price_high, product_id))
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("المنتج غير موجود.")
+            conn.commit()
+            return dict(row)
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+def db_set_user_price_tier(telegram_id, tier):
+    """Set price_tier for a user. tier: 'low', 'high', or None to clear."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "UPDATE users SET price_tier = %s WHERE telegram_id = %s RETURNING id, telegram_id, username, price_tier",
+                (tier, telegram_id))
+            row = cur.fetchone()
+            conn.commit()
+            return dict(row) if row else None
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
+def set_price_manager_permission(telegram_id, allowed):
+    """Grant or revoke price management permission."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET can_manage_prices = %s WHERE telegram_id = %s RETURNING id",
+                (allowed, telegram_id),
+            )
+            updated = cur.fetchone() is not None
+        conn.commit()
+        return updated
+    except Exception as e:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+
+
 def db_delete_product(product_id):
     conn = get_connection()
     try:
@@ -1374,6 +1459,8 @@ STATE_INVOICE_PRICE = "waiting_invoice_price_m2"
 STATE_INVOICE_AREA = "waiting_invoice_area"
 STATE_INVOICE_REVIEW = "waiting_invoice_review"
 STATE_RESET_PIN = "waiting_reset_pin"
+STATE_WAITING_PRICE_LOW = "waiting_price_low"
+STATE_WAITING_PRICE_HIGH = "waiting_price_high"
 
 BTN_ADD = "\U0001f4e6 \u0625\u0636\u0627\u0641\u0629 \u0633\u0644\u0639\u0629"
 BTN_SEARCH = "\U0001f50d \u0628\u062d\u062b"
@@ -1401,6 +1488,7 @@ BTN_CUST_MOVEMENTS = "📋 الحركة"
 BTN_CUST_CANCEL = "❌ إلغاء"
 BTN_CUST_ORDER = "📦 طلب توريد"
 BTN_CUST_MY_ORDERS = "📋 طلباتي"
+BTN_CUST_PRICES = "💰 الأسعار"
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1569,8 +1657,21 @@ async def send_low_stock_alerts(bot):
         # Products that LEFT low stock (restocked)
         left_ids = set(_previously_low_stock.keys()) - set(current.keys())
         if left_ids:
+            # Fetch fresh data for restocked products (old cache has stale quantity)
+            fresh = {}
+            if left_ids:
+                conn = get_connection()
+                try:
+                    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                        cur.execute("SELECT * FROM products WHERE id = ANY(%s)", (list(left_ids),))
+                        fresh = {r["id"]: dict(r) for r in cur.fetchall()}
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                finally:
+                    release_connection(conn)
             for pid in left_ids:
-                prod = _previously_low_stock[pid]
+                prod = fresh.get(pid) or _previously_low_stock[pid]
                 name = prod["name"]
                 lower_name = name.lower().strip()
                 if lower_name in ("plante pcs", "plante", "120/60pcs", "120/60 pcs", "120/60"):
@@ -1859,6 +1960,7 @@ def get_customer_keyboard():
             [BTN_CUST_SEARCH, BTN_CUST_REMOVE, BTN_CUST_ADD],
             [BTN_CUST_ORDER],
             [BTN_CUST_MY_ORDERS],
+            [BTN_CUST_PRICES],
             [BTN_CUST_ALERT],
             [BTN_CUST_MOVEMENTS],
             [BTN_CUST_CANCEL],
@@ -2325,15 +2427,46 @@ async def _show_product_detail(update, context, product):
     qty = p["quantity"]
     unit_ar = _get_unit_ar(p["name"])
     text = p["name"] + "\n\n" + "📦 الكمية: " + str(qty) + " " + unit_ar + " " + icon
-    pid = str(p["id"])
+    # Show prices
+    pid_str = str(p["id"])
     user_id = update.effective_user.id if update.effective_user else 0
     admin_view = is_admin(user_id)
-    keyboard = InlineKeyboardMarkup([
+    price_low = p.get("price_low")
+    price_high = p.get("price_high")
+    # Show prices: admin and price managers see both, regular users see avg + high
+    if admin_view:
+        # Admin sees both prices
+        if price_low and float(price_low) > 0:
+            fmt = str(int(price_low)) if price_low == int(price_low) else str(price_low)
+            text += "\n💰 السعر الأدنى: " + fmt
+        if price_high and float(price_high) > 0:
+            fmt = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+            text += "\n💰 السعر الأعلى: " + fmt
+    else:
+        # User sees average and highest price (for reference only)
+        if price_low and float(price_low) > 0 and price_high and float(price_high) > 0:
+            avg = (float(price_low) + float(price_high)) / 2
+            fmt_avg = str(int(avg)) if avg == int(avg) else str(avg)
+            fmt_high = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+            text += "\n💰 متوسط السعر: " + fmt_avg
+            text += "\n💰 أعلى سعر: " + fmt_high
+        elif price_high and float(price_high) > 0:
+            fmt = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+            text += "\n💰 السعر: " + fmt
+    pid = str(p["id"])
+    buttons = [
         [
             InlineKeyboardButton("➕ إضافة", callback_data="pact_add_" + pid),
             InlineKeyboardButton("➖ إخراج", callback_data="pact_rem_" + pid),
         ],
-    ])
+    ]
+    if admin_view:
+        buttons.append([InlineKeyboardButton("💲 تعديل الأسعار", callback_data="setprice_" + pid)])
+    # Price managers also see the edit button
+    db_user_check = get_user(user_id)
+    if db_user_check and db_user_check.get("can_manage_prices") and not admin_view:
+        buttons.append([InlineKeyboardButton("💲 تعديل الأسعار", callback_data="setprice_" + pid)])
+    keyboard = InlineKeyboardMarkup(buttons)
     if hasattr(update, 'callback_query') and update.callback_query:
         await update.callback_query.edit_message_text(text, reply_markup=keyboard)
     else:
@@ -2439,8 +2572,10 @@ async def _show_all_movements(update, context, admin_view=True):
         }
         for d in range(6, -1, -1):
             day = today - datetime.timedelta(days=d)
-            day_str = day.strftime("%Y-%m-%d")
             wd = day.weekday()
+            if wd == 4:  # skip Friday
+                continue
+            day_str = day.strftime("%Y-%m-%d")
             if d == 0:
                 label = "📅 " + weekday_ar.get(wd, "") + " " + day.strftime("%d/%m") + " (اليوم)"
             else:
@@ -2472,8 +2607,10 @@ async def callback_mov_date_handler(update, context):
         }
         for d in range(6, -1, -1):
             day = today - datetime.timedelta(days=d)
-            day_str = day.strftime("%Y-%m-%d")
             wd = day.weekday()
+            if wd == 4:  # skip Friday
+                continue
+            day_str = day.strftime("%Y-%m-%d")
             if d == 0:
                 label = "📅 " + weekday_ar.get(wd, "") + " " + day.strftime("%d/%m") + " (اليوم)"
             else:
@@ -2656,6 +2793,84 @@ async def callback_product_action_handler(update, context):
             await query.edit_message_text("❌ حدث خطأ.")
         except Exception:
             pass
+
+
+async def callback_set_price_handler(update, context):
+    """Handle admin/price-manager click on 'تعديل الأسعار' — starts price entry flow."""
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(query.from_user.id):
+        # Check if user is a price manager
+        db_user = get_user(query.from_user.id)
+        if not db_user or not db_user.get("can_manage_prices"):
+            await query.answer("❌ للمديرين فقط.", show_alert=True)
+            return
+    data = query.data  # "setprice_{product_id}"
+    parts = data.split("_", 1)
+    if len(parts) != 2:
+        return
+    try:
+        product_id = int(parts[1])
+    except ValueError:
+        return
+    # Fetch product
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT id, name, price_low, price_high FROM products WHERE id = %s", (product_id,))
+            row = cur.fetchone()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        release_connection(conn)
+    if not row:
+        await query.edit_message_text("❌ المنتج غير موجود.")
+        return
+    product = dict(row)
+    context.user_data["price_product"] = product
+    _set_state(context, STATE_WAITING_PRICE_LOW)
+    old_low = product.get("price_low", 0)
+    old_high = product.get("price_high", 0)
+    text = (
+        "💲 تعديل أسعار: " + product["name"] + "\n\n"
+        + "الأسعار الحالية:\n"
+        + "  💰 السعر الأدنى: " + str(int(old_low) if old_low == int(old_low) else old_low) + "\n"
+        + "  💰 السعر الأعلى: " + str(int(old_high) if old_high == int(old_high) else old_high) + "\n\n"
+        + "أرسل السعر الأدنى:"
+    )
+    try:
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ إلغاء", callback_data="setprice_cancel")]
+        ]))
+    except Exception:
+        await context.bot.send_message(chat_id=query.message.chat_id, text=text)
+
+
+async def callback_set_price_cancel_handler(update, context):
+    """Cancel price setting flow."""
+    query = update.callback_query
+    await query.answer()
+    context.user_data.clear()
+    try:
+        await query.edit_message_text("❌ تم إلغاء تعديل الأسعار.")
+    except Exception:
+        pass
+    # Send appropriate keyboard
+    user_id = query.from_user.id
+    if is_admin(user_id):
+        try:
+            await context.bot.send_message(chat_id=query.message.chat_id, text="✅ القائمة:", reply_markup=get_admin_keyboard())
+        except Exception:
+            pass
+    else:
+        try:
+            await context.bot.send_message(chat_id=query.message.chat_id, text="✅ القائمة:", reply_markup=get_customer_keyboard())
+        except Exception:
+            pass
+
+
 #  SHOW PRODUCTS LIST
 # ═══════════════════════════════════════════════════════════
 
@@ -2849,6 +3064,89 @@ async def callback_promote_handler(update, context):
         logging.info("[USERS] " + action + " user " + str(target_id))
     else:
         await query.edit_message_text("⚠️ لم يتم تطبيق التغيير.")
+
+
+async def callback_price_tier_handler(update, context):
+    """Toggle price tier for a user: none → low → high → none."""
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ للمديرين فقط.", show_alert=True)
+        return
+    data = query.data  # "ptier_{telegram_id}_{next_tier}"
+    parts = data.split("_", 2)
+    if len(parts) != 3:
+        return
+    try:
+        tid = int(parts[1])
+        next_tier = parts[2]
+    except (ValueError, IndexError):
+        return
+    tier_value = next_tier if next_tier in ("low", "high") else None
+    try:
+        result = db_set_user_price_tier(tid, tier_value)
+    except Exception as e:
+        await query.edit_message_text("❌ خطأ: " + str(e))
+        return
+    tier_names = {"low": "💰سعر أدنى", "high": "💰سعر أعلى", "none": "💳بدون سعر"}
+    if result:
+        name = result.get("username") or str(tid)
+        new_tier = result.get("price_tier") or "none"
+        await query.edit_message_text("✅ تم تعيين <b>" + name + "</b>: " + tier_names.get(new_tier, ""), parse_mode=ParseMode.HTML)
+    else:
+        await query.edit_message_text("❌ المستخدم غير موجود.")
+
+
+async def callback_price_manager_handler(update, context):
+    """Toggle price manager permission for a user."""
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ للمديرين فقط.", show_alert=True)
+        return
+    data = query.data  # "pmgr_{telegram_id}" or "pmgr_rev_{telegram_id}"
+    if data.startswith("pmgr_rev_"):
+        # Revoke
+        try:
+            tid = int(data.split("_")[-1])
+        except ValueError:
+            return
+        try:
+            set_price_manager_permission(tid, False)
+            db_u = get_user(tid)
+            uname = db_u.get("first_name") or db_u.get("username") or str(tid) if db_u else str(tid)
+            await query.edit_message_text("❌ تم سحب صلاحية إدارة الأسعار من <b>" + uname + "</b>", parse_mode=ParseMode.HTML)
+            try:
+                await context.bot.send_message(
+                    chat_id=tid,
+                    text="❌ تم سحب صلاحية إدارة الأسعار من حسابك.",
+                )
+            except Exception:
+                pass
+        except Exception as e:
+            await query.edit_message_text("❌ خطأ: " + str(e))
+        return
+    elif data.startswith("pmgr_"):
+        # Grant
+        try:
+            tid = int(data.split("_")[1])
+        except (ValueError, IndexError):
+            return
+        try:
+            set_price_manager_permission(tid, True)
+            db_u = get_user(tid)
+            uname = db_u.get("first_name") or db_u.get("username") or str(tid) if db_u else str(tid)
+            await query.edit_message_text("✅ تم منح صلاحية إدارة الأسعار لـ <b>" + uname + "</b>", parse_mode=ParseMode.HTML)
+            try:
+                await context.bot.send_message(
+                    chat_id=tid,
+                    text="✅ تم منحك صلاحية إدارة الأسعار!\nالآن يمكنك تعديل أسعار السلع.",
+                )
+            except Exception:
+                pass
+        except Exception as e:
+            await query.edit_message_text("❌ خطأ: " + str(e))
+        return
 
 
 # ── Backup Command ─────────────────────────────────────
@@ -3124,10 +3422,12 @@ async def users_command(update, context):
                 InlineKeyboardButton("❌", callback_data="reject_" + str(u["telegram_id"])),
             ])
 
-    # أزرار الترقية/الإزالة للمفعلين
+    # أزرار الترقية/الإزالة والمستوى السعر للمفعلين
     promote_buttons = []
     for u in approved:
         name = (u.get("first_name") or u.get("username") or str(u["telegram_id"]))[:18]
+        tier = u.get("price_tier") or "none"
+        tier_label = {"low": "💰ج", "high": "💰د", "none": "💳"}.get(tier, "💳")
         if u["role"] == "customer":
             promote_buttons.append([InlineKeyboardButton(
                 "👑 ترقية: " + name, callback_data="promote_" + str(u["telegram_id"])
@@ -3136,6 +3436,31 @@ async def users_command(update, context):
             promote_buttons.append([InlineKeyboardButton(
                 "👤 إزالة إدارة: " + name, callback_data="demote_" + str(u["telegram_id"])
             )])
+        # Price tier button (skip ADMIN_IDS)
+        if u["telegram_id"] not in ADMIN_IDS:
+            if tier == "low":
+                tier_btn_label = tier_label + " سعر أدنى: " + name
+                tier_next = "high"
+            elif tier == "high":
+                tier_btn_label = tier_label + " سعر أعلى: " + name
+                tier_next = "none"
+            else:
+                tier_btn_label = tier_label + " بدون سعر: " + name
+                tier_next = "low"
+            promote_buttons.append([InlineKeyboardButton(
+                tier_btn_label, callback_data="ptier_" + str(u["telegram_id"]) + "_" + tier_next
+            )])
+        # Price manager button (skip ADMIN_IDS — they already have full access)
+        if u["telegram_id"] not in ADMIN_IDS:
+            is_pmgr = u.get("can_manage_prices", False)
+            if is_pmgr:
+                promote_buttons.append([InlineKeyboardButton(
+                    "💲❌ سحب إدارة أسعار: " + name, callback_data="pmgr_rev_" + str(u["telegram_id"])
+                )])
+            else:
+                promote_buttons.append([InlineKeyboardButton(
+                    "💲➕ تعيين إدارة أسعار: " + name, callback_data="pmgr_" + str(u["telegram_id"])
+                )])
 
     msg_lines = ["⚙️ إدارة المستخدمين\n"]
     if pending:
@@ -3152,7 +3477,14 @@ async def users_command(update, context):
     for u in approved:
         role_icon = "👑" if u["role"] == "admin" else "👤"
         name = u.get("first_name") or u.get("username") or str(u["telegram_id"])
-        msg_lines.append("  " + role_icon + " " + name)
+        tier = u.get("price_tier")
+        tier_txt = ""
+        if tier == "low":
+            tier_txt = " [سعر أدنى]"
+        elif tier == "high":
+            tier_txt = " [سعر أعلى]"
+        pmgr_txt = " 📊[مدير أسعار]" if u.get("can_manage_prices") else ""
+        msg_lines.append("  " + role_icon + " " + name + tier_txt + pmgr_txt)
 
     # أزرار الترقية أسفل الرسالة
     if promote_buttons:
@@ -4007,6 +4339,67 @@ async def handle_admin_message(update, context):
             context.user_data.clear()
         return
 
+    # ── Price Setting FSM States ──
+    if state == STATE_WAITING_PRICE_LOW:
+        if text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_admin_keyboard())
+            return
+        product = context.user_data.get("price_product")
+        if not product:
+            context.user_data.clear()
+            await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_admin_keyboard())
+            return
+        try:
+            price_low = float(text.strip())
+            if price_low < 0:
+                await update.message.reply_text("❌ السعر يجب أن يكون 0 أو أكثر.\nأرسل السعر الأدنى:", reply_markup=get_input_keyboard())
+                return
+        except ValueError:
+            await update.message.reply_text("❌ أرسل رقما صحيحا.\nأرسل السعر الأدنى:", reply_markup=get_input_keyboard())
+            return
+        context.user_data["price_low_val"] = price_low
+        _set_state(context, STATE_WAITING_PRICE_HIGH)
+        await update.message.reply_text(
+            "💲 " + product["name"] + "\n\n"
+            "✅ السعر الأدنى: " + str(int(price_low) if price_low == int(price_low) else price_low) + "\n\n"
+            "أرسل السعر الأعلى:",
+            reply_markup=get_input_keyboard()
+        )
+        return
+
+    if state == STATE_WAITING_PRICE_HIGH:
+        if text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_admin_keyboard())
+            return
+        product = context.user_data.get("price_product")
+        price_low = context.user_data.get("price_low_val", 0)
+        if not product:
+            context.user_data.clear()
+            await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_admin_keyboard())
+            return
+        try:
+            price_high = float(text.strip())
+            if price_high < 0:
+                await update.message.reply_text("❌ السعر يجب أن يكون 0 أو أكثر.\nأرسل السعر الأعلى:", reply_markup=get_input_keyboard())
+                return
+        except ValueError:
+            await update.message.reply_text("❌ أرسل رقما صحيحا.\nأرسل السعر الأعلى:", reply_markup=get_input_keyboard())
+            return
+        try:
+            result = db_update_product_prices(product["id"], price_low, price_high)
+            await update.message.reply_text(
+                "✅ تم تحديث أسعار " + result["name"] + ":\n\n"
+                "💰 السعر الأدنى: " + str(int(price_low) if price_low == int(price_low) else price_low) + "\n"
+                "💰 السعر الأعلى: " + str(int(price_high) if price_high == int(price_high) else price_high),
+                reply_markup=get_admin_keyboard()
+            )
+        except Exception as e:
+            await update.message.reply_text("❌ فشل التحديث: " + str(e), reply_markup=get_admin_keyboard())
+        context.user_data.clear()
+        return
+
     # ── Invoice FSM States ──
     if state == STATE_INVOICE_CUSTOMER:
         customer_name = text.strip()
@@ -4288,10 +4681,14 @@ async def handle_admin_message(update, context):
             context.user_data.clear()
             await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_admin_keyboard())
             return
+        if text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_admin_keyboard())
+            return
         parsed = parse_crt_input(text)
         if parsed is None:
             unit = _get_unit_code(product["name"])
-            await update.message.reply_text("❌ أرسل عددا صحيحا.\nمثال: 10 أو 10" + unit, reply_markup=get_input_keyboard())
+            await update.message.reply_text("❌ أرسل عددا صحيحا.\nمثال: 10 أو 10" + unit, reply_markup=get_admin_keyboard())
             return
         qty = parsed
         try:
@@ -4376,7 +4773,7 @@ async def handle_customer_message(update, context):
     user = update.effective_user
 
     # Handle customer buttons (clear state first)
-    cust_buttons = [BTN_CUST_ALERT, BTN_CUST_ADD, BTN_CUST_REMOVE, BTN_CUST_SEARCH, BTN_CUST_MOVEMENTS, BTN_CUST_CANCEL, BTN_CUST_ORDER, BTN_CUST_MY_ORDERS]
+    cust_buttons = [BTN_CUST_ALERT, BTN_CUST_ADD, BTN_CUST_REMOVE, BTN_CUST_SEARCH, BTN_CUST_MOVEMENTS, BTN_CUST_CANCEL, BTN_CUST_ORDER, BTN_CUST_MY_ORDERS, BTN_CUST_PRICES]
     if text in cust_buttons:
         context.user_data.clear()
         state = None
@@ -4411,6 +4808,15 @@ async def handle_customer_message(update, context):
             await _show_all_movements(update, context, admin_view=False)
             return
 
+        if text == BTN_CUST_PRICES:
+            _set_state(context, "waiting_cust_price_search")
+            await update.message.reply_text(
+                "💰 بحث في الأسعار\n\n"
+                "🔍 اكتب اسم السلعة لمعرفة أسعارها:\n"
+                "(متوسط السعر وأعلى سعر)",
+            )
+            return
+
     # State: waiting for product name from button
     if state == "waiting_cust_search":
         if text == BTN_CUST_CANCEL:
@@ -4418,6 +4824,44 @@ async def handle_customer_message(update, context):
             await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_customer_keyboard())
             return
         await process_search(update, context, text, admin_view=False)
+        context.user_data.clear()
+        return
+
+    # State: waiting_cust_price_search
+    if state == "waiting_cust_price_search":
+        if text == BTN_CUST_CANCEL or text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_customer_keyboard())
+            return
+        # Search products and show prices
+        results = search_products(text)
+        if not results:
+            await update.message.reply_text("🔍 لم يتم العثور على نتائج.", reply_markup=get_customer_keyboard())
+            context.user_data.clear()
+            return
+        lines = ["💰 نتائج الأسعار:\n"]
+        for p in results:
+            price_low = p.get("price_low")
+            price_high = p.get("price_high")
+            name = p["name"]
+            if price_low and float(price_low) > 0 and price_high and float(price_high) > 0:
+                avg = (float(price_low) + float(price_high)) / 2
+                fmt_avg = str(int(avg)) if avg == int(avg) else str(avg)
+                fmt_high = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+                fmt_low = str(int(price_low)) if price_low == int(price_low) else str(price_low)
+                lines.append("📦 " + name)
+                lines.append("   💰 متوسط: " + fmt_avg + " د.ج")
+                lines.append("   📈 أعلى: " + fmt_high + " د.ج")
+                lines.append("   📉 أدنى: " + fmt_low + " د.ج")
+            elif price_high and float(price_high) > 0:
+                fmt = str(int(price_high)) if price_high == int(price_high) else str(price_high)
+                lines.append("📦 " + name)
+                lines.append("   💰 السعر: " + fmt + " د.ج")
+            else:
+                lines.append("📦 " + name)
+                lines.append("   ❌ لا يوجد أسعار مسجلة")
+            lines.append("")
+        await update.message.reply_text("\n".join(lines), reply_markup=get_customer_keyboard())
         context.user_data.clear()
         return
 
@@ -4444,10 +4888,14 @@ async def handle_customer_message(update, context):
             context.user_data.clear()
             await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_customer_keyboard())
             return
+        if text == BTN_CUST_CANCEL or text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_customer_keyboard())
+            return
         parsed = parse_crt_input(text)
         if parsed is None:
             unit = _get_unit_code(product["name"])
-            await update.message.reply_text("❌ أرسل عددا صحيحا." + chr(10) + "مثال: 10 أو 10" + unit)
+            await update.message.reply_text("❌ أرسل عددا صحيحا." + chr(10) + "مثال: 10 أو 10" + unit, reply_markup=get_customer_keyboard())
             return
         qty = parsed
         try:
@@ -4486,45 +4934,64 @@ async def handle_customer_message(update, context):
         context.user_data.clear()
         return
 
-    # State: waiting_extract_qty
-    if state == "waiting_extract_qty":
-        product = context.user_data.get("cust_product")
+    # ── Price Setting FSM States (for price managers who are customers) ──
+    if state == STATE_WAITING_PRICE_LOW:
+        if text == BTN_CUST_CANCEL or text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_customer_keyboard())
+            return
+        product = context.user_data.get("price_product")
         if not product:
             context.user_data.clear()
             await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_customer_keyboard())
             return
-        parsed = parse_crt_input(text)
-        if parsed is None:
-            await update.message.reply_text("❌ أرسل عددا صحيحا.")
+        try:
+            price_low = float(text.strip())
+            if price_low < 0:
+                await update.message.reply_text("❌ السعر يجب أن يكون 0 أو أكثر.\nأرسل السعر الأدنى:", reply_markup=get_input_keyboard())
+                return
+        except ValueError:
+            await update.message.reply_text("❌ أرسل رقما صحيحا.\nأرسل السعر الأدنى:", reply_markup=get_input_keyboard())
             return
-        qty = parsed
-        if qty <= 0:
-            await update.message.reply_text("❌ الكمية يجب أن تكون أكبر من 0.")
+        context.user_data["price_low_val"] = price_low
+        _set_state(context, STATE_WAITING_PRICE_HIGH)
+        await update.message.reply_text(
+            "💲 " + product["name"] + "\n\n"
+            "✅ السعر الأدنى: " + str(int(price_low) if price_low == int(price_low) else price_low) + "\n\n"
+            "أرسل السعر الأعلى:",
+            reply_markup=get_input_keyboard()
+        )
+        return
+
+    if state == STATE_WAITING_PRICE_HIGH:
+        if text == BTN_CUST_CANCEL or text == BTN_CANCEL:
+            context.user_data.clear()
+            await update.message.reply_text("❌ تم الإلغاء.", reply_markup=get_customer_keyboard())
             return
-        db_user = get_user(user.id)
-        if not db_user:
-            await update.message.reply_text("❌ حسابك غير مسجل.")
+        product = context.user_data.get("price_product")
+        price_low = context.user_data.get("price_low_val", 0)
+        if not product:
+            context.user_data.clear()
+            await update.message.reply_text("❌ حدث خطأ.", reply_markup=get_customer_keyboard())
             return
         try:
-            req = create_extraction_request(product["id"], qty, db_user["id"])
-            unit_ar = _get_unit_ar(product["name"])
-            msg = "📨 تم إرسال طلب الإخراج!" + chr(10) + chr(10) + "📦 " + product["name"] + chr(10) + "📦 الكمية: " + str(qty) + " " + unit_ar + chr(10) + chr(10) + "⏳ بانتظار موافقة المدير."
-            await update.message.reply_text(msg)
-            for admin_id in ADMIN_IDS:
-                try:
-                    requester_name = user.first_name or user.username or str(user.id)
-                    unit = _get_unit_code(product["name"])
-                    admin_msg = "🔔 طلب إخراج جديد:" + chr(10) + chr(10) + "👤 " + requester_name + chr(10) + "📦 " + product["name"] + chr(10) + "📦 الكمية: " + str(qty) + " " + unit + chr(10) + chr(10) + "موافقة على إلاخراج هذا الطلب؟"
-                    kb = InlineKeyboardMarkup([
-                        [InlineKeyboardButton("✅ موافقة", callback_data="ext_approve_" + str(req["id"])),
-                         InlineKeyboardButton("❌ رفض", callback_data="ext_reject_" + str(req["id"]))],
-                    ])
-                    await context.bot.send_message(chat_id=admin_id, text=admin_msg, reply_markup=kb)
-                except Exception as e:
-                    logging.error("[EXTRACT] Notify admin failed: " + str(e))
+            price_high = float(text.strip())
+            if price_high < 0:
+                await update.message.reply_text("❌ السعر يجب أن يكون 0 أو أكثر.\nأرسل السعر الأعلى:", reply_markup=get_input_keyboard())
+                return
+        except ValueError:
+            await update.message.reply_text("❌ أرسل رقما صحيحا.\nأرسل السعر الأعلى:", reply_markup=get_input_keyboard())
+            return
+        try:
+            result = db_update_product_prices(product["id"], price_low, price_high)
+            await update.message.reply_text(
+                "✅ تم تحديث أسعار " + result["name"] + ":\n\n"
+                "💰 السعر الأدنى: " + str(int(price_low) if price_low == int(price_low) else price_low) + "\n"
+                "💰 السعر الأعلى: " + str(int(price_high) if price_high == int(price_high) else price_high),
+                reply_markup=get_customer_keyboard()
+            )
         except Exception as e:
-            logging.error("[EXTRACT] Request failed: " + str(e))
-            await update.message.reply_text("❌ حدث خطأ: " + str(e))
+            await update.message.reply_text("❌ فشل التحديث: " + str(e), reply_markup=get_customer_keyboard())
         context.user_data.clear()
         return
 
@@ -4659,13 +5126,10 @@ async def _show_pending_extractions(update, context):
             pass
 
 async def callback_extract_request_handler(update, context):
-    """Handle member click on request extract button."""
+    """Handle member click on request extract button — direct execution, no approval needed."""
     query = update.callback_query
     await query.answer()
     user_id = query.from_user.id
-    if not can_extract(user_id):
-        await query.answer("❌ ليس لديك صلاحية الإخراج.", show_alert=True)
-        return
     data = query.data
     try:
         product_id = int(data.split("_")[2])
@@ -4688,13 +5152,14 @@ async def callback_extract_request_handler(update, context):
         return
     product = dict(row)
     context.user_data["cust_product"] = product
-    _set_state(context, "waiting_extract_qty")
+    context.user_data["pact_action"] = "remove"
+    _set_state(context, "waiting_pact_qty")
     unit = _get_unit_code(product["name"])
     unit_ar = _get_unit_ar(product["name"])
     text = (
         "📦 " + product["name"]
         + " (المتوفر: " + str(product["quantity"]) + " " + unit + ")"
-        + "\n➖ طلب إخراج " + unit_ar
+        + "\n➖ إخراج " + unit_ar
         + "\nأرسل العدد (" + unit + "):"
     )
     try:
@@ -5136,6 +5601,8 @@ def build_application():
     app.add_handler(CallbackQueryHandler(callback_approval_handler, pattern="^(approve|reject)_"))
     app.add_handler(CallbackQueryHandler(callback_promote_handler, pattern="^promote_"))
     app.add_handler(CallbackQueryHandler(callback_promote_handler, pattern="^demote_"))
+    app.add_handler(CallbackQueryHandler(callback_price_tier_handler, pattern="^ptier_"))
+    app.add_handler(CallbackQueryHandler(callback_price_manager_handler, pattern="^pmgr_"))
     # Restore handlers - specific patterns first, then generic
     app.add_handler(CallbackQueryHandler(callback_restore_from_email_handler, pattern="^restore_from_email$"))
     app.add_handler(CallbackQueryHandler(callback_add_notify_handler, pattern="^addnotify_"))
@@ -5146,6 +5613,8 @@ def build_application():
     app.add_handler(CallbackQueryHandler(callback_admin_done_handler, pattern="^admin_done$"))
     app.add_handler(CallbackQueryHandler(callback_product_select_handler, pattern="^psel_"))
     app.add_handler(CallbackQueryHandler(callback_product_action_handler, pattern="^pact_"))
+    app.add_handler(CallbackQueryHandler(callback_set_price_handler, pattern="^setprice_"))
+    app.add_handler(CallbackQueryHandler(callback_set_price_cancel_handler, pattern="^setprice_cancel$"))
     app.add_handler(CallbackQueryHandler(callback_extract_perm_handler, pattern="^ext_grant_"))
     app.add_handler(CallbackQueryHandler(callback_extract_perm_handler, pattern="^ext_revoke_"))
     app.add_handler(CallbackQueryHandler(callback_extract_perm_handler, pattern="^ext_pending_list$"))
