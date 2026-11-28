@@ -380,6 +380,11 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
   display:flex;align-items:center;justify-content:center;gap:9px;font-weight:800}
 .gbtn:active{filter:brightness(.96) !important}
 .conline{color:#23a55a;font-weight:800}
+/* ─── v208: كل زر من لوحة الإعدادات يعرض بطاقته فقط — بطلب المالك ─── */
+#v-set .setback{display:none;margin:0 0 12px}
+#v-set.single .setback{display:flex;align-items:center;gap:8px}
+#v-set.single > :not([data-target]):not(.setback):not(.vt){display:none !important}
+#v-set.single > [data-target]:not(.setprof){display:block !important}   /* الهدف يظهر دائماً حتى مع display:none سطري قديم — بلا مسّ بطاقة الملف المرنة */
 </style>
 </head>
 <body>
@@ -599,6 +604,11 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
     <!-- الإعدادات v41 -->
     <section class="view" id="v-set">
       <h2 class="vt">الإعدادات</h2>
+      <!-- v208: شريط رجوع — يظهر فقط في وضع «البطاقة الواحدة» الذي تنطلق
+           منه أزرار لوحة الإعدادات (الملف الشخصي، الثيمات، التحديثات) -->
+      <div class="setback" id="setBackBar">
+        <button class="btn mini gray" id="setBackBtn">↩ رجوع</button>
+      </div>
       <div class="card setprof" id="setProfCard">
         <div class="avwrap">
           <img id="pAv" class="avatar" alt="" style="display:none">
@@ -2240,6 +2250,7 @@ $("#dlgPassGo").addEventListener("click", async () => {
           const me = await api("/api/me");
           showApp(me);
           toast("🔑 تم التغيير وبقيت داخل التطبيق ✅");
+          setSingleMode(null);   /* v208: إعدادات كاملة بعد تغيير كلمة المرور */
           switchView("v-set");
         }
       } catch (e2) { showLogin(false); }
@@ -2784,6 +2795,7 @@ function renderPanelProfile() {
   }
 }
 function openSetPanel() {
+  S.setBackView = (document.querySelector(".view.on") || {}).id || "v-home";   /* v208: وجهة ↩ رجوع */
   renderPanelProfile();
   syncBugDot();
   $("#spBcast").style.display = (S.perms.users || S.perms.admin) ? "" : "none";
@@ -2803,8 +2815,31 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSetPanel();
 });
 /* الانتقال إلى بطاقة داخل صفحة الإعدادات مع تمييزها بوميضة */
-function gotoSetCard(cardId) {
+/* v208: وضع البطاقة الواحدة — بطلب المالك: «من المفروض كل زر يعرض
+   المطلوب فقط منه». الملف الشخصي = الصورة والاسم المعروض واسم الدخول
+   فقط بلا ثيمات ولا تحديثات ولا أمان، والثيمات والتحديثات بالمثل.
+   وزر ↩ رجوع يعيدك إلى الشاشة التي فتحت منها اللوحة. */
+function setSingleMode(ids) {
+  const sec = $("#v-set");
+  if (!sec) return;
+  const list = Array.isArray(ids) ? ids : (ids ? [ids] : []);   /* v208: بطاقة أو مجموعة عناصر */
+  if (!list.length) {
+    sec.classList.remove("single");
+    sec.querySelectorAll(":scope > [data-target]").forEach((el) => el.removeAttribute("data-target"));
+    return;
+  }
+  sec.classList.add("single");
+  sec.querySelectorAll(":scope > [data-target]").forEach((el) => el.removeAttribute("data-target"));
+  list.forEach((id) => { const _c8 = $("#" + id); if (_c8) _c8.setAttribute("data-target", "1"); });
+}
+$("#setBackBtn").addEventListener("click", () => {
+  setSingleMode(null);
+  switchView((S && S.setBackView) || "v-home");
+});
+function gotoSetCard(cardId, single) {
   closeSetPanel();
+  setSingleMode(single === true ? cardId : (single || null));   /* v208: بطاقة أو مجموعة */
+
   switchView("v-set");
   setTimeout(() => {
     const c = $("#" + cardId);
@@ -2814,13 +2849,13 @@ function gotoSetCard(cardId) {
     setTimeout(() => c.classList.remove("flashhl"), 1600);
   }, 60);
 }
-$("#spProfile").addEventListener("click", () => gotoSetCard("setProfCard"));
-$("#spTheme").addEventListener("click", () => gotoSetCard("orgThemeCard"));
+$("#spProfile").addEventListener("click", () => gotoSetCard("setProfCard", true));   /* v208: الملف الشخصي فقط */
+$("#spTheme").addEventListener("click", () => gotoSetCard("orgThemeCard", true));    /* v208: الثيمات فقط */
 $("#spNotif").addEventListener("click", () => { closeSetPanel(); openNotifCenter(); });
 $("#spBcast").addEventListener("click", openBcastUI);
 $("#spBug").addEventListener("click", openBugUI);
 $("#spUpdate").addEventListener("click", () => {
-  closeSetPanel();
+  gotoSetCard("setUpdCard", ["setUpdCard", "btnChkUpd", "setAbout"]);   /* v208: بطاقة التحديث وأزرارها */
   const unlock = lockBtn($("#btnChkUpd"), "جارٍ الفحص…");
   checkAppUpdate(true).finally(() => { if (unlock) unlock(); });
 });
