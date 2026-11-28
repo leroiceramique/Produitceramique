@@ -13218,7 +13218,7 @@ PWA_ALLOWED_ORIGINS = tuple(
     o.strip().rstrip("/") for o in os.getenv(
         "PWA_ALLOWED_ORIGINS", PWA_PAGES_URL).split(",") if o.strip())
 PWA_SESSION_HEADER = "X-Session-Token"
-PWA_VERSION = "83"  # v206 = مركز الإعدادات أعلى اليمين بطلب المالك: لوحة منسدلة من ⚙️ (صورة الحساب والملف الشخصي، الثيمات، تنبيه المستخدمين، الإبلاغ عن الأخطاء 🐞 بواجهة تستهلك /api/bug/*، التحديثات، الأمان، التثبيت، الخروج) + 🔔 عاد زر الإشعارات إلى الهيدر على الجهة اليسرى بالكامل مقابل ⚙️ + الأيقونة المضمنة (الأساسية والاحتياطية) أصبحت شارة «إدارة المخزون» الذهبية بهوية الملصق الرسمي في كل مسارات /icon.png + تنبيه جماعي 📣 يستهلك /api/broadcast/* السجل في CHANGELOG.md. السابق v193 = التصدير الديناميكي الكامل: كل جدول مرتبط بـ users بمفتاح أجنبي (تشات، مصروفات، صلاحيات، OTP، تذكر الدخول...) يُصدَّر ويُستعاد ديناميكياً من المخطط نفسه بترتيب توبولوجي — الفحص الذاتي كشف أن الانحراف أوسع من جداول المصادقة وحدها فصار هذا النوع كله مستحيلاً بنيوياً. السابق v180 = النسخ الاحتياطي الكامل أخيراً: جداول المصادقة الثلاثة (كلمات مرور الدخول pwa_auth + الجلسات pwa_sessions + التسجيلات pwa_registrations) تُصدَّر في كل نسخة احتياطية وتُستعاد منها — نهاية الحادثة التي كان أي استيراد فيها يمسح كل كلمات المرور وكل الجلسات عبر ON DELETE CASCADE فيخرج الجميع ولا يدخل أحد إلا بحساب جديد — + لقطة أمان تلقائية قبل أي استيراد (قرص + قناة النسخ) تجعل التراجع ضغطة واحدة + حارس صاحب البوت على كل مسارات تنفيذ الاستيراد. السجل في CHANGELOG.md. السابق v179 = الثيم الحقيقي بطلب المالك — نهاية «مجرد الألوان»: وضع عرض كامل يقلب شكل التطبيق بالكامل (☀️ نهاري / 🌙 ليلي / 📱 حسب النظام) بمعاينات مصغّرة حية وتتبع حي لإعدادات الهاتف في وضع «حسب النظام»، ولون الهوية (16 هوية) فوق الوضع لا بديلاً عنه — والحفظ كامل الوضع+الهوية على حساب المستخدم وحده (عمود theme_mode) فيتبعه على كل الأجهزة ولا يظهر لغيره + تصحيح فادح في حذف الفاتورة: الفاتورة إثبات تسليم نهائي — سلعتها خرجت للمخزون لحظة إنشائها فحذفها تنظيف للسجل والشاشة فقط بلا أي إرجاع للمخزون، بنافذة تأكيد بنص صريح. السابق v178 = الثيمات الشخصية المنفردة: 16 هوية احترافية عالمية (واتساب، فيسبوك، تويتر إكس، تيكتوك، كانفا، إنستغرام، تلغرام، سبوتيفاي + الثمانية السابقة) — كل مستخدم يعتمد ثيمه على حسابه وحده (عمود users.theme) ولا يُطبَّق على بقية المستخدمين حتى ولو من المدير — نهاية «الثيم المؤسسي» الجماعي + الفواتير السابقة (أحدث + السجل) خلف زر واحد داخل قسم إنشاء الفاتورة فلا تملأ الشاشة + حذف فاتورة بتأكيد ضغطتين مع إرجاع محاسبي آمن للسلع للمخزون (نفس قواعد الاستبدال v102). السابق v177 = واجهة الترحيل المؤقت (مرة واحدة): التطبيق الأصلي بدل PWA بتحميل مباشر من gofile + طلب حذف النسخة القديمة + مميزات النسخة الجديدة — لا تظهر داخل التطبيق (WebView) ولا بعد أي ضغطة. السابق v176 = تحسين إنشاء الفاتورة بطلب المالك (قسم قليل الاستخدام لصعوبته): الحساب بالعلب للمنتجات m² (نموذج التفكير الطبيعي للبائع — يكتب 10 علب فتُحسب 14.4m² تلقائياً) + سلع يدوية خارج المخزون بالوحدات الثلاث (وسم [قطع]/plante في الخادم) + تعديل أي سطر في السلة بلمسته + مسودة محفوظة تبقى بعد إغلاق التطبيق + تحذير المخزون المتوفر قبل الإضافة + زبائن أخيرون بضغطة + تذكّر آخر عامل + تقريب القطع الكسرية في الخادم بدل قطعها. السجل في CHANGELOG.md. السابق v174 = تصحيح v173 بطلب المالك: زر الإعدادات ⚙️ بجانب التنبيهات وصفحة الإعدادات (v-set) بكامل وظائفها تبقى كما هي — وتُزال «الواجهة الانتقالية» (الشريط الأصلي الأفقي «النظام الكامل — واجهة انتقالية» وزرّاه) من التطبيق الأندرويدي عبر APK v57 (ترقيع ثنائي يحفظ كل كود v56 ومصادقة Google الحقيقية) — ومهام الشاشة الانتقالية تنتقل إلى صفحة الإعدادات: قسم «حساب Google» أسفل الثيمات مباشرة + «فحص وجود تحديث جديد» أسفل قسم Google — الحالة الحقيقية من قاعدة البيانات (google_linked_at) لكل مستخدم عبر /api/me، والربط عبر المسار الرسمي نفسه بلا أي نظام جديد، وإزالة كل إضافات v173 من الرئيسية واللوحة المنبثقة. السجل في CHANGELOG.md
+PWA_VERSION = "84"  # v207 = إصلاح «حدث خطأ حاول مرة أخرى» عند حذف طلبات العضوية المعلقة والحسابات نهائياً: جدول pwa_remember (رموز «تذكّرني») كان يُستخدم في 12 مساراً دون أي عبارة إنشاء في المخطط — فكان الحذف النهائي وحذف حساب التطبيق ودمج المكرر ودخول التذكّر تصطدم جميعها بـ UndefinedTable وتتراجع المعاملة ويبقى الطلب عالقاً مع رسالة الخطأ العامة؛ أُضيف إنشاء الجدول بفهارسه + حصن شمول الحذف النهائي (تخطي أي جدول غائب + حذف المصروفات ذات RESTRICT وإضافتها لبطاقة الأثر) + حصن حذف حساب التطبيق + حصن نقل جداول المصادقة في الدمج + دخول التذكّر لا يُسقط الجلسة إن فشل رمزه. السابق v206 = مركز الإعدادات أعلى اليمين بطلب المالك: لوحة منسدلة من ⚙️ (صورة الحساب والملف الشخصي، الثيمات، تنبيه المستخدمين، الإبلاغ عن الأخطاء 🐞 بواجهة تستهلك /api/bug/*، التحديثات، الأمان، التثبيت، الخروج) + 🔔 عاد زر الإشعارات إلى الهيدر على الجهة اليسرى بالكامل مقابل ⚙️ + الأيقونة المضمنة (الأساسية والاحتياطية) أصبحت شارة «إدارة المخزون» الذهبية بهوية الملصق الرسمي في كل مسارات /icon.png + تنبيه جماعي 📣 يستهلك /api/broadcast/* السجل في CHANGELOG.md. السابق v193 = التصدير الديناميكي الكامل: كل جدول مرتبط بـ users بمفتاح أجنبي (تشات، مصروفات، صلاحيات، OTP، تذكر الدخول...) يُصدَّر ويُستعاد ديناميكياً من المخطط نفسه بترتيب توبولوجي — الفحص الذاتي كشف أن الانحراف أوسع من جداول المصادقة وحدها فصار هذا النوع كله مستحيلاً بنيوياً. السابق v180 = النسخ الاحتياطي الكامل أخيراً: جداول المصادقة الثلاثة (كلمات مرور الدخول pwa_auth + الجلسات pwa_sessions + التسجيلات pwa_registrations) تُصدَّر في كل نسخة احتياطية وتُستعاد منها — نهاية الحادثة التي كان أي استيراد فيها يمسح كل كلمات المرور وكل الجلسات عبر ON DELETE CASCADE فيخرج الجميع ولا يدخل أحد إلا بحساب جديد — + لقطة أمان تلقائية قبل أي استيراد (قرص + قناة النسخ) تجعل التراجع ضغطة واحدة + حارس صاحب البوت على كل مسارات تنفيذ الاستيراد. السجل في CHANGELOG.md. السابق v179 = الثيم الحقيقي بطلب المالك — نهاية «مجرد الألوان»: وضع عرض كامل يقلب شكل التطبيق بالكامل (☀️ نهاري / 🌙 ليلي / 📱 حسب النظام) بمعاينات مصغّرة حية وتتبع حي لإعدادات الهاتف في وضع «حسب النظام»، ولون الهوية (16 هوية) فوق الوضع لا بديلاً عنه — والحفظ كامل الوضع+الهوية على حساب المستخدم وحده (عمود theme_mode) فيتبعه على كل الأجهزة ولا يظهر لغيره + تصحيح فادح في حذف الفاتورة: الفاتورة إثبات تسليم نهائي — سلعتها خرجت للمخزون لحظة إنشائها فحذفها تنظيف للسجل والشاشة فقط بلا أي إرجاع للمخزون، بنافذة تأكيد بنص صريح. السابق v178 = الثيمات الشخصية المنفردة: 16 هوية احترافية عالمية (واتساب، فيسبوك، تويتر إكس، تيكتوك، كانفا، إنستغرام، تلغرام، سبوتيفاي + الثمانية السابقة) — كل مستخدم يعتمد ثيمه على حسابه وحده (عمود users.theme) ولا يُطبَّق على بقية المستخدمين حتى ولو من المدير — نهاية «الثيم المؤسسي» الجماعي + الفواتير السابقة (أحدث + السجل) خلف زر واحد داخل قسم إنشاء الفاتورة فلا تملأ الشاشة + حذف فاتورة بتأكيد ضغطتين مع إرجاع محاسبي آمن للسلع للمخزون (نفس قواعد الاستبدال v102). السابق v177 = واجهة الترحيل المؤقت (مرة واحدة): التطبيق الأصلي بدل PWA بتحميل مباشر من gofile + طلب حذف النسخة القديمة + مميزات النسخة الجديدة — لا تظهر داخل التطبيق (WebView) ولا بعد أي ضغطة. السابق v176 = تحسين إنشاء الفاتورة بطلب المالك (قسم قليل الاستخدام لصعوبته): الحساب بالعلب للمنتجات m² (نموذج التفكير الطبيعي للبائع — يكتب 10 علب فتُحسب 14.4m² تلقائياً) + سلع يدوية خارج المخزون بالوحدات الثلاث (وسم [قطع]/plante في الخادم) + تعديل أي سطر في السلة بلمسته + مسودة محفوظة تبقى بعد إغلاق التطبيق + تحذير المخزون المتوفر قبل الإضافة + زبائن أخيرون بضغطة + تذكّر آخر عامل + تقريب القطع الكسرية في الخادم بدل قطعها. السجل في CHANGELOG.md. السابق v174 = تصحيح v173 بطلب المالك: زر الإعدادات ⚙️ بجانب التنبيهات وصفحة الإعدادات (v-set) بكامل وظائفها تبقى كما هي — وتُزال «الواجهة الانتقالية» (الشريط الأصلي الأفقي «النظام الكامل — واجهة انتقالية» وزرّاه) من التطبيق الأندرويدي عبر APK v57 (ترقيع ثنائي يحفظ كل كود v56 ومصادقة Google الحقيقية) — ومهام الشاشة الانتقالية تنتقل إلى صفحة الإعدادات: قسم «حساب Google» أسفل الثيمات مباشرة + «فحص وجود تحديث جديد» أسفل قسم Google — الحالة الحقيقية من قاعدة البيانات (google_linked_at) لكل مستخدم عبر /api/me، والربط عبر المسار الرسمي نفسه بلا أي نظام جديد، وإزالة كل إضافات v173 من الرئيسية واللوحة المنبثقة. السجل في CHANGELOG.md
 # (v172 = تصحيح بلاغا المالك: إلغاء تبويب «المعلقة» الثاني (كان زراً مكرراً لنفس الخدمة) — الاكتفاء ببطاقة «الطلبات المعلقة» الأصلية المثبتة منذ v170 ولا تختفي حتى بصفر طلبات + كبت دائم لحوار «تحديث جديد» عبر localStorage بدل الكبت الجلسي + إسكات إشعار «تحديث 56» المتكرر بضبط app_version.json إلى 55 (الحزمة متاحة يدوياً). السجل في CHANGELOG.md
 # (v171 = «تبويب «⏳ المعلقة» ثابت في صف التبويبات مثل الرئيسية/المخزون/الطلبات/المستخدمين (يفتح شاشة الطلبات على مقطع المعلقة مباشرة، وبصلاحية admin/pending/supply_order، وتمييز إضاءة مستقل عن تبويب الطلبات) + قياسات ومصانع إضافة السلعة متقابلة: شبكة 2-3 بالسطر على الهاتف و4-5 على السطح بدل القائمة العمودية الطويلة» — السجل في CHANGELOG.md
 # (v170 = «عودة تفاصيل السلعة من سجل الحركة + بطاقة الطلبات المعلقة ذاتية الشفاء (نهاية اختفائها دقائق ثم عودتها: مراقب DOM يعيدها فوراً وتثبيت أزرار الطلبات للمالك حتى مع خريطة صلاحيات ناقصة لحظياً) + قمع النقرة التي تلي الضغطة المطوّلة (الإلغاء يبقى للمطوّلة وحدها) + فحص إصدار الخادم عند كل عودة للتطبيق — التحديثات القادمة كلها مباشرة دون نسخة APK» — السجل في CHANGELOG.md
@@ -13392,6 +13392,20 @@ CREATE TABLE IF NOT EXISTS pwa_sessions (
     expires_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pwa_sessions_user ON pwa_sessions(user_id);
+
+-- ═══ v207: جدول رموز «تذكّرني» (v48) — كان يُستخدم في 12 مساراً (الدخول
+-- بالتذكّر، الحذف النهائي، حذف حساب التطبيق، دمج الحسابات، النسخ الاحتياطي)
+-- دون أن توجد عبارة إنشائه في أي مخطط إطلاقاً (فُقدت عبر إعادة الكتابات)،
+-- فكان أي حذف نهائي لطلب عضوية أو حساب يصطدم بـ UndefinedTable
+-- ويعيد «حدث خطأ حاول مرة أخرى» والصف يبقى كما هو بعد التراجع الكامل.
+CREATE TABLE IF NOT EXISTS pwa_remember (
+    token_hash CHAR(64) PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pwa_remember_user ON pwa_remember(user_id);
+CREATE INDEX IF NOT EXISTS idx_pwa_remember_exp ON pwa_remember(expires_at);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id        SERIAL PRIMARY KEY,
@@ -22556,7 +22570,8 @@ window.v167Details = function (uid, tid, name) {
         + row("فواتير بصفته منفذاً (تبقى وتُنزع نسبته)", c.inv_worker || 0)
         + row("فواتير بصفته مديراً", c.inv_admin || 0)
         + row("سجلات عمليات", c.audit || 0)
-        + row("طلبات تسجيل بنفس بريده", c.regs || 0);
+        + row("طلبات تسجيل بنفس بريده", c.regs || 0)
+        + row("مصروفات سجلها", c.exp || 0);
     })
     .catch(function (e) { $("#d167Body").textContent = "تعذر الجلب: " + e.message; });
   $("#dlgDet167").showModal();
@@ -22579,6 +22594,7 @@ window.v167Purge = function (uid, tid, name) {
         + li("حركات مخزون", im.txn || 0) + li("أوامر توريد", im.supply || 0)
         + li("طلبات سحب", im.extr || 0) + li("فواتير بصفته مديراً", im.inv_admin || 0)
         + li("سجلات عمليات", im.audit || 0) + li("طلبات تسجيل ببريده", im.regs || 0)
+        + li("مصروفات سجلها", im.exp || 0)
         + "</ul><p>فواتيره بصفته منفذاً (" + (im.inv_worker || 0) + ") تبقى في السجل المالي وتُنزع نسبته منها فقط.</p>";
     })
     .catch(function (e) { $("#p167Body").textContent = "تعذر حساب الأثر: " + e.message; });
@@ -23754,6 +23770,15 @@ def _merge_two_users(dst_id, src_id, delete_src):
                 "display_name = COALESCE(NULLIF(display_name, ''), %s) "
                 "WHERE id = %s",
                 (s_email, s_phone, s_avatar, bool(s_verified), s_display, dst_id))
+            # v207: جداول المصادقة تُنقل بشرط وجودها — جدول غائب (كما كان
+            # pwa_remember غائباً عن كل المخططات) لا يُسقط الدمج كله.
+            cur.execute("SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = CURRENT_SCHEMA()")
+            _mhave = set()
+            for _mr in cur.fetchall():
+                _mv = list(_mr.values())[0] if isinstance(_mr, dict) else _mr[0]
+                if _mv:
+                    _mhave.add(str(_mv))
             for sql, prm in [
                 ("UPDATE pwa_sessions SET user_id = %s WHERE user_id = %s", (dst_id, src_id)),
                 ("UPDATE pwa_remember SET user_id = %s WHERE user_id = %s", (dst_id, src_id)),
@@ -23764,6 +23789,10 @@ def _merge_two_users(dst_id, src_id, delete_src):
                  (dst_id, src_id, dst_id)),
                 ("DELETE FROM notification_reads WHERE user_id = %s", (src_id,)),
             ]:
+                _mw = sql.split()
+                _mtbl = _mw[1] if _mw[0] == "UPDATE" else (_mw[2] if len(_mw) > 2 else "")
+                if _mtbl and _mtbl not in _mhave:
+                    continue
                 cur.execute(sql, prm)
             for sql, key, prm in [
                 ("UPDATE transactions SET user_id = %s WHERE user_id = %s",
@@ -28263,7 +28292,7 @@ def _pwa_user_impact_counts(cur, uid, email):
     (جدول غائب/قاعدة منشغلة) هبوط آمن لعدّاد لكل جدول على حدة — البطاقة تُعرض
     دائماً ولا يُرفع استثناء أبداً. القراءة بالاسم والموضع معاً (RealDictCursor
     يعيد قاموساً بأسماء الأعمدة — القراءة الموضعية القديمة كانت ترمي KeyError)."""
-    keys = ("txn", "supply", "extr", "deliv", "inv_worker", "inv_admin", "audit", "sess", "regs")
+    keys = ("txn", "supply", "extr", "deliv", "inv_worker", "inv_admin", "audit", "sess", "regs", "exp")
     try:
         cur.execute(
             "SELECT "
@@ -28275,8 +28304,9 @@ def _pwa_user_impact_counts(cur, uid, email):
             "(SELECT COUNT(*) FROM invoices WHERE admin_id = %s) AS inv_admin, "
             "(SELECT COUNT(*) FROM audit_log WHERE user_id = %s) AS audit, "
             "(SELECT COUNT(*) FROM pwa_sessions WHERE user_id = %s AND expires_at > NOW()) AS sess, "
-            "(SELECT COUNT(*) FROM pwa_registrations WHERE lower(email) = %s) AS regs",
-            (uid, uid, uid, uid, uid, uid, uid, uid, (email or "").lower()))
+            "(SELECT COUNT(*) FROM pwa_registrations WHERE lower(email) = %s) AS regs, "
+            "(SELECT COUNT(*) FROM expenses WHERE user_id = %s) AS exp",
+            (uid, uid, uid, uid, uid, uid, uid, uid, (email or "").lower(), uid))
         row = cur.fetchone()
         if row is not None:
             vals = list(row.values()) if isinstance(row, dict) else list(row)
@@ -28298,7 +28328,8 @@ def _pwa_user_impact_counts(cur, uid, email):
              ("inv_worker", "invoices", "worker_id"),
              ("inv_admin", "invoices", "admin_id"),
              ("audit", "audit_log", "user_id"),
-             ("sess", "pwa_sessions", "user_id"))
+             ("sess", "pwa_sessions", "user_id"),
+             ("exp", "expenses", "user_id"))
     out = {}
     for k, tbl, col in specs:
         try:
@@ -28415,26 +28446,51 @@ def _pwa_api_user_purge(user, uid=None, tid=None, confirm_name=""):
             if confirm_name.strip() != name:
                 return {"ok": False, "message": "الاسم المكتوب لا يطابق اسم الحساب — الحذف أُلغي."}
             # ── المعاملة: الأبناء أولاً ثم صف users ──
-            cur.execute("DELETE FROM audit_log WHERE user_id = %s", (uid_v,))
-            cur.execute("DELETE FROM pending_deliveries WHERE user_id = %s", (uid_v,))
-            cur.execute("DELETE FROM invoices WHERE admin_id = %s", (uid_v,))
-            cur.execute("DELETE FROM incoming_orders WHERE requester_id = %s", (uid_v,))
-            cur.execute("DELETE FROM extraction_requests WHERE requester_id = %s", (uid_v,))
-            cur.execute("DELETE FROM transactions WHERE user_id = %s", (uid_v,))
-            cur.execute("DELETE FROM pwa_auth WHERE user_id = %s", (uid_v,))
-            cur.execute("DELETE FROM pwa_sessions WHERE user_id = %s", (uid_v,))
-            cur.execute("DELETE FROM pwa_remember WHERE user_id = %s", (uid_v,))
-            cur.execute("DELETE FROM notification_reads WHERE user_id = %s", (uid_v,))
+            # v207 حصن الشمول: (1) جداول المستخدم الأخرى ذات RESTRICT (المصروفات)
+            # انضمت للحذف — كان غيابها يعيد الخطأ ويمنع الحذف نهائياً.
+            # (2) كل DELETE يُتخطى تلقائياً إن كان الجدول غائباً عن هذه القاعدة —
+            # أي انحراف مخطط مستقبلي لا يعيد الحذف النهائي إلى الفشل أبداً.
+            cur.execute("SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = CURRENT_SCHEMA()")
+            _have = set()
+            for _tr in cur.fetchall():
+                _tv = list(_tr.values())[0] if isinstance(_tr, dict) else _tr[0]
+                if _tv:
+                    _have.add(str(_tv))
+
+            def _tbl(n):
+                return n in _have
+
+            def _del(tbl, where, val):
+                if _tbl(tbl):
+                    cur.execute("DELETE FROM " + tbl + " WHERE " + where + " = %s", (val,))
+
+            _del("audit_log", "user_id", uid_v)
+            _del("pending_deliveries", "user_id", uid_v)
+            _del("invoices", "admin_id", uid_v)
+            _del("incoming_orders", "requester_id", uid_v)
+            _del("extraction_requests", "requester_id", uid_v)
+            _del("transactions", "user_id", uid_v)
+            _del("expenses", "user_id", uid_v)
+            _del("pwa_auth", "user_id", uid_v)
+            _del("pwa_sessions", "user_id", uid_v)
+            _del("pwa_remember", "user_id", uid_v)
+            _del("pwa_otp", "user_id", uid_v)
+            _del("pwa_user_aliases", "user_id", uid_v)
+            _del("pwa_login_log", "user_id", uid_v)
+            _del("notification_reads", "user_id", uid_v)
             if row.get("telegram_id") is not None:
-                cur.execute("DELETE FROM user_permissions WHERE telegram_id = %s",
-                            (row["telegram_id"],))
+                _del("user_permissions", "telegram_id", row["telegram_id"])
+                _del("push_subscriptions", "telegram_id", row["telegram_id"])
             if row.get("email"):
-                cur.execute("DELETE FROM pwa_registrations WHERE lower(email) = %s",
-                            (row["email"].lower(),))
+                if _tbl("pwa_registrations"):
+                    cur.execute("DELETE FROM pwa_registrations WHERE lower(email) = %s",
+                                (row["email"].lower(),))
             cur.execute("DELETE FROM users WHERE id = %s", (uid_v,))
             if cur.rowcount != 1:
                 raise RuntimeError("فشل حذف صف المستخدم — تُراجع المعاملة كاملة.")
         conn.commit()
+        _users_cache_clear()   # v207: كاش البوت (45 ثانية) لا يحتفظ بمحذوف — كان يُبقيه حياً حتى انتهاء مدته
     except RuntimeError as e:
         try:
             conn.rollback()
@@ -28451,7 +28507,8 @@ def _pwa_api_user_purge(user, uid=None, tid=None, confirm_name=""):
                         + " — حركات " + str(counts["txn"]) + "، طلبات توريد "
                         + str(counts["supply"]) + "، سحب " + str(counts["extr"])
                         + "، فواتير مديراً " + str(counts["inv_admin"])
-                        + "، سجلات " + str(counts["audit"]))}
+                        + "، سجلات " + str(counts["audit"])
+                        + (", مصروفات " + str(counts["exp"]) if counts.get("exp") else ""))}
 
 
 def _pwa_api_users(user):
@@ -35739,12 +35796,23 @@ def _pwa_api_delweb(user, target_tid):
             if not row:
                 return False, "المستخدم غير موجود."
             uid = row[0]
-            cur.execute("DELETE FROM pwa_auth WHERE user_id = %s", (uid,))
-            n_auth = cur.rowcount
-            cur.execute("DELETE FROM pwa_sessions WHERE user_id = %s", (uid,))
-            cur.execute("DELETE FROM pwa_remember WHERE user_id = %s", (uid,))
+            # v207: تخلٍّ آمن لأي جدول غائب — نفس حصن الحذف النهائي،
+            # فغياب جدول واحد (كما حدث مع pwa_remember) لا يُسقط الحذف كله.
+            cur.execute("SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = CURRENT_SCHEMA()")
+            _have = set()
+            for _tr in cur.fetchall():
+                _tv = list(_tr.values())[0] if isinstance(_tr, dict) else _tr[0]
+                if _tv:
+                    _have.add(str(_tv))
+            _del = lambda tbl: cur.execute("DELETE FROM " + tbl + " WHERE user_id = %s", (uid,)) if tbl in _have else None
+            _del("pwa_auth")
+            n_auth = cur.rowcount if "pwa_auth" in _have else 0
+            _del("pwa_sessions")
+            _del("pwa_remember")
             cur.execute("UPDATE users SET email = NULL WHERE id = %s AND email IS NOT NULL", (uid,))
         conn.commit()
+        _users_cache_clear()   # v207: تفريغ كاش البوت بعد تعديل الحساب
         if not n_auth:
             return False, "لا يوجد حساب تطبيق لهذا المستخدم أصلاً — لا شيء يحذف."
         return True, "تم حذف حسابه من التطبيق — حسابه في البوت لم يُمس."
@@ -36861,7 +36929,16 @@ def _pwa_api_remember_login(token):
     finally:
         release_connection(conn)
     uid = row["id"]
-    new_remember = _pwa_create_remember(uid) if _rotate else ""
+    # v207: فشل إنشاء رمز التذكّر (جدول غائب/خلل عابر) لا يُسقط الدخول نفسه —
+    # يدخل بجلسة عادية بلا تذكّر بدل صفحة خطأ كاملة.
+    try:
+        new_remember = _pwa_create_remember(uid) if _rotate else ""
+    except Exception as _rem_err:
+        try:
+            logging.error("[PWA] remember token skipped: " + str(_rem_err)[:160])
+        except Exception:
+            pass
+        new_remember = ""
     sess = _pwa_create_session(uid)
     user = {"id": uid, "telegram_id": row["telegram_id"],
             "name": (row.get("display_name") or row.get("first_name")
