@@ -121,6 +121,57 @@ input,select,textarea{font-family:inherit;font-size:16px}
 .thprev-s{background:linear-gradient(135deg,#f2f3f5 50%,#1e1f22 50%);border-color:#3d3f45}
 .thprev-s i:first-child{background:linear-gradient(90deg,#5865f2 50%,#7983f5 50%);width:70%}
 .thprev-s i:last-child{background:linear-gradient(90deg,#ffffff 50%,#2b2d31 50%);border:1px solid transparent}
+/* ─── v206: لوحة الإعدادات المنسدلة أعلى اليمين — تنفتح من ⚙️ في الرأس ─── */
+#setPanelWrap{position:fixed;inset:0;z-index:40;display:none;background:rgba(8,10,18,.5)}
+#setPanelWrap.on{display:block}
+#setPanel{position:absolute;top:10px;right:10px;width:min(370px,calc(100vw - 20px));
+  max-height:calc(100vh - 70px);overflow:auto;background:var(--card);border:1px solid var(--line);
+  border-radius:18px;box-shadow:0 18px 55px rgba(0,0,0,.38);animation:spIn .16s ease}
+@keyframes spIn{from{opacity:0;transform:translateY(-10px) scale(.98)}to{opacity:1;transform:none}}
+.sphead{display:flex;align-items:center;justify-content:space-between;padding:13px 16px 11px;
+  font-weight:900;font-size:15.5px;border-bottom:1px solid var(--line);color:var(--ink)}
+.sphead button{border:none;background:var(--chip);color:var(--mut);width:30px;height:30px;
+  border-radius:9px;font-size:14px;cursor:pointer;font-weight:800}
+.spprof{display:flex;align-items:center;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line)}
+.spprof .spav{width:58px;height:58px;border-radius:50%;object-fit:cover;border:2.5px solid var(--brand);
+  background:var(--brandsoft);flex-shrink:0}
+.spprof .spavinit{width:58px;height:58px;border-radius:50%;display:flex;align-items:center;
+  justify-content:center;font-size:24px;font-weight:900;color:var(--brand);
+  background:var(--brandsoft);border:2.5px solid var(--brand);flex-shrink:0}
+.spprof .spmeta{flex:1;min-width:0}
+.spprof .spmeta b{display:block;font-size:14.5px;line-height:1.5;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.spprof .spmeta small{display:block;font-size:12px;color:var(--mut);direction:ltr;
+  unicode-bidi:embed;text-align:start}
+.spprof .spacts{display:flex;align-items:center;gap:8px;padding:10px 16px 12px;
+  border-bottom:1px solid var(--line)}
+.spprof .spacts .btn{flex:1}
+.spmenu{padding:8px}
+.spitem{display:flex;align-items:center;gap:12px;width:100%;text-align:start;border:none;
+  background:none;color:var(--ink);padding:11px 10px;border-radius:12px;cursor:pointer;
+  transition:background .13s ease;font-family:inherit}
+.spitem:hover{background:var(--brandsoft)}
+.spitem:active{transform:scale(.985)}
+.spitem .spi{font-size:19px;width:34px;height:34px;border-radius:11px;background:var(--chip);
+  display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.spitem .spt{flex:1;min-width:0}
+.spitem .spt b{display:block;font-size:14px}
+.spitem .spt small{display:block;font-size:11.5px;color:var(--mut);margin-top:1px}
+.spitem.danger .spt b{color:var(--bad)}
+.spitem.danger .spi{background:rgba(216,60,62,.12)}
+.spver{font-size:11.5px;color:var(--mut);text-align:center;padding:6px 0 12px;margin:0}
+/* v206: وميض تمييز البطاقة عند الوصول إليها من اللوحة */
+@keyframes cardFlash{0%,100%{box-shadow:var(--shadow)}35%{box-shadow:0 0 0 3px var(--brand)}}
+.flashhl{animation:cardFlash 1.5s ease}
+/* v206 بطلب المالك: زرا 🐞 و📣 العائمان (يحقنهما الخادم v137/v143) انتقلا
+   مدخلاهما إلى لوحة الإعدادات أعلى اليمين — نوافذهما الأصلية كاملة تعمل
+   عبر النقر البرمجي على الزرين، والزران العائمان يُخفىسان بـ !important
+   التي تتفوق على أي display:inline تعيدها طبقة الخادم لاحقاً */
+#bugFab, #v143fab{display:none !important}
+/* v206: شارة عدد البلاغات المفتوحة على عنصر اللوحة — تُزامَن من bugDot */
+.spitem .spdot{background:var(--bad);color:#fff;border-radius:99px;min-width:18px;
+  height:18px;font-size:11px;font-weight:800;display:none;align-items:center;
+  justify-content:center;padding:0 5px;flex-shrink:0}
 /* ─── الهيكل ─── */
 #app{display:none;flex-direction:column;min-height:100vh}
 header{position:sticky;top:0;z-index:5;background:linear-gradient(135deg,var(--h1),var(--h2));
@@ -370,7 +421,7 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
       الدخول بحساب Google</button>
     <p class="hint">حساب جديد؟ أرسل طلب انضمام وتُفعّل عضويتك بعد موافقة الإدارة<br>
       بعد التثبيت يعمل التطبيق من أيقونته على الشاشة الرئيسية<br>
-      <span style="opacity:.65">الإصدار v74</span></p>
+      <span style="opacity:.65">الإصدار __PWA_VER__</span></p>
   </div>
   <p class="reglink" id="lnkRegisterWrap" style="display:none"><a href="#" id="lnkRegister">🆕 حساب جديد — انضم كـ بائع أو عامل مخزون</a></p>
   <div class="card" id="regCard" style="display:none">
@@ -451,12 +502,12 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
 <!-- التطبيق -->
 <div id="app">
   <header>
-    <!-- v204 بطلب المالك: ⚙️ في الزاوية اليمنى العليا مثل المتاجر
-         الإلكترونية — لم يعد بجانب زر التنبيهات 🔔 -->
-    <button id="btnSet" title="الإعدادات والملف الشخصي">⚙️</button>
+    <!-- v206 بطلب المالك: ⚙️ وحده في الزاوية اليمنى العليا وعليه شارة
+         غير المقروء — الإشعارات 🔔 والإبلاغ عن الأخطاء 🐞 والثيمات
+         والتحديثات كلها من لوحة الإعدادات التي تنفتح بالضغط عليه -->
+    <div class="bellwrap"><button id="btnSet" title="الإعدادات والملف الشخصي">⚙️</button><span id="nBadge">0</span></div>
     <img src="/icon.png" alt="">
     <div class="t"><b>مخزون السيراميك</b><span id="hUser">—</span></div>
-    <div class="bellwrap"><button id="btnNotif" title="الإشعارات">🔔</button><span id="nBadge">0</span></div>
   </header>
   <main>
     <!-- الرئيسية -->
@@ -470,7 +521,7 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
       <div id="homeOrd"></div>
       <div id="homeOil"></div>
       <div id="installBox"></div>
-      <p class="hint" style="margin-top:16px;opacity:.65">الإصدار v120</p>
+      <p class="hint" style="margin-top:16px;opacity:.65">الإصدار __PWA_VER__</p>
     </section>
     <!-- المخزون -->
     <section class="view" id="v-inv">
@@ -546,7 +597,7 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
     <!-- الإعدادات v41 -->
     <section class="view" id="v-set">
       <h2 class="vt">الإعدادات</h2>
-      <div class="card setprof">
+      <div class="card setprof" id="setProfCard">
         <div class="avwrap">
           <img id="pAv" class="avatar" alt="" style="display:none">
           <div id="pAvInit" class="avatar avinit">؟</div>
@@ -589,15 +640,56 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
         <div id="orgThemeGrid" class="thgrid"></div>
         <button class="btn" id="btnOrgThemeSave">✨ اعتماد ثيمي الشخصي</button>
       </div>
-      <div class="card" style="margin-bottom:12px">
+      <div class="card" id="setSecCard" style="margin-bottom:12px">
         <p class="sect">🔒 الأمان والحساب</p>
         <button class="btn gray" id="btnMyPass">🔑 تغيير كلمة المرور</button>
         <button class="btn red" id="btnLogout2" style="margin-top:8px">🚪 تسجيل الخروج</button>
       </div>
-      <button class="btn gray" id="btnChkUpd" style="margin-bottom:10px">🔄 فحص التحديث الآن</button>
-      <p class="hint" id="setAbout">الإصدار 02</p>
+      <div class="card" id="setComCard" style="margin-bottom:12px">
+        <p class="sect">🛠 التواصل والإبلاغ</p>
+        <button class="btn gray" id="btnBug2">🐞 الإبلاغ عن خطأ أو اقتراح</button>
+        <button class="btn gray" id="btnBcast2" style="display:none;margin-top:8px">📣 إرسال تنبيه جماعي للمستخدمين</button>
+      </div>
+      <div id="setUpdCard">
+        <button class="btn gray" id="btnChkUpd" style="margin-bottom:10px">🔄 فحص التحديث الآن</button>
+        <p class="hint" id="setAbout">الإصدار 02</p>
+      </div>
     </section>
   </main>
+
+  <!-- v206: لوحة الإعدادات المنسدلة — تنفتح من ⚙️ أعلى اليمين: صورة الحساب
+       والملف الشخصي، الثيمات، تنبيه المستخدمين، الإبلاغ عن الأخطاء، التحديثات،
+       الأمان، التثبيت، الخروج -->
+  <div id="setPanelWrap">
+    <div id="setPanel" role="dialog" aria-label="الإعدادات">
+      <div class="sphead">⚙️ الإعدادات<button id="spClose" title="إغلاق">✕</button></div>
+      <div class="spprof">
+        <img id="spAv" class="spav" alt="" style="display:none">
+        <div id="spAvInit" class="spavinit">؟</div>
+        <div class="spmeta">
+          <b id="spName">—</b>
+          <small id="spUname">—</small>
+        </div>
+      </div>
+      <div class="spacts">
+        <button class="btn mini gold" id="spAvChange">📷 تغيير الصورة</button>
+        <span class="badge n" id="spRole">—</span>
+      </div>
+      <div class="spmenu">
+        <button class="spitem" id="spProfile"><span class="spi">👤</span><span class="spt"><b>الملف الشخصي</b><small>الصورة الشخصية، الاسم المعروض، اسم الدخول</small></span></button>
+        <button class="spitem" id="spTheme"><span class="spi">🎨</span><span class="spt"><b>الثيمات</b><small>وضع العرض ولون الهوية — ثيمك الخاص</small></span></button>
+        <button class="spitem" id="spNotif"><span class="spi">🔔</span><span class="spt"><b>الإشعارات</b><small>مركز الإشعارات — آخر الأحداث والتنبيهات</small></span></button>
+        <button class="spitem" id="spBcast" style="display:none"><span class="spi">📣</span><span class="spt"><b>تنبيه المستخدمين</b><small>رسالة جماعية للجميع: داخل التطبيق وتلغرام</small></span></button>
+        <button class="spitem" id="spBug"><span class="spi">🐞</span><span class="spt"><b>الإبلاغ عن الأخطاء</b><small>أبلغ عن مشكلة — تصل للإدارة فوراً</small></span><span class="spdot" id="spBugDot">0</span></button>
+        <button class="spitem" id="spUpdate"><span class="spi">🔄</span><span class="spt"><b>التحديثات</b><small>فحص إصدار جديد وتثبيته بنقرة</small></span></button>
+        <button class="spitem" id="spPass"><span class="spi">🔑</span><span class="spt"><b>الأمان</b><small>تغيير كلمة المرور</small></span></button>
+        <button class="spitem" id="spInstall"><span class="spi">📲</span><span class="spt"><b>تثبيت التطبيق</b><small>أيقونة على الشاشة الرئيسية</small></span></button>
+        <button class="spitem danger" id="spLogout"><span class="spi">🚪</span><span class="spt"><b>تسجيل الخروج</b><small>إنهاء الجلسة على هذا الجهاز</small></span></button>
+      </div>
+      <p class="spver" id="spVer">الإصدار —</p>
+    </div>
+  </div>
+
   <nav class="tabs">
     <button data-v="v-home" class="on"><span class="ic">🏠</span>الرئيسية</button>
     <button data-v="v-inv"><span class="ic">📦</span>المخزون</button>
@@ -756,6 +848,13 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
     <button class="btn gray" id="dlgNotifClose" style="margin-top:10px">إغلاق</button>
   </div>
 </dialog>
+
+<!-- v206: نوافذ «الإبلاغ عن الأخطاء» و«التنبيه الجماعي» لم تُكرَّر هنا عمداً —
+     الخادم يحقن نافذتيه الأصليتين الكاملتين (v137/v138: بلاغ مع التقاط الشاشة
+     وآخر خطأ والإصدار + لوحة إدارية + «🤖 معالجة بالذكاء الاصطناعي»؛ وv143:
+     تنبيه جماعي تطبيق + تلغرام + Push مع سجل)، وعناصر لوحة الإعدادات أعلى
+     اليمين تفتحهما بالنقر البرمجي على زرّيهما bugFab وv143fab — فلا تعارض
+     معرفات ولا ازدواج واجهة، وأي تحسين مستقبلي للنوافذ يصل تلقائياً. -->
 
 <!-- v44: التحديث الداخلي — تنبيه بإصدار جديد وتحديث بنقرة دون إعادة تثبيت التطبيق -->
 <dialog id="dlgUpd">
@@ -1218,6 +1317,7 @@ function applyPerms() {
   $("#tabMov").style.display = S.perms.movements ? "" : "none";
   $("#tabOil").style.display = S.perms.oil ? "" : "none";
   $("#tabUsers").style.display = S.perms.users ? "" : "none";
+  $("#btnBcast2").style.display = (S.perms.users || S.perms.admin) ? "" : "none";   /* v206 */
 }
 function showApp(me) {
   S.user = me.user; S.perms = me.perms || {};
@@ -1294,7 +1394,7 @@ function switchView(id) {
 }
 document.querySelectorAll("nav.tabs button").forEach((b) =>
   b.addEventListener("click", () => switchView(b.dataset.v)));
-$("#btnSet").addEventListener("click", () => switchView("v-set"));
+$("#btnSet").addEventListener("click", openSetPanel);   /* v206: لوحة الإعدادات المنسدلة أعلى اليمين */
 /* ── v45: بطاقات الرئيسية تعمل بالضغط — كل السلع / المنخفضة / حركة اليوم ── */
 $("#cardProd").addEventListener("click", () => { invSetTab("all", true); switchView("v-inv"); });
 $("#cardLow").addEventListener("click", () => { invSetTab("low", true); switchView("v-inv"); });
@@ -2438,6 +2538,7 @@ async function refreshMe() {
 }
 function renderProfile() {
   if (!S.user) return;
+  renderPanelProfile();   /* v206: بطاقة الحساب في اللوحة تتحدث مع الملف */
   const u = S.user;
   $("#pName").value = u.display_name || u.name || "";
   $("#pUname").textContent = u.web_username || "—";
@@ -2627,7 +2728,8 @@ function appNotify(title, body) {
   } catch (e) {}
   webNotify(title, body, "/icon.png");
 }
-$("#btnNotif").addEventListener("click", () => {
+/* v206: مركز التنبيهات دالة مشتركة — يفتحه عنصر «الإشعارات» في اللوحة */
+function openNotifCenter() {
   renderNotifList();
   $("#dlgNotif").showModal();
   if (S.notif.unread > 0) {
@@ -2637,8 +2739,124 @@ $("#btnNotif").addEventListener("click", () => {
       body: JSON.stringify({ last_id: S.notif.lastId })
     }).catch(() => {});
   }
-});
+}
 $("#dlgNotifClose").addEventListener("click", () => $("#dlgNotif").close());
+
+/* ═══════════ v206: مركز الإعدادات أعلى اليمين — لوحة منسدلة من ⚙️ ═══════════
+   بطلب المالك: كل الأدوات في مكان واحد — صورة الحساب والملف الشخصي، الثيمات،
+   الإشعارات، تنبيه المستخدمين، الإبلاغ عن الأخطاء 🐞، التحديثات، الأمان،
+   التثبيت، والخروج. نوافذ البلاغات والتنبيه الجماعي هي نوافذ الخادم المحقونة
+   الأصلية (v137/v143) وتُفتح من هنا بالنقر البرمجي — بلا استنساخ ولا تعارض.
+   (لقط الشاشة وآخر خطأ والإصدار تلتقطهما نوافذ الخادم نفسها فلا يلزم شيء هنا) */
+/* ── اللوحة: رسم بطاقة الحساب + فتح/إغلاق ── */
+function renderPanelProfile() {
+  if (!S.user) return;
+  const u = S.user;
+  $("#spName").textContent = u.display_name || u.name || "—";
+  $("#spUname").textContent = u.web_username || "";
+  $("#spRole").textContent = "🎯 " + (u.role_label || "");
+  if (u.avatar) {
+    $("#spAv").src = u.avatar; $("#spAv").style.display = "";
+    $("#spAvInit").style.display = "none";
+  } else {
+    $("#spAv").style.display = "none"; $("#spAvInit").style.display = "flex";
+    $("#spAvInit").textContent = (u.name || "؟").trim().charAt(0) || "؟";
+  }
+}
+function openSetPanel() {
+  renderPanelProfile();
+  syncBugDot();
+  $("#spBcast").style.display = (S.perms.users || S.perms.admin) ? "" : "none";
+  const _sa = window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
+  $("#spInstall").style.display =
+    ((S.installEvt || /iphone|ipad|ipod/i.test(navigator.userAgent)) && !_sa) ? "" : "none";
+  $("#spVer").textContent = "الإصدار " + APP_VER
+    + (S.serverVersion ? " — الخادم " + S.serverVersion : "");
+  $("#setPanelWrap").classList.add("on");
+}
+function closeSetPanel() { $("#setPanelWrap").classList.remove("on"); }
+$("#spClose").addEventListener("click", closeSetPanel);
+$("#setPanelWrap").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeSetPanel();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeSetPanel();
+});
+/* الانتقال إلى بطاقة داخل صفحة الإعدادات مع تمييزها بوميضة */
+function gotoSetCard(cardId) {
+  closeSetPanel();
+  switchView("v-set");
+  setTimeout(() => {
+    const c = $("#" + cardId);
+    if (!c) return;
+    try { c.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) {}
+    c.classList.remove("flashhl"); void c.offsetWidth; c.classList.add("flashhl");
+    setTimeout(() => c.classList.remove("flashhl"), 1600);
+  }, 60);
+}
+$("#spProfile").addEventListener("click", () => gotoSetCard("setProfCard"));
+$("#spTheme").addEventListener("click", () => gotoSetCard("orgThemeCard"));
+$("#spNotif").addEventListener("click", () => { closeSetPanel(); openNotifCenter(); });
+$("#spBcast").addEventListener("click", openBcastUI);
+$("#spBug").addEventListener("click", openBugUI);
+$("#spUpdate").addEventListener("click", () => {
+  closeSetPanel();
+  const unlock = lockBtn($("#btnChkUpd"), "جارٍ الفحص…");
+  checkAppUpdate(true).finally(() => { if (unlock) unlock(); });
+});
+$("#spPass").addEventListener("click", () => {
+  closeSetPanel(); openPass(null, S.user ? S.user.name : "", true);
+});
+$("#spInstall").addEventListener("click", () => {
+  closeSetPanel();
+  if (S.installEvt) { S.installEvt.prompt(); return; }
+  if (/iphone|ipad|ipod/i.test(navigator.userAgent))
+    toast("📲 على آيفون: زر المشاركة ⬆️ ← «إضافة إلى الشاشة الرئيسية»");
+  else toast("📲 من قائمة المتصفح ⋮ ← «تثبيت التطبيق»");
+});
+$("#spLogout").addEventListener("click", () => { closeSetPanel(); doLogout(); });
+$("#spAvChange").addEventListener("click", () => {
+  const inp = $("#avatarFile"); inp.value = ""; inp.click();
+});
+/* ─── v206: تفويض 🐞 و📣 إلى نوافذ الخادم المحقونة (v137/v143) ───
+   الخادم يحقن مع كل صفحة نافذتيه الأصليتين الكاملتين: «الإبلاغ عن الأخطاء»
+   (تقاط تلقائي للشاشة وآخر خطأ والإصدار + لوحة بلاغات الإدارة مع
+   «🤖 معالجة بالذكاء الاصطناعي» + إشعار تلغرام فوري) و«التنبيه الجماعي»
+   (تطبيق + تلغرام + Push مع سجل). بطلب المالك صار مدخلهما من لوحة
+   الإعدادات أعلى اليمين: ننقر زرّي الطبقتين برمجياً (bugFab / v143fab)
+   فتنفتح النوافذ كما هي بلا أي استنساخ — والزران العائمان مخفيان بـ CSS
+   أعلاه، والنقر البرمجي يعمل على العنصر المخفي بلا أي مشكل. */
+function openInjectedUI(fabId, failMsg) {
+  closeSetPanel();
+  const f = document.getElementById(fabId);
+  if (f) { f.click(); return; }
+  /* الطبقة لم تُحقن بعد (شبكة بطيئة) — إعادة محاولة قصيرة ثم رسالة واضحة */
+  let n = 0;
+  const t = setInterval(() => {
+    const f2 = document.getElementById(fabId);
+    if (f2) { clearInterval(t); f2.click(); }
+    else if (++n > 20) { clearInterval(t); toast(failMsg, true); }
+  }, 250);
+}
+function openBugUI() {
+  openInjectedUI("bugFab", "تعذر فتح نافذة البلاغ — حدّث الصفحة وحاول مجدداً.");
+}
+function openBcastUI() {
+  openInjectedUI("v143fab", "نافذة التنبيه الجماعي غير متاحة الآن — حدّث الصفحة وحاول مجدداً.");
+}
+/* شارة عدد البلاغات المفتوحة على عنصر اللوحة (للإدارة) — تُزامَن من
+   شارة bugDot التي يحدّثها خادم v137 على زره */
+function syncBugDot() {
+  try {
+    const d = document.getElementById("bugDot");
+    const n = (d && d.style.display !== "none") ? (parseInt(d.textContent, 10) || 0) : 0;
+    const s = $("#spBugDot");
+    s.textContent = String(n);
+    s.style.display = n > 0 ? "flex" : "none";
+  } catch (e) {}
+}
+$("#btnBug2").addEventListener("click", openBugUI);
+$("#btnBcast2").addEventListener("click", openBcastUI);
 
 /* ─── دخول/خروج ─── */
 /* ─── v120: خزنة الثقة — حصانة تامة لتسجيل الدخول ضد أي تحديث أو تغيير ───
@@ -2772,7 +2990,7 @@ $("#fUser").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#fPas
     $("#gDiv").style.display = S.googleLogin ? "flex" : "none";
     /* v120: الثيم المؤسسي من الخادم — يشمل شاشة الدخول قبل أي تسجيل */
     if (d && d.theme && ORG_THEMES[d.theme] && d.theme !== S.orgTheme) applyOrgTheme(d.theme);
-    $("#setAbout").textContent = "الإصدار v74" + (S.serverVersion ? " — الخادم " + S.serverVersion : "");
+    $("#setAbout").textContent = "الإصدار " + APP_VER + (S.serverVersion ? " — الخادم " + S.serverVersion : "");
   } catch (e2) {}
   const q = new URLSearchParams(location.search);
   if (q.get("google")) {
