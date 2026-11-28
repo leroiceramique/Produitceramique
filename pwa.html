@@ -1,0 +1,2863 @@
+<!doctype html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#5865f2">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<title>مخزون السيراميك</title>
+<script>
+/* v42: تطبيق الوضع المحفوظ قبل الرسم — لا وميض أبيض عند فتح الوضع الليلي */
+(function(){
+  try{
+    var t = localStorage.getItem("ceram_theme");
+    var _sys = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    /* v179: الوضع المحفوظ نهاري/ليلي/حسب النظام — الافتراضي «حسب النظام»، يُحلّ قبل الرسم فلا وميض */
+    if(t === "dark" || ((!t || t === "system") && _sys)) document.documentElement.setAttribute("data-theme","dark");
+  }catch(e){}
+})();
+</script>
+<style>
+/* ═══ v121: هوية Discord الاحترافية — Blurple #5865F2 + رماديات داكن أنيقة ═══ */
+:root{
+  --bg:#f2f3f5; --card:#ffffff; --ink:#2e3338; --mut:#6d6f78;
+  --brand:#5865f2; --brand2:#4752c4; --brandsoft:#edeffe;
+  --h1:#404eed; --h2:#5865f2;   /* v120: تدرج الهيدر — يتبع الثيم المؤسسي للمدير */
+  --gold:#5865f2; --goldsoft:rgba(88,101,242,.10); --goldline:rgba(88,101,242,.32);
+  --ok:#23a55a; --bad:#d83c3e; --warn:#c78a1b;
+  --oksoft:rgba(35,165,90,.09); --okline:rgba(35,165,90,.28);
+  --badsoft:rgba(216,60,62,.07); --badline:rgba(216,60,62,.28);
+  --edsoft:rgba(88,101,242,.08); --edline:rgba(88,101,242,.28); --edink:#4752c4;
+  --line:#e3e5e8; --chip:#e9ebef; --radius:18px;
+  --shadow:0 2px 4px rgba(46,51,56,.05), 0 4px 16px rgba(46,51,56,.05);
+}
+html[data-theme="dark"]{
+  --bg:#1e1f22; --card:#2b2d31; --ink:#f2f3f5; --mut:#949ba4;
+  --brand:#7983f5; --brand2:#5865f2; --brandsoft:#262b54;
+  --gold:#a5afff; --goldsoft:rgba(165,175,255,.12); --goldline:rgba(165,175,255,.35);
+  --ok:#2dc770; --bad:#f23f43; --warn:#f0b232;
+  --oksoft:rgba(45,199,112,.11); --okline:rgba(45,199,112,.30);
+  --badsoft:rgba(242,63,67,.10); --badline:rgba(242,63,67,.30);
+  --edsoft:rgba(121,131,245,.13); --edline:rgba(121,131,245,.30); --edink:#a5afff;
+  --line:#3d3f45; --chip:#383a40;
+  --shadow:0 2px 4px rgba(0,0,0,.40), 0 4px 16px rgba(0,0,0,.25);
+}
+*{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{font-family:"Segoe UI",Tahoma,system-ui,sans-serif;background:var(--bg);color:var(--ink);
+  min-height:100vh; font-size:15px}
+button{font-family:inherit}
+input,select,textarea{font-family:inherit;font-size:16px}
+/* ─── شاشة الدخول — ورق LE ROI ─── */
+#login{display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:100vh;padding:24px;gap:14px;
+  background:radial-gradient(1200px 600px at 50% -10%, var(--goldsoft), transparent 60%), var(--bg)}
+#login .logo{width:92px;height:92px;border-radius:22px;object-fit:cover;
+  border:1px solid var(--goldline);background:var(--card);
+  box-shadow:0 6px 24px rgba(88,101,242,.22)}
+#login h1{font-size:22px;margin:6px 0 2px}
+/* v48: توقيع العلامة اللاتيني بخط ملكي متباعد — من اللوغو حرفياً */
+.wm{font-family:Georgia,"Times New Roman",serif;letter-spacing:.22em;
+  font-size:11.5px;color:var(--gold);text-transform:uppercase;margin:0 0 10px;
+  display:flex;align-items:center;gap:10px;width:100%;max-width:380px;justify-content:center}
+.wm::before,.wm::after{content:"";height:1px;flex:1;background:var(--goldline)}
+#login p.sub{color:var(--mut);margin:0 0 10px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:18px;width:100%;max-width:380px;box-shadow:var(--shadow)}
+.fld{margin-bottom:12px}
+.fld label{display:block;font-size:13px;color:var(--mut);margin-bottom:5px}
+.fld input{width:100%;padding:12px 14px;border:1.5px solid var(--line);border-radius:12px;
+  background:var(--bg);color:var(--ink)}
+.fld input:focus{outline:none;border-color:var(--brand)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:none;
+  border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer;
+  background:var(--brand);color:#fff;width:100%}
+.btn:active{transform:scale(.98);filter:brightness(.94)}
+.btn.gray{background:var(--chip);color:var(--ink)}
+.btn.mini{width:auto;padding:7px 12px;font-size:13px;border-radius:10px}
+.btn.gold{background:var(--warn);color:#fff}
+.btn.red{background:var(--bad)} .btn.green{background:var(--ok)}
+/* v46: أزرار هادئة احترافية — لون خفيف مع نص ملوّن بدل الكتل الصريحة */
+.btn.soft-g{background:var(--oksoft);color:var(--ok);border:1px solid var(--okline)}
+.btn.soft-r{background:var(--badsoft);color:var(--bad);border:1px solid var(--badline)}
+.btn.soft-e{background:var(--edsoft);color:var(--edink);border:1px solid var(--edline)}
+#loginErr,#setupErr,#regErr{display:none;background:rgba(216,60,62,.10);color:var(--bad);border:1px solid rgba(216,60,62,.35);
+  padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:10px;white-space:pre-line}
+.reglink{margin:2px 0 0;font-size:13.5px;text-align:center}
+.reglink a{color:var(--brand);font-weight:800;text-decoration:none}
+.badge.g{background:rgba(35,165,90,.14);color:var(--ok)}
+.badge.b{background:var(--brandsoft);color:var(--brand)}
+/* v120: شبكة الثيمات المؤسسية — بطاقة اختيار المدير */
+.thgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin:10px 0 12px}
+.othm{display:flex;align-items:center;gap:9px;padding:9px 11px;border-radius:12px;
+  border:1.5px solid var(--line);background:var(--bg);color:var(--ink);font-size:12.5px;
+  font-weight:700;cursor:pointer;text-align:right;font-family:inherit;min-width:0}
+.othm .dot{width:26px;height:26px;border-radius:9px;flex:none;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.28),0 1px 4px rgba(0,0,0,.15)}
+.othm .lb{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.othm.on{border-color:var(--brand);background:var(--brandsoft);color:var(--brand)}
+/* ═══ v179: أزرار وضع العرض الثلاثة — معاينة مصغّرة بألوان الوضع نفسه ═══ */
+.thmode-t{margin:6px 0 6px;font-size:12.5px;font-weight:800;color:var(--mut)}
+.thmodes{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 10px}
+.thmode{border:1.5px solid var(--line);border-radius:12px;background:var(--card);
+  padding:6px 5px 7px;display:flex;flex-direction:column;align-items:center;gap:6px;
+  cursor:pointer;font-family:inherit;color:var(--ink)}
+.thmode.on{border-color:var(--brand);background:var(--brandsoft);color:var(--brand)}
+.thmode .tl{font-size:11.5px;font-weight:800;white-space:nowrap}
+.thprev{width:100%;height:34px;border-radius:8px;border:1px solid var(--line);
+  display:flex;flex-direction:column;gap:3px;padding:5px;overflow:hidden}
+.thprev i{display:block;border-radius:3px;height:7px;flex:none}
+.thprev i:last-child{flex:1}
+.thprev-l{background:#f2f3f5;border-color:#e3e5e8}
+.thprev-l i:first-child{background:#5865f2;width:70%}
+.thprev-l i:last-child{background:#ffffff;border:1px solid #e3e5e8}
+.thprev-d{background:#1e1f22;border-color:#3d3f45}
+.thprev-d i:first-child{background:#7983f5;width:70%}
+.thprev-d i:last-child{background:#2b2d31;border:1px solid #3d3f45}
+.thprev-s{background:linear-gradient(135deg,#f2f3f5 50%,#1e1f22 50%);border-color:#3d3f45}
+.thprev-s i:first-child{background:linear-gradient(90deg,#5865f2 50%,#7983f5 50%);width:70%}
+.thprev-s i:last-child{background:linear-gradient(90deg,#ffffff 50%,#2b2d31 50%);border:1px solid transparent}
+/* ─── الهيكل ─── */
+#app{display:none;flex-direction:column;min-height:100vh}
+header{position:sticky;top:0;z-index:5;background:linear-gradient(135deg,var(--h1),var(--h2));
+  color:#fff;padding:12px 16px;display:flex;align-items:center;gap:10px;
+  border-bottom:1px solid rgba(255,255,255,.28);   /* v121: فاصل مضيء بلمسة Discord */
+  box-shadow:0 2px 10px rgba(64,78,237,.25)}
+html[data-theme="dark"] header{background:#111214;border-bottom:1px solid var(--goldline)}
+header img{width:34px;height:34px;border-radius:9px;object-fit:cover;border:1px solid rgba(255,255,255,.5)}
+header .t{flex:1;min-width:0}
+header .t b{display:block;font-size:15px}
+header .t span{font-size:11.5px;opacity:.85;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header button{background:rgba(255,255,255,.16);border:none;color:#fff;border-radius:10px;
+  padding:8px 11px;font-size:15px;font-weight:700;cursor:pointer}
+html[data-theme="dark"] header button{background:var(--chip)}
+header button:active{transform:scale(.94)}
+main{flex:1;padding:14px 14px 104px;max-width:720px;width:100%;margin:0 auto}
+/* v135: الشريط السفلي — أزرار أعرض وأوضح بفراغات فاصلة (احتمالات الضغط الخطأ كانت عالية):
+   كل تبويب زر مستقل بارتفاع مريح للإبهام، فراغ 6px بين الأزرار، والمفتّح يحصل على
+   شريط علوي ملوّن + خلفية حبة واضحة، مع ارتداد لمسي عند الضغط */
+nav.tabs{position:fixed;bottom:0;left:0;right:0;z-index:6;background:var(--card);
+  border-top:1px solid var(--line);display:flex;gap:6px;padding:9px 9px calc(9px + env(safe-area-inset-bottom))}
+nav.tabs button{flex:1 1 0;min-width:max-content;background:none;border:none;color:var(--mut);font-size:11.5px;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:7px 3px;
+  min-height:58px;cursor:pointer;border-radius:13px;white-space:nowrap;
+  transition:background .15s ease,transform .12s ease,color .15s ease}
+nav.tabs button:active{transform:scale(.92)}
+nav.tabs button .ic{font-size:22px;line-height:1}
+nav.tabs button.on{color:var(--brand);background:var(--brandsoft);font-weight:800;
+  box-shadow:inset 0 3px 0 var(--brand)}
+/* ─── عناصر ─── */
+.view{display:none}.view.on{display:block}
+h2.vt{font-size:17px;margin:4px 0 12px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;
+  text-align:center;box-shadow:var(--shadow)}
+.stat b{display:block;font-size:22px;color:var(--brand)}
+.stat span{font-size:11.5px;color:var(--mut)}
+.oilcard{border-radius:14px;padding:14px;color:#fff;margin-bottom:14px;
+  background:linear-gradient(135deg,#23a55a,#1a7a42)}
+.oilcard.warn{background:linear-gradient(135deg,#e8a013,#b45309)}
+.oilcard.red{background:linear-gradient(135deg,#f23f43,#c03537)}
+.bar{height:8px;background:rgba(255,255,255,.25);border-radius:99px;overflow:hidden;margin-top:10px}
+.bar i{display:block;height:100%;background:#fff;border-radius:99px}
+.search{width:100%;padding:12px 14px;border:1.5px solid var(--line);border-radius:12px;
+  background:var(--card);color:var(--ink);margin-bottom:12px}
+.invhead{display:flex;align-items:center;gap:10px;margin:4px 0 12px}
+.invhead h2{flex:1;margin:0}
+/* v136: علاج انكسار أسماء السلع «حرف فوق حرف» — عمود الاسم كان يُسحق إلى ~36px
+   على الهاتف (الشريط 54px + زرا ＋/− 65px + زر ⋮ 40px + الشارة) فينكسر الكلام
+   حرفاً حرفاً. الآن: عمود الاسم مضمون بأساس 150px، وما لا يتسع ينزل سطراً
+   ثانياً أنيقاً (الشريط وزرا ＋/− تحت الاسم) بلا سحق ولا حروف مكدّسة */
+.row{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:13px 14px;
+  margin-bottom:9px;display:flex;align-items:center;gap:10px;row-gap:7px;flex-wrap:wrap;box-shadow:var(--shadow)}
+.row .info{flex:1 1 150px;min-width:0}
+.row .info b{display:block;font-size:14.5px;line-height:1.55;word-break:break-word}
+.row .info span{font-size:12px;color:var(--mut)}
+.badge{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:800;
+  background:var(--chip);color:var(--mut);white-space:nowrap}
+.badge.g{background:rgba(35,165,90,.14);color:var(--ok)}
+.badge.r{background:rgba(216,60,62,.12);color:var(--bad)}
+.badge.n{background:var(--brandsoft);color:var(--brand)}
+.badge.mut{background:var(--chip);color:var(--mut)}
+.row .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+/* v49: بطاقة توريد مثل البوت — إصلاح التداخل: التفاف مرن + أسطر بيانات منفصلة واضحة
+   (كانت الصورة 92px + الشارة + الأزرار تسحق عمود النص فتظهر كلمة فوق كلمة) */
+.ordcard{align-items:flex-start;flex-wrap:wrap;row-gap:7px}
+.ordcard .info{flex:1 1 170px}
+.ordcard .info span{display:block;line-height:1.8;word-break:break-word}
+.ordcard .badge{margin-inline-start:auto}
+.ordph{flex:none;width:92px;height:92px;border-radius:12px;object-fit:cover;cursor:pointer;
+  border:1px solid var(--line);background:var(--bg)}
+.ordph.none{display:flex;align-items:center;justify-content:center;text-align:center;
+  font-size:10.5px;line-height:1.5;color:var(--mut);padding:6px;border-style:dashed;cursor:default}
+.ordph.none[data-up]{cursor:pointer;color:var(--brand)}
+.ordcard .acts{width:100%;justify-content:flex-start}
+/* v45: زر الخيارات الواحد لبطاقة السلعة */
+.mbtn{flex:none;width:40px;height:40px;border:none;border-radius:11px;background:var(--brandsoft);
+  color:var(--brand);font-size:22px;font-weight:800;cursor:pointer;line-height:1;padding:0}
+.mbtn:active{transform:scale(.92)}
+.mbtns{display:flex;flex-direction:column;gap:8px;margin-bottom:10px}
+.mbtns .btn{margin:0;width:100%}
+/* v45: بطاقات الرئيسية قابلة للنقر */
+.stat{cursor:pointer}
+.stat:active{transform:scale(.96)}
+.empty{text-align:center;color:var(--mut);padding:30px 10px;font-size:14px}
+button:disabled{opacity:.55}
+/* v45: هيكل مؤقت (Skeleton) خفيف للقوائم المهمة */
+.skl{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 14px;margin-bottom:9px;position:relative;overflow:hidden}
+.skl i{display:block;height:12px;border-radius:6px;background:var(--chip);width:65%}
+.skl i+i{width:42%;margin-top:9px;height:10px}
+.skl::after{content:"";position:absolute;top:0;bottom:0;width:60%;left:-60%;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.22),transparent);animation:sklm 1.3s infinite}
+html[data-theme="dark"] .skl::after{background:linear-gradient(90deg,transparent,rgba(255,255,255,.07),transparent)}
+@keyframes sklm{to{left:100%}}
+/* حوار */
+dialog{border:none;border-radius:18px;padding:0;width:min(92vw,380px);
+  box-shadow:0 20px 60px rgba(0,0,0,.3);background:var(--card);color:var(--ink)}
+dialog::backdrop{background:rgba(15,16,20,.6)}
+dialog .dh{background:var(--brand);color:#fff;padding:14px 18px;font-weight:800;
+  border-radius:18px 18px 0 0}
+dialog .db{padding:16px 18px}
+dialog .db .fld textarea{width:100%;border:1.5px solid var(--line);border-radius:12px;
+  padding:10px;font-family:inherit;font-size:14px;min-height:60px;background:var(--bg);color:var(--ink)}
+.seg{display:flex;gap:6px;margin-bottom:12px;background:var(--chip);border-radius:12px;padding:4px}
+.seg button{flex:1;border:none;background:transparent;border-radius:9px;
+  padding:9px 4px;font-size:13px;font-weight:700;color:var(--mut);cursor:pointer}
+.seg button.on{background:var(--brand);color:#fff}
+#toast{position:fixed;bottom:calc(84px + env(safe-area-inset-bottom));left:50%;
+  transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:11px 18px;border-radius:12px;
+  font-size:13.5px;display:none;z-index:10000;max-width:88vw;text-align:center;
+  box-shadow:0 8px 24px rgba(0,0,0,.3)}
+#toast.err{background:var(--bad);color:#fff}
+.chips{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:99px;padding:6px 14px;
+  font-size:12.5px;font-weight:700;color:var(--mut)}
+.chip b{color:var(--brand)}
+/* v65: قائمة مستخدمين منظمة — مرشّحات فعلية + شارات فئة مرتّبة + قسم المطرودون المطوي */
+button.chip{font-family:inherit;cursor:pointer}
+.chip.on{background:var(--brandsoft);border-color:var(--brand);color:var(--brand)}
+.chip.on b{color:var(--brand)}
+.rk{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:800;line-height:1.7;margin-inline-end:6px}
+.rk-admin{background:rgba(240,178,50,.20);color:#8a5c00}
+html[data-theme="dark"] .rk-admin{background:rgba(240,178,50,.16);color:#f5c04a}
+.rk-manager{background:var(--brandsoft);color:var(--brand)}
+.rk-stock{background:rgba(2,132,199,.13);color:#0369a1}
+html[data-theme="dark"] .rk-stock{background:rgba(56,189,248,.16);color:#7dd3fc}
+.rk-seller{background:rgba(35,165,90,.13);color:var(--ok)}
+.rk-external{background:rgba(235,69,158,.12);color:#c2257f}
+html[data-theme="dark"] .rk-external{background:rgba(235,69,158,.16);color:#ff85c0}
+.rk-customer{background:var(--chip);color:var(--mut)}
+.usub{display:block;line-height:2;word-break:break-word}
+.khead{width:100%;display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);
+  border-radius:14px;padding:12px 14px;font-family:inherit;font-size:13.5px;font-weight:800;color:var(--bad);
+  cursor:pointer;margin-top:12px}
+.khead .karr{margin-inline-start:auto;color:var(--mut);transition:transform .15s}
+.khead.open .karr{transform:rotate(90deg)}
+.rchips{display:flex;gap:8px;flex-wrap:wrap}
+.rchip{background:var(--card);border:1.5px solid var(--line);border-radius:99px;padding:8px 13px;
+  font-size:13px;font-weight:700;color:var(--mut);cursor:pointer}
+.rchip.on{background:var(--brand);border-color:var(--brand);color:#fff}
+/* v41: فلاتر الحركة (v69: بقيت رقاقة الفترة فقط) */
+.fchip{background:var(--card);border:1.5px solid var(--line);border-radius:99px;padding:7px 13px;
+  font-size:12.5px;font-weight:700;color:var(--mut);cursor:pointer}
+.fchip.on{background:var(--brand);border-color:var(--brand);color:#fff}
+.prodchip{display:inline-flex;align-items:center;gap:6px;background:var(--brandsoft);
+  color:var(--brand);border:1px solid var(--brand);border-radius:99px;padding:6px 12px;
+  font-size:12.5px;font-weight:800;margin:0 0 8px;cursor:pointer;max-width:100%}
+.prodchip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60vw}
+/* v41: ملخص الفترة */
+.sumcard{display:flex;gap:8px;margin-bottom:10px}
+.sumcard div{flex:1;background:var(--card);border:1px solid var(--line);border-radius:12px;
+  padding:9px 6px;text-align:center;box-shadow:var(--shadow)}
+.sumcard b{display:block;font-size:16px}
+.sumcard span{font-size:10.5px;color:var(--mut)}
+/* v68: أزرار أنواع الحركة — عرض حسب اليوم (وليست تنفيذاً) */
+.tgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:10px}
+.tbtn{display:flex;flex-direction:column;align-items:center;gap:3px;padding:11px 4px;
+  background:var(--card);border:1.5px solid var(--line);border-radius:13px;
+  font-size:16px;cursor:pointer;line-height:1;color:var(--ink);box-shadow:var(--shadow)}
+.tbtn span{font-size:11.5px;font-weight:800}
+.tbtn.on{color:#fff;border-color:transparent}
+.tbtn.t-all.on{background:var(--brand)}
+.tbtn.t-add.on{background:var(--ok)}
+.tbtn.t-out.on{background:var(--bad)}
+/* .tbtn.t-rec.on removed — زر الجرد أُزيل */
+.daypick{display:inline-flex;align-items:center;gap:6px;background:var(--card);
+  border:1.5px solid var(--line);border-radius:99px;padding:5px 12px;font-size:12.5px}
+.daypick input{border:none;background:transparent;color:var(--ink);font:inherit;
+  font-weight:700;max-width:135px;padding:0}
+/* v41: ترويسة اليوم في الحركة */
+.dayhead{position:sticky;top:56px;z-index:2;background:var(--chip);color:var(--mut);
+  border-radius:10px;padding:5px 12px;margin:10px 0 8px;font-size:12px;font-weight:800;text-align:center}
+.hrow{display:flex;flex-direction:column;gap:2px;padding:7px 2px;border-bottom:1px solid var(--line)}
+.hrow:last-child{border-bottom:none}
+.hrow span{font-size:13.5px;font-weight:600}
+.hrow small{font-size:12px;color:var(--mut)}
+.hint{font-size:12px;color:var(--mut);text-align:center;margin-top:10px;line-height:1.7}
+/* ─── الإشعارات ─── */
+.bellwrap{position:relative;flex-shrink:0}
+#nBadge{position:absolute;top:-7px;left:-7px;background:#f23f43;color:#fff;border-radius:99px;
+  min-width:18px;height:18px;font-size:11px;font-weight:800;display:none;
+  align-items:center;justify-content:center;padding:0 4px;border:2px solid var(--brand);z-index:2}
+html[data-theme="dark"] #nBadge{border-color:#1e1f22}
+.nrow{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-bottom:8px}
+.nrow .nt{font-weight:800;font-size:14px;line-height:1.55;word-break:break-word}
+.nrow .nb{font-size:13px;white-space:pre-line;margin-top:4px;line-height:1.6}
+.nrow .nm{font-size:11.5px;color:var(--mut);margin-top:6px}
+#notifList{max-height:55vh;overflow:auto}
+/* ─── v41: الإعدادات والملف الشخصي ─── */
+.setprof{display:flex;flex-direction:column;align-items:center;gap:8px;margin-bottom:12px}
+.avwrap{position:relative}
+.avatar{width:84px;height:84px;border-radius:50%;object-fit:cover;border:3px solid var(--brand);
+  background:var(--brandsoft)}
+.avinit{display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:900;
+  color:var(--brand);width:84px;height:84px;border-radius:50%;background:var(--brandsoft)}
+.setprof .fld{width:100%;margin:8px 0 4px}
+.setprof .row2{display:flex;gap:8px;width:100%}
+.setprof .row2 .btn{flex:1}
+.urow{display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px;
+  border-top:1px solid var(--line);padding-top:10px;margin-top:6px}
+.urow b{font-size:13.5px;display:block}
+.urow span{font-size:13px;color:var(--mut);direction:ltr;unicode-bidi:embed}
+.sect{font-weight:800;font-size:14px;margin:0 0 10px;color:var(--mut)}
+/* v33: زر Google */
+.gbtn{background:var(--card) !important;color:var(--ink) !important;border:1.5px solid var(--line) !important;
+  display:flex;align-items:center;justify-content:center;gap:9px;font-weight:800}
+.gbtn:active{filter:brightness(.96) !important}
+.conline{color:#23a55a;font-weight:800}
+</style>
+</head>
+<body>
+
+<!-- شاشة الدخول -->
+<div id="login">
+  <img class="logo" src="/icon.png" alt="">
+  <h1>مخزون السيراميك</h1>
+  <div class="wm">LE ROI · DE LA CÉRAMIQUE</div>
+  <p class="sub">دخول فريق المؤسسة</p>
+  <div class="card" id="loginCard">
+    <div id="loginErr"></div>
+    <div id="rememberCard" style="display:none;margin-bottom:12px">
+      <div style="display:flex;align-items:center;gap:10px;background:var(--brandsoft);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:10px">
+        <span id="rmInit" style="width:38px;height:38px;border-radius:50%;background:var(--brand);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px;flex-shrink:0">؟</span>
+        <div style="flex:1;min-width:0">
+          <b id="rmName" style="display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">حسابي</b>
+          <span style="font-size:11.5px;color:var(--mut)">جهازك يتذكّر هذا الحساب</span>
+        </div>
+      </div>
+      <button class="btn" id="btnRemember">🔓 دخول بضغطة واحدة</button>
+      <p style="margin:10px 0 0;text-align:center"><a href="#" id="lnkOtherAcc" style="font-size:12.5px;color:var(--brand);text-decoration:none">الدخول بحساب آخر</a></p>
+    </div>
+    <div id="passPane">
+      <div class="fld"><label>اسم الدخول أو البريد الإلكتروني</label>
+        <input id="fUser" autocomplete="username" autocapitalize="none" placeholder="مثال: ahmed"></div>
+      <div class="fld"><label>الرقم السري</label>
+        <input id="fPass" type="password" autocomplete="current-password" placeholder="••••••••"></div>
+      <button class="btn" id="btnLogin">دخول</button>
+      <p style="margin:10px 0 0;text-align:center"><a href="#" id="lnkForgot" style="font-size:12.5px;color:var(--brand);text-decoration:none">نسيت كلمة المرور؟</a></p>
+    </div>
+    <div id="gDiv" style="display:none;align-items:center;gap:10px;margin:12px 0 10px">
+      <div style="flex:1;height:1px;background:var(--line)"></div>
+      <span style="font-size:11.5px;color:var(--mut)">أو</span>
+      <div style="flex:1;height:1px;background:var(--line)"></div>
+    </div>
+    <button class="btn gbtn" id="btnGoogle" type="button" style="display:none">
+      <svg width="18" height="18" viewBox="0 0 48 48" style="flex-shrink:0"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.3 6.1 29.4 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.3 6.1 29.4 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/></svg>
+      الدخول بحساب Google</button>
+    <p class="hint">حساب جديد؟ أرسل طلب انضمام وتُفعّل عضويتك بعد موافقة الإدارة<br>
+      بعد التثبيت يعمل التطبيق من أيقونته على الشاشة الرئيسية<br>
+      <span style="opacity:.65">الإصدار v74</span></p>
+  </div>
+  <p class="reglink" id="lnkRegisterWrap" style="display:none"><a href="#" id="lnkRegister">🆕 حساب جديد — انضم كـ بائع أو عامل مخزون</a></p>
+  <div class="card" id="regCard" style="display:none">
+    <div id="regErr"></div>
+    <p style="margin:0 0 14px;font-weight:800;color:var(--brand);text-align:center;font-size:15px">🆕 حساب جديد — انضمام للفريق</p>
+    <div class="fld"><label>الاسم الكامل</label>
+      <input id="rName" placeholder="مثال: أحمد بن يوسف"></div>
+    <div class="fld"><label>اسم الدخول — من اختيارك (تدخل به كل مرة)</label>
+      <input id="rUser" autocomplete="username" autocapitalize="none" placeholder="مثال: ahmed"></div>
+    <div class="fld"><label>الرقم السري — من اختيارك (8 أحرف على الأقل، حروف وأرقام)</label>
+      <input id="rPass" type="password" autocomplete="new-password" placeholder="••••••••"></div>
+    <div class="fld"><label>تأكيد الرقم السري</label>
+      <input id="rPass2" type="password" autocomplete="new-password" placeholder="••••••••"></div>
+    <div class="fld"><label>الفئة — كيف ستعمل معنا؟</label>
+      <div class="rchips" id="rRoleChips">
+        <button type="button" class="rchip on" data-role="seller">🛍 بائع</button>
+        <button type="button" class="rchip" data-role="stock">📦 عامل مخزون</button>
+      </div></div>
+    <button class="btn" id="btnRegister">إرسال طلب الانضمام</button>
+    <p class="hint"><a href="#" id="lnkBackLogin">← رجوع إلى الدخول</a><br>
+      تُفعّل عضويتك بعد موافقة الإدارة — بلا بريد وبلا رموز<br>
+      فئة «مدير» تُمنح من الإدارة فقط</p>
+  </div>
+  <div class="card" id="regWaitCard" style="display:none">
+    <p style="margin:0 0 6px;font-weight:800;color:var(--ok);text-align:center;font-size:16px">🔔 وصل طلبك إلى الإدارة</p>
+    <p style="margin:0 0 4px;text-align:center;font-size:13.5px;color:var(--mut);line-height:1.9">
+      اسم دخولك: <b id="rwUser" style="direction:ltr;unicode-bidi:embed"></b><br>
+      عضويتك الآن بانتظار موافقة الإدارة — متى وافقت تدخل التطبيق مباشرة<br>
+      باسم دخولك ورقمك السري. إن لم تُوافق يبقى طلبك معلقاً.</p>
+    <button class="btn gray" id="btnRegWaitBack" style="margin-top:12px">رجوع إلى الدخول</button>
+  </div>
+  <div class="card" id="forgotCard" style="display:none">
+    <div id="forgotErr"></div>
+    <div id="forgotOk" style="display:none;background:rgba(35,165,90,.12);color:var(--ok);border:1px solid rgba(35,165,90,.4);border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.8;margin:0 0 10px"></div>
+    <p style="margin:0 0 12px;font-weight:800;color:var(--brand);text-align:center;font-size:15px">🔑 نسيت كلمة المرور</p>
+    <div class="fld"><label>اسم دخولك (أو بريدك إن كنت تسجل به)</label>
+      <input id="fForgotUser" autocapitalize="none" placeholder="مثال: ahmed"></div>
+    <button class="btn" id="btnForgot">إرسال طلب الاستعادة</button>
+    <p class="hint"><a href="#" id="lnkForgotBack">← رجوع إلى الدخول</a><br>
+      تصل إشعارك للإدارة فوراً وتُعطى لك كلمة مرور مؤقتة — تغيّرها بعد الدخول</p>
+  </div>
+  <div class="card" id="gJoinCard" style="display:none">
+    <div id="gJoinErr"></div>
+    <p style="margin:0 0 4px;font-weight:800;color:var(--brand);text-align:center;font-size:15px">🆕 أهلاً <span id="gJoinName">—</span></p>
+    <p style="margin:0 0 12px;text-align:center;font-size:13px;color:var(--mut)">
+      تم توثيق بريدك عبر حساب Google: <b id="gJoinEmail" style="direction:ltr;unicode-bidi:embed"></b><br>
+      اختر كيف ستعمل معنا — ثم تُفعّل عضويتك من الإدارة:</p>
+    <div class="fld"><label>الفئة</label>
+      <div class="rchips" id="gRoleChips">
+        <button type="button" class="rchip on" data-role="stock">📦 عامل مخزون</button>
+        <button type="button" class="rchip" data-role="seller">🛍 بائع</button>
+      </div></div>
+    <button class="btn" id="btnGJoin">إرسال طلب الانضمام</button>
+    <button class="btn gray" id="btnGJoinBack" style="margin-top:8px">رجوع إلى الدخول</button>
+  </div>
+  <div class="card" id="gWaitCard" style="display:none">
+    <p style="margin:0 0 6px;font-weight:800;color:var(--ok);text-align:center;font-size:15px">⏳ عضويتك في انتظار التفعيل</p>
+    <p style="margin:0;text-align:center;font-size:13px;color:var(--mut)">
+      وصل طلبك إلى إدارة المؤسسة — ستُفعَّل عضويتك من لوحة المستخدمين،
+      ثم سجّل الدخول بحساب Google مجدداً.</p>
+    <button class="btn gray" id="btnGWaitBack" style="margin-top:12px">رجوع إلى الدخول</button>
+  </div>
+  <div class="card" id="setupCard" style="display:none">
+    <div id="setupErr"></div>
+    <p style="margin:0 0 14px;font-weight:800;color:var(--brand);text-align:center;font-size:15px">🔑 الإعداد الأول — أنشئ حسابك كمدير</p>
+    <div class="fld"><label>اسم المستخدم (تدخل به لاحقاً)</label>
+      <input id="sUser" autocomplete="username" autocapitalize="none" placeholder="مثال: admin"></div>
+    <div class="fld"><label>كلمة المرور (8 أحرف على الأقل، حروف وأرقام)</label>
+      <input id="sPass" type="password" autocomplete="new-password" placeholder="••••••••"></div>
+    <div class="fld"><label>تأكيد كلمة المرور</label>
+      <input id="sPass2" type="password" autocomplete="new-password" placeholder="••••••••"></div>
+    <button class="btn" id="btnSetup">إنشاء الحساب والدخول</button>
+    <p class="hint">هذه الشاشة تظهر أول مرة فقط ثم تختفي للأبد<br>
+      بعد الدخول: تبويب «المستخدمون» ← زر 🔑 أمام كل موظف لأعطائه كلمة مرور</p>
+  </div>
+</div>
+
+<!-- التطبيق -->
+<div id="app">
+  <header>
+    <img src="/icon.png" alt="">
+    <div class="t"><b>مخزون السيراميك</b><span id="hUser">—</span></div>
+    <div class="bellwrap"><button id="btnNotif" title="الإشعارات">🔔</button><span id="nBadge">0</span></div>
+    <button id="btnSet" title="الإعدادات والملف الشخصي">⚙️</button>
+  </header>
+  <main>
+    <!-- الرئيسية -->
+    <section class="view on" id="v-home">
+      <h2 class="vt">الرئيسية</h2>
+      <div class="grid">
+        <div class="stat" id="cardProd" title="اضغط لعرض كل السلع"><b id="sProd">—</b><span>سلعة</span></div>
+        <div class="stat" id="cardLow" title="اضغط لعرض السلع المنخفضة"><b id="sLow">—</b><span>منخفض</span></div>
+        <div class="stat" id="cardToday" title="اضغط لعرض حركة اليوم"><b id="sToday">—</b><span>حركة اليوم</span></div>
+      </div>
+      <div id="homeOrd"></div>
+      <div id="homeOil"></div>
+      <div id="installBox"></div>
+      <p class="hint" style="margin-top:16px;opacity:.65">الإصدار v120</p>
+    </section>
+    <!-- المخزون -->
+    <section class="view" id="v-inv">
+      <div class="invhead"><h2 class="vt">المخزون</h2>
+        <button class="btn mini gold" id="btnAddProd" style="display:none">＋ إضافة سلعة</button>
+      </div>
+      <input class="search" id="qSearch" placeholder="🔍 ابحث باسم السلعة...">
+      <!-- v139: فلتر الخيار — اعرض سلع خيار واحد فقط (موتيف/120/60/plante/باقي السلع) بطلب يوسف:
+           «أسجل اليوم خيار باقي السلع فيظهر ما أكتبه من سلعها فقط، وعند الذهاب لمكان موتيف أسجلهم كلهم وراء بعض» -->
+      <div class="chips" id="typeChips" style="margin-bottom:10px">
+        <button type="button" class="fchip on" data-t="all">🗂 الكل</button>
+        <button type="button" class="fchip" data-t="motif">🎨 موتيف</button>
+        <button type="button" class="fchip" data-t="12060">🎨 120/60</button>
+        <button type="button" class="fchip" data-t="plante">🌿 plante</button>
+        <button type="button" class="fchip" data-t="other">📦 باقي السلع</button>
+      </div>
+      <div class="seg" id="invSeg">
+        <button id="segAll" class="on">الكل</button>
+        <button id="segLow">🔴 منخفضة</button>
+        <button id="segArch" style="display:none">🗑 المحذوفة</button>
+      </div>
+      <div id="invList"><p class="empty">جارِ التحميل...</p></div>
+    </section>
+    <!-- الحركة v69: أزرار تصنيف حسب النوع (فلترة الخادم فعلياً) + شريط اليوم — بلا لوحة فلاتر -->
+    <section class="view" id="v-mov">
+      <h2 class="vt">حركة المخزون</h2>
+      <div class="tgrid" id="movTypes">
+        <button type="button" class="tbtn t-all on" id="msegAll">🗂️<span>الكل</span></button>
+        <button type="button" class="tbtn t-add" id="msegAdd">➕<span>الإضافة</span></button>
+        <button type="button" class="tbtn t-out" id="msegOut">➖<span>الإخراج</span></button>
+        <!-- [removed] زر الجرد — أُزيل بطلب المستخدم -->
+      </div>
+      <div class="chips" id="movDayScope" style="margin-bottom:10px">
+        <button class="fchip on" data-p="today">🗓 اليوم</button>
+        <button class="fchip" data-p="yest">أمس</button>
+        <span class="daypick">📅 <input type="date" id="movDay"></span>
+      </div>
+      <button class="prodchip" id="movProdChip" style="display:none">📦 <span id="movProdName"></span> ✕</button>
+      <div class="sumcard" id="movSum" style="display:none"></div>
+      <div id="movList"><p class="empty">جارِ التحميل...</p></div>
+    </section>
+    <!-- الزيت -->
+    <section class="view" id="v-oil">
+      <h2 class="vt">زيت الرافعة الشوكية</h2>
+      <div id="oilBox"><p class="empty">جارِ التحميل...</p></div>
+    </section>
+    <!-- الطلبات -->
+    <section class="view" id="v-ord">
+      <h2 class="vt">الطلبات</h2>
+      <div class="seg">
+        <button id="segPend" class="on">🔴 المعلقة</button>
+        <button id="segInc">🚚 التوريد</button>
+      </div>
+      <div id="ordBar"></div>
+      <div id="ordList"><p class="empty">جارِ التحميل...</p></div>
+    </section>
+    <!-- المستخدمون -->
+    <section class="view" id="v-users">
+      <h2 class="vt">المستخدمون</h2>
+      <!-- v65: بحث + مرشّحات فعلية بدل العدّادات الميتة + أقسام مرتبة -->
+      <div class="fld" style="margin-bottom:10px">
+        <input id="usrSearch" type="search" placeholder="🔍 بحث بالاسم أو الهاتف أو اسم الدخول…" autocomplete="off">
+      </div>
+      <div class="chips" id="usrChips">
+        <button type="button" class="chip on" data-f="all">الكل <b id="cAll">0</b></button>
+        <button type="button" class="chip" data-f="staff">👑 الإدارة والموظفون <b id="cStaff">0</b></button>
+        <button type="button" class="chip" data-f="cust">👤 العملاء <b id="cCust">0</b></button>
+        <button type="button" class="chip" data-f="web">🔑 ويب <b id="cWeb">0</b></button>
+        <button type="button" class="chip" data-f="kick">🚫 مطرودون <b id="cKick">0</b></button>
+      </div>
+      <div id="usrList"><p class="empty">جارِ التحميل...</p></div>
+    </section>
+    <!-- الإعدادات v41 -->
+    <section class="view" id="v-set">
+      <h2 class="vt">الإعدادات</h2>
+      <div class="card setprof">
+        <div class="avwrap">
+          <img id="pAv" class="avatar" alt="" style="display:none">
+          <div id="pAvInit" class="avatar avinit">؟</div>
+        </div>
+        <div class="row2">
+          <button class="btn mini gold" id="btnAvChange">📷 تغيير الصورة</button>
+          <button class="btn mini gray" id="btnAvRemove" style="display:none">إزالة</button>
+        </div>
+        <div class="fld" style="width:100%;margin:10px 0 8px"><label>الاسم المعروض (كما يراه فريقك)</label>
+          <input id="pName" maxlength="60"></div>
+        <div class="row2">
+          <button class="btn mini" id="btnNameSave">حفظ الاسم</button>
+        </div>
+        <div class="urow">
+          <div><b>اسم الدخول</b><span id="pUname">—</span></div>
+          <button class="btn mini gold" id="btnUname">🔑 تغيير</button>
+        </div>
+        <span class="badge n" id="pRole">—</span>
+      </div>
+      <!-- v179: الثيم الحقيقي — وضع العرض الكامل + لون الهوية، شخصي لكل حساب -->
+      <div class="card" id="orgThemeCard" style="display:none;margin-bottom:12px">
+        <p class="sect">🎨 ثيم التطبيق — ثيمك الشخصي</p>
+        <p class="hint" style="margin:2px 0 10px">ثيم حقيقي يغيّر شكل التطبيق كله: اختر وضع العرض ولون الهوية — ويُحفَظان على حسابك فيتبعانك على كل الأجهزة ولا يظهران لأي مستخدم آخر حتى ولو كان مديراً.</p>
+        <p class="thmode-t">وضع العرض — يقلب التطبيق بالكامل</p>
+        <div class="thmodes">
+          <button type="button" class="thmode" id="thLight">
+            <span class="thprev thprev-l"><i></i><i></i></span>
+            <span class="tl">☀️ نهاري</span>
+          </button>
+          <button type="button" class="thmode" id="thDark">
+            <span class="thprev thprev-d"><i></i><i></i></span>
+            <span class="tl">🌙 ليلي</span>
+          </button>
+          <button type="button" class="thmode" id="thSys">
+            <span class="thprev thprev-s"><i></i><i></i></span>
+            <span class="tl">📱 حسب النظام</span>
+          </button>
+        </div>
+        <p class="thmode-t">لون الهوية — فوق الوضع لا بديلاً عنه</p>
+        <div id="orgThemeGrid" class="thgrid"></div>
+        <button class="btn" id="btnOrgThemeSave">✨ اعتماد ثيمي الشخصي</button>
+      </div>
+      <div class="card" style="margin-bottom:12px">
+        <p class="sect">🔒 الأمان والحساب</p>
+        <button class="btn gray" id="btnMyPass">🔑 تغيير كلمة المرور</button>
+        <button class="btn red" id="btnLogout2" style="margin-top:8px">🚪 تسجيل الخروج</button>
+      </div>
+      <button class="btn gray" id="btnChkUpd" style="margin-bottom:10px">🔄 فحص التحديث الآن</button>
+      <p class="hint" id="setAbout">الإصدار 02</p>
+    </section>
+  </main>
+  <nav class="tabs">
+    <button data-v="v-home" class="on"><span class="ic">🏠</span>الرئيسية</button>
+    <button data-v="v-inv"><span class="ic">📦</span>المخزون</button>
+    <button data-v="v-mov" id="tabMov"><span class="ic">📋</span>الحركة</button>
+    <button data-v="v-ord" id="tabOrders"><span class="ic">🚚</span>الطلبات</button>
+    <button data-v="v-oil" id="tabOil"><span class="ic">🔧</span>الزيت</button>
+    <button data-v="v-users" id="tabUsers"><span class="ic">👥</span>المستخدمون</button>
+  </nav>
+</div>
+
+
+<!-- v69: حوار CSV الاحتياطي حُذف مع زر تصدير CSV (كان داخل «فلاتر موسّعة») بطلب يوسف -->
+<dialog id="dlg">
+  <div class="dh" id="dlgTitle">—</div>
+  <div class="db">
+    <p id="dlgProd" style="margin:0 0 12px;font-weight:800"></p>
+    <!-- v123: سطر الكمية المسجّلة + معاينة الفارق الحية — وضع «ضبط الكمية الفعلية» -->
+    <p id="dlgCur" style="display:none;margin:0 0 10px;font-size:13.5px;background:var(--bg);border-radius:10px;padding:8px 10px"></p>
+    <div class="fld"><label id="dlgQtyLabel">الكمية</label>
+      <input id="dlgQty" type="number" inputmode="numeric" min="0" value=""></div>
+    <p id="dlgDiff" style="display:none;margin:0 0 10px;font-size:13.5px;font-weight:700"></p>
+    <div class="fld" id="reasonChipsWrap"><label>سبب سريع (اختر)</label>
+      <div class="rchips" id="dlgChips"></div></div>
+    <div class="fld"><label>سبب آخر / ملاحظة (اختياري)</label>
+      <textarea id="dlgReason" placeholder="اكتب اسم الزبون أو سبباً خاصاً إن لزم"></textarea></div>
+    <button class="btn" id="dlgGo">تنفيذ</button>
+    <button class="btn gray" id="dlgCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<dialog id="dlgPass">
+  <div class="dh" id="dlgPassTitle">🔑 كلمة مرور</div>
+  <div class="db">
+    <p id="dlgPassUser" style="margin:0 0 12px;font-weight:800"></p>
+    <div class="fld" id="oldWrap" style="display:none"><label>كلمة المرور الحالية</label>
+      <input id="fOldPass" type="password" autocomplete="current-password"></div>
+    <div class="fld"><label>كلمة المرور الجديدة (8 أحرف على الأقل)</label>
+      <input id="fNewPass" type="password" autocomplete="new-password"></div>
+    <button class="btn" id="dlgPassGo">حفظ</button>
+    <button class="btn gray" id="dlgPassCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<dialog id="dlgRole">
+  <div class="dh" id="dlgRoleTitle">🎯 فئة المستخدم</div>
+  <div class="db">
+    <p id="dlgRoleUser" style="margin:0 0 12px;font-weight:800"></p>
+    <div class="fld"><label>اختر الفئة الجديدة</label>
+      <div class="rchips" id="dlgRoleChips"></div></div>
+    <button class="btn" id="dlgRoleGo">تطبيق</button>
+    <button class="btn gray" id="dlgRoleCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<dialog id="dlgApprove">
+  <div class="dh">✅ تفعيل عضوية منتظرة</div>
+  <div class="db">
+    <p id="dlgApprUser" style="margin:0 0 12px;font-weight:800"></p>
+    <div class="fld"><label>فئة العضو بعد التفعيل</label>
+      <div class="rchips" id="dlgApprChips"></div></div>
+    <button class="btn" id="dlgApprGo">تفعيل</button>
+    <button class="btn gray" id="dlgApprCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<dialog id="dlgNew">
+  <div class="dh">＋ إضافة سلعة جديدة</div>
+  <div class="db">
+    <div class="fld"><label>نوع السلعة — مثل البوت</label>
+      <div class="rchips" id="nTypeChips" style="display:flex;flex-wrap:wrap;gap:6px">
+        <button type="button" class="rchip" data-t="motif">🎨 موتيف (قطع)</button>
+        <button type="button" class="rchip" data-t="12060">🎨 120/60 (قطع)</button>
+        <button type="button" class="rchip" data-t="plante">🌿 plante (قطع)</button>
+        <button type="button" class="rchip on" data-t="other">📦 باقي السلع (كرتون)</button>
+      </div></div>
+    <div class="fld"><label>اسم السلعة (كامل وواضح)</label>
+      <input id="nName" placeholder="مثال: hexa ceram decor beige 30/90"></div>
+    <div class="fld"><label id="nQtyLbl">الكمية الأولية (كرتون)</label>
+      <input id="nQty" type="number" inputmode="numeric" min="0" value="0"></div>
+    <div class="fld"><label>الحد الأدنى للتنبيه</label>
+      <input id="nMin" type="number" inputmode="numeric" min="0" value="5"></div>
+    <div class="fld"><label>السعر (اختياري)</label>
+      <input id="nPrice" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0"></div>
+    <div class="fld"><label>الموقع (اختياري)</label>
+      <input id="nLoc" placeholder="مثال: الرف A1"></div>
+    <button class="btn" id="dlgNewGo">إضافة</button>
+    <button class="btn gray" id="dlgNewCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<!-- v41: تعديل سلعة -->
+<dialog id="dlgEdit">
+  <div class="dh">✏️ تعديل السلعة</div>
+  <div class="db">
+    <p id="dlgEditOld" style="margin:0 0 12px;font-weight:800;color:var(--mut);font-size:13px"></p>
+    <div class="fld"><label>اسم السلعة</label>
+      <input id="eName" maxlength="500"></div>
+    <div class="fld"><label>الموقع</label>
+      <input id="eLoc" placeholder="مثال: الرف A1"></div>
+    <div class="fld"><label>السعر (اتركه فارغاً ليبقى كما هو)</label>
+      <input id="ePrice" type="number" inputmode="decimal" min="0" step="0.01"></div>
+    <div class="fld"><label>الحد الأدنى للتنبيه</label>
+      <input id="eMin" type="number" inputmode="numeric" min="0"></div>
+    <button class="btn" id="dlgEditGo">حفظ التعديلات</button>
+    <button class="btn gray" id="dlgEditCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<!-- v41: تغيير اسم الدخول -->
+<dialog id="dlgUser">
+  <div class="dh">🔑 تغيير اسم الدخول</div>
+  <div class="db">
+    <p style="margin:0 0 12px;font-size:13px;color:var(--mut)">ستستخدم الاسم الجديد في كل دخول قادم —
+      تأكيد كلمة المرور يحمي حسابك.</p>
+    <div class="fld"><label>اسم الدخول الجديد (3-40، حروف لاتينية/أرقام)</label>
+      <input id="uNew" autocapitalize="none" dir="ltr" placeholder="مثال: ahmed_dz"></div>
+    <div class="fld"><label>كلمة المرور الحالية (تأكيد)</label>
+      <input id="uPass" type="password" autocomplete="current-password"></div>
+    <button class="btn" id="dlgUserGo">حفظ</button>
+    <button class="btn gray" id="dlgUserCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<dialog id="dlgDetail">
+  <div class="dh">📋 تفاصيل السلعة</div>
+  <div class="db" id="detBody"><p class="empty">جارٍ التحميل…</p></div>
+</dialog>
+
+<dialog id="dlgPhoto">
+  <div class="dh">🖼️ وصل التوريد</div>
+  <div class="db">
+    <img id="photoImg" style="width:100%;border-radius:10px;background:#1e1f22" alt="وصل التوريد">
+    <button class="btn gray" id="dlgPhotoClose" style="margin-top:8px">إغلاق</button>
+  </div>
+</dialog>
+
+<input type="file" id="receiptFile" accept="image/*" capture="environment" style="display:none">
+<input type="file" id="avatarFile" accept="image/*" style="display:none">
+
+<dialog id="dlgOrd">
+  <div class="dh">🚚 طلب توريد جديد</div>
+  <div class="db">
+    <div class="fld"><label>اسم السلعة المطلوبة</label>
+      <input id="oName" placeholder="مثال: بورسلان ابيك 60x60"></div>
+    <div class="fld"><label>الكمية</label>
+      <input id="oQty" type="number" inputmode="numeric" min="1" value="1"></div>
+    <button class="btn" id="dlgOrdGo">إرسال الطلب</button>
+    <button class="btn gray" id="dlgOrdCancel" style="margin-top:8px">إلغاء</button>
+  </div>
+</dialog>
+
+<dialog id="dlgNotif">
+  <div class="dh">🔔 الإشعارات</div>
+  <div class="db">
+    <div id="notifList"><p class="empty">لا إشعارات بعد.</p></div>
+    <button class="btn gray" id="dlgNotifClose" style="margin-top:10px">إغلاق</button>
+  </div>
+</dialog>
+
+<!-- v44: التحديث الداخلي — تنبيه بإصدار جديد وتحديث بنقرة دون إعادة تثبيت التطبيق -->
+<dialog id="dlgUpd">
+  <div class="dh">🔄 تحديث جديد</div>
+  <div class="db">
+    <p style="margin:0 0 12px;font-size:14px;color:var(--mut);text-align:center">
+      يوجد تحديث جديد للتطبيق.<br>يرجى الضغط على «نعم» للتحميل — التحديث داخلي ولا يحتاج إعادة تثبيت.</p>
+    <button class="btn" id="btnUpdYes">✅ نعم، حدّث الآن</button>
+    <button class="btn gray" id="btnUpdLater" style="margin-top:8px">لاحقاً</button>
+  </div>
+</dialog>
+
+<!-- v45: قائمة خيارات السلعة — زر واحد بدل الأزرار المتناثرة على البطاقة -->
+<dialog id="dlgMenu">
+  <div class="dh" id="dlgMenuTitle">خيارات السلعة</div>
+  <div class="db">
+    <div id="dlgMenuBtns" class="mbtns"></div>
+    <button class="btn gray" id="dlgMenuClose">إغلاق</button>
+  </div>
+</dialog>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+/* ═══════════ خريطة الكود (v45 — Stability & Security) ═══════════
+   طبقات: أدوات ($ ، esc ، toast) ← api() طبقة الشبكة الموحدة ← حماية (freshGen / opGuard / lockBtn)
+   الأقسام: الوضع الليلي ← الجلسات والدخول ← التنقل ← الرئيسية ← المخزون (قائمة/قائمة الخيارات ⋮/تعديل/حذف)
+   ← حوار الكمية ← الحركة (فلاتر/CSV) ← الزيت ← المستخدمون ← الطلبات والوصل ← تفاصيل السلعة
+   ← إضافة سلعة ← الملف الشخصي ← الإشعارات ← دخول/إعداد ← الإقلاع ← التحديث الداخلي.
+   الملف مقصوداً ملفاً واحداً (يقدمه bot.py مباشرة) — الترتيب هنا طبقات: شبكة ← حالة ← واجهة. */
+const $ = (s) => document.querySelector(s);
+const S = { user: null, perms: {}, installEvt: null, invQ: "", dlg: null, selfRegister: false,
+  googleLogin: false, gOt: "", gName: "", gJoinRole: "stock", apprDlg: null,
+  notif: { lastId: 0, unread: 0, timer: null, items: [], ready: false, busy: false },
+  reasons: { add: ["🚚 وصول شاحنة", "↩️ إرجاع من زبون", "📝 تصحيح مخزون", "📦 جرد أولي"],
+             remove: ["💰 بيع لرابح", "💰 بيع لحسان", "👤 بيع لزبون", "📝 تصحيح مخزون"],
+             reconcile: ["🧮 جرد دوري", "📝 تصحيح عدّ", "📦 تالف/مفقود", "⚖️ تسوية فرق"] },
+  /* v69: حالة سجل الحركة — «اليوم» افتراضياً (طلب يوسف: الأزرار تعرض اليوم أو يوماً محدداً)
+     type = خانة النوع ("" = الكل / add / remove / reconcile) — الفلترة صارت في الخادم فعلياً */
+  mov: { preset: "today", from: "", to: "", product: 0,
+         product_name: "", type: "", correct: false, data: [], summary: null },
+  invTab: "all", invData: [], serverVersion: "", };
+
+const esc = (s) => String(s == null ? "" : s)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;").replace(/'/g, "&#39;");   /* v45: اقتباس مفرد — أسماء فرنسية مثل l'Or */
+
+function toast(msg, isErr, dur) {
+  const t = $("#toast"); t.textContent = msg; t.className = isErr ? "err" : "";
+  t.style.display = "block"; clearTimeout(t._h);
+  t._h = setTimeout(() => { t.style.display = "none"; }, dur || 3200);
+}
+
+/* ─── طبقة API الموحدة v45: مهلة زمنية + رسائل عربية + JSON صالح + قطع الطلبات المعلقة ─── */
+const API_TIMEOUT = 25000;  /* مهلة افتراضية — لا إعادة محاولة تلقائية للعمليات المتغيرة (منع التكرار) */
+/* ─── v49: طبقة تسريع الاستجابة ───
+   كاش GET قصير (10 ثوانٍ) + منع تكرار نفس الطلب الجاري:
+   التنقل بين الأقسام يرسم فوراً من آخر بيانات بدل انتظار الشبكة كل مرة،
+   وأي عملية تغيير (إضافة/خصم/جرد/تعديل/إرسال) تمسح الكاش تلقائياً فتبقى البيانات صحيحة. */
+const _getCache = new Map(), _getInflight = new Map(), _GET_TTL = 10000;
+function apiCacheClear() { _getCache.clear(); }
+async function api(path, opts) {
+  opts = opts || {};
+  const m = (opts.method || "GET").toUpperCase();
+  if (m === "GET" && !opts.noCache) {
+    const hit = _getCache.get(path);
+    if (hit && Date.now() - hit.t < _GET_TTL) return hit.data;
+    if (_getInflight.has(path)) return _getInflight.get(path);
+    const p = _apiRaw(path, opts)
+      .then((d) => { _getCache.set(path, { t: Date.now(), data: d }); return d; })
+      .finally(() => _getInflight.delete(path));
+    _getInflight.set(path, p);
+    return p;
+  }
+  if (m !== "GET") apiCacheClear();
+  return _apiRaw(path, opts);
+}
+async function _apiRaw(path, opts) {
+  opts = opts || {};
+  const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, opts.timeout || API_TIMEOUT) : null;
+  let res;
+  try {
+    res = await fetch(path, Object.assign({ credentials: "same-origin" }, opts, ctrl ? { signal: ctrl.signal } : {}));
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    throw new Error("لا يوجد اتصال بالخادم — تحقق من الشبكة.");
+  }
+  if (timer) clearTimeout(timer);
+  let data = null, bad = false;
+  try { data = await res.json(); } catch (e) { bad = true; }
+  if (res.status === 401 && !opts.noKick) { showLogin(false); throw new Error((data && data.error) || "انتهت الجلسة — سجّل الدخول من جديد."); }
+  if (!res.ok || (data && data.ok === false)) {
+    throw new Error((data && data.error) || (res.status >= 500 ? "خطأ في الخادم — حاول بعد قليل." : "خطأ غير متوقع."));
+  }
+  if (bad && res.status !== 204) throw new Error("استجابة غير صالحة من الخادم — أعد المحاولة.");
+  return data;
+}
+/* جلب ملف (صورة الوصل) بنفس المهلة — رسائل عربية */
+async function fetchBlob(path) {
+  const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, API_TIMEOUT) : null;
+  try {
+    const res = await fetch(path, Object.assign({ credentials: "same-origin" }, ctrl ? { signal: ctrl.signal } : {}));
+    if (!res.ok) {
+      let m = "تعذر تنفيذ الطلب";
+      try { m = (await res.json()).error || m; } catch (e) {}
+      throw new Error(m);
+    }
+    return await res.blob();
+  } finally { if (timer) clearTimeout(timer); }
+}
+/* ─── أدوات الحماية v45 ───
+   freshGen: يعطل render استجابة قديمة وصلت بعد طلب أحدث (بحث/فلاتر/تبويبات)
+   opGuard/opRelease: يمنع تنفيذ نفس العملية الحساسة مرتين بالتزامن
+   lockBtn: يقفل الزر أثناء العملية ويعيده دائماً (نجاح أو فشل) */
+const _seq = {};
+function freshGen(key) { _seq[key] = (_seq[key] || 0) + 1; const my = _seq[key]; return () => _seq[key] === my; }
+function seqInvalidateAll() { Object.keys(_seq).forEach((k) => { _seq[k]++; }); }
+const _inflight = new Set();
+function opGuard(key) { if (_inflight.has(key)) return false; _inflight.add(key); return true; }
+function opRelease(key) { _inflight.delete(key); }
+function lockBtn(btn, label) {
+  if (!btn || btn.disabled) return null;
+  const old = btn.textContent;
+  btn.disabled = true;
+  if (label) btn.textContent = label;
+  return () => { btn.disabled = false; btn.textContent = old; };
+}
+
+/* ─── v41: الوضع الليلي/النهاري — v179: ثيم حقيقي بثلاثة أوضاع يقلب التطبيق كاملاً:
+       ☀️ نهاري · 🌙 ليلي · 📱 حسب النظام (تتبع حي: تغيير إعدادات الهاتف يقلب التطبيق فوراً) ─── */
+function _themeResolved(mode) {
+  if (mode !== "system") return mode;
+  try { return (window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light"; } catch (e) { return "light"; }
+}
+var _themeOnSys = false;
+function applyTheme(mode, save) {
+  _themeOnSys = (mode === "system");
+  document.documentElement.setAttribute("data-theme", _themeResolved(mode));
+  /* v120: الثيم المؤسسي يُعاد تلوينه حسب الوضع — وإلا الهوية الافتراضية */
+  if (S.orgTheme) applyOrgTheme(S.orgTheme);
+  else {
+    const m0 = document.querySelector('meta[name="theme-color"]');
+    if (m0) m0.setAttribute("content", document.documentElement.getAttribute("data-theme") === "dark" ? "#1e1f22" : "#5865f2");
+  }
+  const l = $("#thLight"), d = $("#thDark"), s = $("#thSys");
+  if (l && d) { l.classList.toggle("on", mode === "light"); d.classList.toggle("on", mode === "dark"); if (s) s.classList.toggle("on", mode === "system"); }
+  if (save) { try { localStorage.setItem("ceram_theme", mode); } catch (e) {} }
+}
+(function () {
+  try {
+    var mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+    if (!mq) return;
+    var _h = function () { if (_themeOnSys) applyTheme("system", false); };
+    if (mq.addEventListener) mq.addEventListener("change", _h);
+    else if (mq.addListener) mq.addListener(_h);
+  } catch (e) {}
+})();
+
+/* ═══════════ v120: الثيم المؤسسي — المدير يختار هوية لونية احترافية ═══════════
+   يُطبّق على جميع المستخدمين عبر الخادم (app_settings → /api/me + /api/status).
+   ثيم ديسكورد مُدقّق يدوياً بنفس القيم الحرفية للـCSS — البقية مشتقة بنفس نمط الشفافيات،
+   مع أزواج تباين مدروسة (براند داكن أفتح في الليلي لتباين أعلى على البطاقات). */
+function _orgRgba(hex, a) {
+  let h = String(hex || "").replace("#", "");
+  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+  const n = parseInt(h, 16) || 0;
+  return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+}
+function _orgDerive(bL, b2L, softL, h1L, bD, b2D, softD) {
+  return {
+    light: { brand: bL, brand2: b2L, brandsoft: softL, h1: h1L, h2: bL,
+      gold: bL, goldsoft: _orgRgba(bL, .10), goldline: _orgRgba(bL, .32),
+      edsoft: _orgRgba(bL, .08), edline: _orgRgba(bL, .28), edink: b2L },
+    dark: { brand: bD, brand2: b2D, brandsoft: softD,
+      gold: bD, goldsoft: _orgRgba(bD, .12), goldline: _orgRgba(bD, .35),
+      edsoft: _orgRgba(bD, .13), edline: _orgRgba(bD, .30), edink: bD }
+  };
+}
+const ORG_THEMES = {
+  discord: { label: "ديسكورد — بليربل",
+    light: { brand:"#5865f2", brand2:"#4752c4", brandsoft:"#edeffe", h1:"#404eed", h2:"#5865f2",
+      gold:"#5865f2", goldsoft:"rgba(88,101,242,.10)", goldline:"rgba(88,101,242,.32)",
+      edsoft:"rgba(88,101,242,.08)", edline:"rgba(88,101,242,.28)", edink:"#4752c4" },
+    dark: { brand:"#7983f5", brand2:"#5865f2", brandsoft:"#262b54",
+      gold:"#a5afff", goldsoft:"rgba(165,175,255,.12)", goldline:"rgba(165,175,255,.35)",
+      edsoft:"rgba(121,131,245,.13)", edline:"rgba(121,131,245,.30)", edink:"#a5afff" } },
+  royal:   Object.assign({ label: "أزرق ملكي" },
+             _orgDerive("#2563eb", "#1d4ed8", "#e8effe", "#1d4ed8", "#60a5fa", "#3b82f6", "#152a5e")),
+  indigo:  Object.assign({ label: "نيلي ليلي" },
+             _orgDerive("#4f46e5", "#4338ca", "#e9e9fe", "#4338ca", "#818cf8", "#6366f1", "#1e1b4b")),
+  emerald: Object.assign({ label: "زمردي فاخر" },
+             _orgDerive("#059669", "#047857", "#e2f5ec", "#047857", "#34d399", "#10b981", "#0b2e22")),
+  ocean:   Object.assign({ label: "تيل محيطي" },
+             _orgDerive("#0d9488", "#0f766e", "#dcf3f1", "#0f766e", "#2dd4bf", "#14b8a6", "#0b2f2c")),
+  violet:  Object.assign({ label: "بنفسجي ملكي" },
+             _orgDerive("#7c3aed", "#6d28d9", "#f0eafe", "#6d28d9", "#a78bfa", "#8b5cf6", "#2a1d52")),
+  rose:    Object.assign({ label: "وردي عصري" },
+             _orgDerive("#e11d48", "#be123c", "#fdeaf0", "#be123c", "#fb7185", "#f43f5e", "#4c0d20")),
+  slate:   Object.assign({ label: "رمادي احترافي" },
+             _orgDerive("#475569", "#334155", "#e8ecf2", "#334155", "#94a3b8", "#64748b", "#1e293b")),
+  /* ═══ v178: الهويات الاحترافية العالمية — ثيم شخصي لكل مستخدم، dot = تدرّج النقطة التعريفية ═══ */
+  whatsapp: Object.assign({ label: "واتساب أخضر" },
+             _orgDerive("#128c7e", "#075e54", "#e1f3ee", "#075e54", "#25d366", "#1eb85a", "#0b2e1d")),
+  facebook: Object.assign({ label: "فيسبوك أزرق" },
+             _orgDerive("#1877f2", "#0d65d9", "#e7f0fe", "#1877f2", "#5b9bff", "#3f83f8", "#0b2545")),
+  twitter:  Object.assign({ label: "تويتر إكس سماوي" },
+             _orgDerive("#1d9bf0", "#0f7bd4", "#e5f2fd", "#0f7bd4", "#6cb8f7", "#45a4f2", "#0a2540")),
+  tiktok:   Object.assign({ label: "تيكتوك نيون", dot: ["#25f4ee", "#fe2c55"] },
+             _orgDerive("#fe2c55", "#c2183f", "#fde8ec", "#111111", "#2ad4cf", "#fe2c55", "#0b2f2e")),
+  canva:    Object.assign({ label: "كانفا بنفسجي تركوازي", dot: ["#8b3dff", "#00c4cc"] },
+             _orgDerive("#8b3dff", "#00c4cc", "#f1e9ff", "#6d28d9", "#a877ff", "#22d3d3", "#241a4d")),
+  insta:    Object.assign({ label: "إنستغرام وردي برتقالي", dot: ["#833ab4", "#fdcb46"] },
+             _orgDerive("#e1306c", "#f77737", "#fdeaf2", "#833ab4", "#f56a97", "#ff8a50", "#3d0f28")),
+  telegram: Object.assign({ label: "تلغرام سماوي" },
+             _orgDerive("#229ed9", "#1c8cb8", "#e3f2fa", "#1c8cb8", "#54b9ee", "#2aabee", "#0b2a3d")),
+  spotify:  Object.assign({ label: "سبوتيفاي أخضر ليلي" },
+             _orgDerive("#14a34a", "#0e7d38", "#e0f5e8", "#0e7d38", "#1ed760", "#17b34c", "#0a2e18")),
+};
+function applyOrgTheme(name) {
+  const p = ORG_THEMES[name]; if (!p) return;
+  S.orgTheme = name;
+  try { localStorage.setItem("ceram_org_theme", name); } catch (e) {}
+  const dark = document.documentElement.getAttribute("data-theme") === "dark";
+  const c = dark ? p.dark : p.light;
+  const r = document.documentElement.style;
+  r.setProperty("--brand", c.brand); r.setProperty("--brand2", c.brand2); r.setProperty("--brandsoft", c.brandsoft);
+  if (c.h1) { r.setProperty("--h1", c.h1); r.setProperty("--h2", c.h2); }
+  r.setProperty("--gold", c.gold); r.setProperty("--goldsoft", c.goldsoft); r.setProperty("--goldline", c.goldline);
+  r.setProperty("--edsoft", c.edsoft); r.setProperty("--edline", c.edline); r.setProperty("--edink", c.edink);
+  const m = document.querySelector('meta[name="theme-color"]');
+  if (m) m.setAttribute("content", dark ? "#1e1f22" : (p.light.h2 || p.light.brand));
+  try { if (typeof renderOrgThemeGrid === "function") renderOrgThemeGrid(); } catch (e) {}
+}
+function renderOrgThemeGrid() {
+  const g = $("#orgThemeGrid"); if (!g) return;
+  const cur = S.orgThemeSel || S.orgTheme || "discord";
+  g.innerHTML = Object.keys(ORG_THEMES).map((k) => {
+    const t = ORG_THEMES[k];
+    return '<button type="button" class="othm' + (k === cur ? " on" : "") + '" data-th="' + k + '">'
+      + '<span class="dot" style="background:linear-gradient(135deg,' + ((t.dot && t.dot[0]) || t.light.h1) + ',' + ((t.dot && t.dot[1]) || t.light.h2) + ')"></span>'
+      + '<span class="lb">' + t.label + '</span></button>';
+  }).join("");
+  g.querySelectorAll("button[data-th]").forEach((b) => b.addEventListener("click", () => {
+    S.orgThemeSel = b.dataset.th; applyOrgTheme(b.dataset.th);   /* v179: معاينة فورية للهوية فوق الوضع الحالي */
+  }));
+}
+$("#btnOrgThemeSave").addEventListener("click", async () => {
+  const name = S.orgThemeSel || S.orgTheme || "discord";
+  const mode = currentTheme();   /* v179: الوضع الحالي (نهاري/ليلي/حسب النظام) يُحفظ مع الهوية */
+  const unlock = lockBtn($("#btnOrgThemeSave"), "جارٍ التطبيق…");
+  try {
+    await api("/api/theme/set", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name, mode: mode }) });
+    S.orgThemeSel = "";
+    applyOrgTheme(name);
+    applyTheme(mode, true);
+    toast("✅ ثيمك الشخصي اعتُمد: «" + ORG_THEMES[name].label + "» + وضع " + ({light: "نهاري ☀️", dark: "ليلي 🌙", system: "حسب النظام 📱"}[mode] || mode) + " — يخصّ حسابك ولا يظهر لغيرك");
+  } catch (e) { toast(e.message, true); } finally { if (unlock) unlock(); }
+});
+
+
+/* v179: الوضع المحفوظ قد يكون «system» — الافتراضي حسب النظام */
+function currentTheme() {
+  try {
+    const t = localStorage.getItem("ceram_theme");
+    if (t === "dark" || t === "light" || t === "system") return t;
+  } catch (e) {}
+  return "system";
+}
+
+/* ─── الجلسات ─── */
+function showLogin(setupMode) {
+  S.user = null; S.perms = {};
+  /* v45: تنظيف الحالة كاملة — لا تسرب بيانات بين المستخدمين + إبطال الاستجابات القديمة */
+  S.invData = []; S.invQ = ""; S.invTab = "all";
+  S.mov.data = []; S.mov.summary = null; S.mov.product = 0; S.mov.product_name = "";
+  S.pendingData = []; S.incData = { orders: [], admin: false };
+  S.apprDlg = null; S.roleDlg = null; S.passDlg = null; S.dlg = null;
+  seqInvalidateAll();
+  try { $("#qSearch").value = ""; } catch (e0) {}
+  document.querySelectorAll("dialog[open]").forEach((d) => { try { d.close(); } catch (e1) {} });
+  stopNotifPolling();
+  $("#app").style.display = "none"; $("#login").style.display = "flex";
+  $("#loginCard").style.display = setupMode ? "none" : "";
+  $("#setupCard").style.display = setupMode ? "" : "none";
+  renderRememberCard();   /* v47: حسابك الموثوق يظهر حتى بعد الخروج أو انتهاء الجلسة */
+  $("#regCard").style.display = "none"; $("#regWaitCard").style.display = "none";
+  $("#forgotCard").style.display = "none";
+  $("#lnkRegisterWrap").style.display = (!setupMode && S.selfRegister) ? "" : "none";
+  $("#gJoinCard").style.display = "none"; $("#gWaitCard").style.display = "none";
+  $("#loginErr").style.display = "none";
+  $("#fPass").value = "";
+}
+/* v39: دخول باسم الدخول (أو البريد للحسابات القديمة) + الرقم السري — بلا بريد إطلاقاً */
+/* v33: زر Google — في APK يعترضه MainActivity ويفتح المتصفح الخارجي */
+$("#btnGoogle").addEventListener("click", () => {
+  const app = window.AndroidBridge ? "?app=1" : "";
+  location.href = "/api/auth/google/start" + app;
+});
+let regRole = "seller";
+$("#rRoleChips").querySelectorAll(".rchip").forEach((b) => b.addEventListener("click", () => {
+  $("#rRoleChips").querySelectorAll(".rchip").forEach((x) => x.classList.remove("on"));
+  b.classList.add("on"); regRole = b.dataset.role;
+}));
+$("#lnkRegister").addEventListener("click", (e) => { e.preventDefault();
+  $("#loginCard").style.display = "none"; $("#lnkRegisterWrap").style.display = "none";
+  $("#regCard").style.display = ""; $("#regErr").style.display = "none"; });
+$("#lnkBackLogin").addEventListener("click", (e) => { e.preventDefault();
+  $("#regCard").style.display = "none"; $("#loginCard").style.display = "";
+  $("#lnkRegisterWrap").style.display = S.selfRegister ? "" : "none"; });
+function showRegWaitCard(username) {
+  $("#rwUser").textContent = username || "";
+  ["#loginCard", "#regCard", "#forgotCard", "#gJoinCard", "#gWaitCard", "#setupCard"]
+    .forEach((s) => { $(s).style.display = "none"; });
+  $("#lnkRegisterWrap").style.display = "none";
+  $("#regWaitCard").style.display = "";
+}
+async function doRegister() {
+  const err = $("#regErr"); err.style.display = "none";
+  const name = $("#rName").value.trim();
+  const username = $("#rUser").value.trim().replace(/^@/, "");
+  const p1 = $("#rPass").value, p2 = $("#rPass2").value;
+  if (name.length < 3) { err.textContent = "أدخل الاسم الكامل (3 أحرف على الأقل)."; err.style.display = "block"; return; }
+  if (username.length < 3 || username.length > 40) { err.textContent = "اسم الدخول من 3 إلى 40 حرفاً — مثال: ahmed"; err.style.display = "block"; return; }
+  if (p1.length < 8 || !/[a-zA-Z\u0600-\u06FF]/.test(p1) || !/\d/.test(p1)) {
+    err.textContent = "الرقم السري يجب أن يكون 8 أحرف على الأقل ويجمع حروفاً وأرقاماً."; err.style.display = "block"; return; }
+  if (p1 !== p2) { err.textContent = "تأكيد الرقم السري غير مطابق."; err.style.display = "block"; return; }
+  const btn = $("#btnRegister"); btn.disabled = true; btn.textContent = "جارِ إرسال الطلب...";
+  try {
+    const d = await api("/api/register", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, username, password: p1, role: regRole })
+    });
+    toast("🔔 " + (d.message || "وصل طلبك إلى الإدارة"));
+    $("#rPass").value = ""; $("#rPass2").value = "";
+    showRegWaitCard(username);
+  } catch (e2) { err.textContent = e2.message; err.style.display = "block"; }
+  finally { btn.disabled = false; btn.textContent = "إرسال طلب الانضمام"; }
+}
+$("#btnRegister").addEventListener("click", doRegister);
+$("#btnRegWaitBack").addEventListener("click", () => showLogin(false));
+/* v39: نسيت كلمة المرور */
+$("#lnkForgot").addEventListener("click", (e) => { e.preventDefault();
+  $("#loginCard").style.display = "none"; $("#lnkRegisterWrap").style.display = "none";
+  $("#forgotErr").style.display = "none"; $("#forgotOk").style.display = "none";
+  $("#fForgotUser").value = $("#fUser").value.trim();
+  $("#forgotCard").style.display = ""; });
+$("#lnkForgotBack").addEventListener("click", (e) => { e.preventDefault();
+  $("#forgotCard").style.display = "none"; $("#loginCard").style.display = "";
+  $("#lnkRegisterWrap").style.display = S.selfRegister ? "" : "none"; });
+async function doForgot() {
+  const err = $("#forgotErr"); err.style.display = "none";
+  const okBox = $("#forgotOk"); okBox.style.display = "none";
+  const username = $("#fForgotUser").value.trim().replace(/^@/, "");
+  if (username.length < 3) { err.textContent = "أدخل اسم دخولك (3 أحرف على الأقل)."; err.style.display = "block"; return; }
+  const btn = $("#btnForgot"); btn.disabled = true; btn.textContent = "جارِ الإرسال...";
+  try {
+    const d = await api("/api/forgot", {
+      noKick: true,
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username })
+    });
+    okBox.textContent = "🔔 " + (d.message || "وصل طلبك إلى الإدارة.");
+    okBox.style.display = "block";
+  } catch (e2) { err.textContent = e2.message; err.style.display = "block"; }
+  finally { btn.disabled = false; btn.textContent = "إرسال طلب الاستعادة"; }
+}
+$("#btnForgot").addEventListener("click", doForgot);
+$("#fForgotUser").addEventListener("keydown", (e) => { if (e.key === "Enter") doForgot(); });
+/* v33: دخول بحساب Google + شاشات الانضمام والانتظار */
+function showGoogleJoin(name, email, ot) {
+  S.gOt = ot || ""; S.gName = name || "";
+  $("#gJoinName").textContent = S.gName || "بالفريق";
+  $("#gJoinEmail").textContent = email || "";
+  $("#loginCard").style.display = "none"; $("#lnkRegisterWrap").style.display = "none";
+  $("#regCard").style.display = "none"; $("#regWaitCard").style.display = "none";
+  $("#forgotCard").style.display = "none";
+  $("#gWaitCard").style.display = "none"; $("#gJoinErr").style.display = "none";
+  $("#gJoinCard").style.display = "";
+}
+function showGoogleWait() {
+  $("#loginCard").style.display = "none"; $("#lnkRegisterWrap").style.display = "none";
+  $("#regCard").style.display = "none"; $("#regWaitCard").style.display = "none";
+  $("#forgotCard").style.display = "none";
+  $("#gJoinCard").style.display = "none"; $("#app").style.display = "none";
+  $("#login").style.display = "block";
+  $("#gWaitCard").style.display = "";
+}
+function backToLogin() { showLogin(false); }
+$("#gRoleChips").querySelectorAll(".rchip").forEach((b) => b.addEventListener("click", () => {
+  $("#gRoleChips").querySelectorAll(".rchip").forEach((x) => x.classList.remove("on"));
+  b.classList.add("on"); S.gJoinRole = b.dataset.role;
+}));
+$("#btnGJoin").addEventListener("click", async () => {
+  const err = $("#gJoinErr"); err.style.display = "none";
+  if (!S.gOt) { err.textContent = "انتهت صلاحية الطلب — سجّل الدخول بجوجل من جديد."; err.style.display = "block"; return; }
+  const btn = $("#btnGJoin"); btn.disabled = true; btn.textContent = "جارِ الإرسال...";
+  try {
+    const d = await api("/api/auth/google/join", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ot: S.gOt, role: S.gJoinRole })
+    });
+    S.gOt = ""; toast("✅ " + (d.message || "تم إرسال الطلب"));
+    showGoogleWait();
+  } catch (e) { err.textContent = e.message; err.style.display = "block"; }
+  finally { btn.disabled = false; btn.textContent = "إرسال طلب الانضمام"; }
+});
+$("#btnGJoinBack").addEventListener("click", backToLogin);
+$("#btnGWaitBack").addEventListener("click", backToLogin);
+function handleGoogleReturn(q) {
+  const g = q.get("google");
+  if (g === "join") {
+    showLogin(false);
+    showGoogleJoin(q.get("name") || "", q.get("email") || "", q.get("ot") || "");
+    return true;
+  }
+  if (g === "wait") { showLogin(false); showGoogleWait(); return true; }
+  if (g === "expired") { toast("⏳ انتهت صلاحية جلسة Google — أعد المحاولة", true); }
+  return false;
+}
+/* v33: تفعيل العضويات المنتظرة (للمدير) */
+function openApprove(reg) {
+  S.apprDlg = { id: reg.id, role: reg.role };
+  $("#dlgApprUser").textContent = reg.name
+    + (reg.username ? " — 🔑 اسم الدخول: " + reg.username : (reg.email ? " — " + reg.email : ""));
+  $("#dlgApprChips").innerHTML = ROLE_OPTS.map((o) =>
+    '<button type="button" class="rchip' + (o[0] === reg.role ? " on" : "") + '" data-role="' + o[0] + '">' + o[1] + '</button>').join("");
+  $("#dlgApprChips").querySelectorAll(".rchip").forEach((b) => b.addEventListener("click", () => {
+    $("#dlgApprChips").querySelectorAll(".rchip").forEach((x) => x.classList.remove("on"));
+    b.classList.add("on"); S.apprDlg.role = b.dataset.role;
+  }));
+  $("#dlgApprove").showModal();
+}
+$("#dlgApprCancel").addEventListener("click", () => $("#dlgApprove").close());
+$("#dlgApprGo").addEventListener("click", async () => {
+  if (!S.apprDlg) return;
+  const unlock = lockBtn($("#dlgApprGo"), "جارٍ التنفيذ…");   /* v45 */
+  if (!unlock) return;
+  try {
+    const d = await api("/api/registrations/approve", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: S.apprDlg.id, role: S.apprDlg.role })
+    });
+    $("#dlgApprove").close(); toast("✅ " + d.message); loadUsers();
+  } catch (e) { toast(e.message, true); }
+  finally { unlock(); }
+});
+function renderHeader() {
+  if (!S.user) return;
+  $("#hUser").textContent = S.user.name + " — " + S.user.role_label;
+}
+/* v63: تطبيق بوابات الصلاحيات على الواجهة — يُستدعى عند الدخول وعند أي تحديث للصلاحيات */
+function applyPerms() {
+  renderHeader();
+  $("#btnAddProd").style.display = S.perms.admin ? "" : "none";
+  $("#segArch").style.display = S.perms.admin ? "" : "none";
+  $("#tabMov").style.display = S.perms.movements ? "" : "none";
+  $("#tabOil").style.display = S.perms.oil ? "" : "none";
+  $("#tabUsers").style.display = S.perms.users ? "" : "none";
+}
+function showApp(me) {
+  S.user = me.user; S.perms = me.perms || {};
+  if (S.user.role === "pending") { showGoogleWait(); return; }
+  /* v178: الثيم الشخصي يصل مع /api/me — ثيم حسابك أنت فقط؛ ومن بلا ثيم شخصي يعود للافتراضي (بلا ثيم مدير عالمي)
+     v179: وضع العرض أيضاً يتبع الحساب (نهاري/ليلي/حسب النظام) — يُطبَّق فوراً ويُخزَّن كاشاً بالجهاز */
+  try {
+    if (me.theme && ORG_THEMES[me.theme]) applyOrgTheme(me.theme);
+    else if (S.orgTheme && S.orgTheme !== "discord") applyOrgTheme("discord");
+    applyTheme(typeof me.theme_mode === "string" && me.theme_mode ? me.theme_mode : "system", true);
+  } catch (e120) {}
+  $("#login").style.display = "none"; $("#app").style.display = "flex";
+  applyPerms();
+  /* v178: بطاقة الثيمات الشخصية للجميع — اختيارك يخصّك وحدك */
+  const _oc = $("#orgThemeCard"); if (_oc) { _oc.style.display = ""; renderOrgThemeGrid(); }
+  switchView("v-home");
+  startNotifPolling();
+  askWebNotifPerm();
+}
+/* ─── v63: انعكاس الصلاحيات فوراً ───
+   كانت الصلاحيات تُقرأ مرة واحدة عند تحميل الصفحة فقط؛ لو رقّى المدير
+   مستخدماً وكان تطبيقه مفتوحاً في الذاكرة ظل يرى فئته القديمة إلى أن
+   يُغلق التطبيق كلياً. الآن: مزامنة عند كل عودة للتطبيق + دورياً كل
+   دقيقتين — وأي تغيير في الفئة يُطبَّق حياً مع تنبيه واضح. */
+S.permsSync = { t: 0, busy: false };
+function refreshPerms(force) {
+  if (!S.user || S.permsSync.busy) return;
+  const now = Date.now();
+  if (!force && now - S.permsSync.t < 60000) return;   /* خنقة: فحص واحد كل دقيقة كحد أقصى */
+  S.permsSync.busy = true;
+  api("/api/me", { noCache: true }).then((me) => {
+    S.permsSync.t = Date.now();
+    if (!me || !me.user) return;
+    const prevRole = S.user.role;
+    const prevPerms = JSON.stringify(S.perms || {});
+    const nextPerms = JSON.stringify(me.perms || {});
+    if (me.user.role === prevRole && nextPerms === prevPerms) return;   /* لا تغيير */
+    if (me.user.role === "pending" || me.user.role === "customer") {
+      /* سُحب الوصول — إعادة تسجيل الدخول برسالة واضحة */
+      S.user = me.user; S.perms = me.perms || {};
+      stopNotifPolling();
+      toast("تم تحديث صلاحياتك — لا يوجد وصول لفئتك الجديدة. سجّل الدخول من جديد.", true);
+      setTimeout(() => { try { showLogin(false); } catch (e) {} }, 1200);
+      return;
+    }
+    S.user = me.user; S.perms = me.perms || {};
+    applyPerms();
+    if (me.user.role !== prevRole) {
+      toast("✅ حُدّثت صلاحياتك — فئتك الآن: " + (S.user.role_label || S.user.role));
+    } else {
+      toast("✅ حُدّثت صلاحياتك من الإدارة.");
+    }
+    /* إعادة رسم الشاشة الحالية بالصلاحيات الجديدة */
+    const cur = document.querySelector(".view.on");
+    if (cur && cur.id) { try { switchView(cur.id); } catch (e) {} }
+  }).catch(() => {}).finally(() => { S.permsSync.busy = false; });
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && S.user) { try { refreshPerms(true); } catch (e) {} }
+});
+
+/* ─── التنقل ─── */
+function switchView(id) {
+  document.querySelectorAll("nav.tabs button").forEach((b) =>
+    b.classList.toggle("on", b.dataset.v === id));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("on", v.id === id));
+  if (id === "v-inv") loadInventory();
+  if (id === "v-ord") loadOrders();
+  if (id === "v-mov") loadMovements();
+  if (id === "v-oil") loadOil();
+  if (id === "v-users") loadUsers();
+  if (id === "v-home") loadHome();
+  if (id === "v-set") renderProfile();
+}
+document.querySelectorAll("nav.tabs button").forEach((b) =>
+  b.addEventListener("click", () => switchView(b.dataset.v)));
+$("#btnSet").addEventListener("click", () => switchView("v-set"));
+/* ── v45: بطاقات الرئيسية تعمل بالضغط — كل السلع / المنخفضة / حركة اليوم ── */
+$("#cardProd").addEventListener("click", () => { invSetTab("all", true); switchView("v-inv"); });
+$("#cardLow").addEventListener("click", () => { invSetTab("low", true); switchView("v-inv"); });
+$("#cardToday").addEventListener("click", () => {
+  if (!S.perms.movements) { toast("لا تملك صلاحية سجل الحركة.", true); return; }
+  movSetPreset("today", true); switchView("v-mov");
+});
+
+/* ─── الرئيسية ─── */
+async function loadHome() {
+  const fresh = freshGen("home");   /* v45 */
+  try {
+    const d = await api("/api/stats");
+    if (!fresh()) return;
+    $("#sProd").textContent = d.stats.products;
+    $("#sLow").textContent = d.stats.low;
+    $("#sToday").textContent = d.stats.today;
+    const np = d.stats.pending || 0, ni = d.stats.incoming || 0;
+    const ordBox = $("#homeOrd");
+    if (np || ni) {
+      ordBox.innerHTML = '<div class="row" style="cursor:pointer" id="homeOrdRow"><div class="info"><b>الطلبات</b>'
+        + '<span>' + (np ? "🔴 " + np + " معلق" : "") + (np && ni ? " • " : "")
+        + (ni ? "🚚 " + ni + " توريد" : "") + '</span></div>'
+        + '<span class="badge">عرض ←</span></div>';
+    } else { ordBox.innerHTML = ""; }
+    const hr = $("#homeOrdRow");
+    if (hr) hr.addEventListener("click", () => switchView("v-ord"));
+    const oil = $("#homeOil");
+    if (d.oil) {
+      const pct = Math.max(0, Math.min(100, Math.round((d.oil.since / d.oil.limit) * 100)));
+      const lvl = d.oil.level === "red" ? "red" : (d.oil.level === "warn" ? "warn" : "");
+      const txt = d.oil.level === "red" ? "🔴 تغيير إجباري فوراً"
+        : (d.oil.level === "warn" ? "🟠 حان وقت التغيير" : "✅ الحالة جيدة");
+      oil.innerHTML = '<div class="oilcard ' + lvl + '"><b>🔧 زيت الرافعة الشوكية</b>'
+        + '<div style="font-size:13px;margin-top:4px">' + txt
+        + ' — منذ آخر تغيير: ' + d.oil.since + ' ساعة (الحد ' + d.oil.limit + ')</div>'
+        + '<div class="bar"><i style="width:' + pct + '%"></i></div></div>';
+    } else { oil.innerHTML = ""; }
+    renderInstall();
+  } catch (e) { toast(e.message, true); }
+}
+function renderInstall() {
+  const box = $("#installBox");
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone;
+  if (standalone) { box.innerHTML = ""; return; }
+  if (S.installEvt) {
+    box.innerHTML = '<button class="btn" id="btnInstall" style="max-width:380px">⬇️ تثبيت التطبيق على هذا الجهاز</button>';
+    $("#btnInstall").onclick = async () => {
+      S.installEvt.prompt();
+      const c = await S.installEvt.userChoice;
+      if (c && c.outcome === "accepted") { box.innerHTML = ""; }
+    };
+  } else if (ios) {
+    box.innerHTML = '<p class="hint">📲 للتثبيت على آيفون: زر المشاركة ⬆️ ← «إضافة إلى الشاشة الرئيسية»</p>';
+  } else {
+    box.innerHTML = '<p class="hint">📲 للتثبيت: قائمة المتصفح ⋮ ← «تثبيت التطبيق / إضافة إلى الشاشة الرئيسية»</p>';
+  }
+}
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault(); S.installEvt = e; renderInstall();
+});
+
+/* ─── المخزون v41: أقسام (الكل/منخفضة/المحذوفة) + تعديل وحذف ─── */
+let searchTimer = null;
+$("#qSearch").addEventListener("input", (e) => {
+  S.invQ = e.target.value.trim();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadInventory, 300);
+});
+function invSetTab(t, silent) {  /* v45: silent = تبديل التبويب دون تحميل مزدوج */
+  S.invTab = t;
+  $("#segAll").classList.toggle("on", t === "all");
+  $("#segLow").classList.toggle("on", t === "low");
+  $("#segArch").classList.toggle("on", t === "arch");
+  if (!silent) loadInventory();
+}
+$("#segAll").addEventListener("click", () => invSetTab("all"));
+$("#segLow").addEventListener("click", () => invSetTab("low"));
+$("#segArch").addEventListener("click", () => invSetTab("arch"));
+/* v46: وحدة القياس من اسم السلعة — نفس منطق السيرفر (_get_unit_ar) */
+function unitOf(name) {
+  const n = String(name || "").trim().toLowerCase();
+  return (n.startsWith("motif") || n.startsWith("plante")
+    || n.startsWith("120/60") || n.startsWith("120x60") || n.startsWith("120×60"))
+    ? "قطعة" : "كرتون";
+}
+/* ── v139: فلتر الخيار — اعرض سلع خيار واحد فقط بطلب يوسف — التصنيف مطابق للخادم:
+   بادئة motif/plante + رمز 120/60 في أي موضع من الاسم، وإلا فهو «باقي السلع» —
+   الفلتر يبقى مفعّلاً حتى مع تغييره أثناء الجلسة ويُحفظ محلياً فيجلس معه المستخدم يوماً كاملاً ── */
+const TYPE_LABEL = { all: "الكل", motif: "موتيف", "12060": "120/60", plante: "plante", other: "باقي السلع" };
+function typeOfName(name) {
+  const n = String(name || "").trim().toLowerCase();
+  if (/(^|\s)(120\/60|120x60|120×60)(?=\s|$)/.test(n)) return "12060";
+  if (n.startsWith("motif")) return "motif";
+  if (n.startsWith("plante")) return "plante";
+  return "other";
+}
+S.invType = "all";
+try {
+  const __st = localStorage.getItem("ceramInvType");
+  if (__st && ["all", "motif", "12060", "plante", "other"].indexOf(__st) >= 0) S.invType = __st;
+} catch (_stE) {}
+(function () {
+  const tbox = document.getElementById("typeChips"); if (!tbox) return;
+  const tSync = () => tbox.querySelectorAll(".fchip").forEach((b) => b.classList.toggle("on", b.dataset.t === S.invType));
+  tSync();
+  tbox.querySelectorAll(".fchip").forEach((b) =>
+    b.addEventListener("click", () => {
+      S.invType = b.dataset.t;
+      try { localStorage.setItem("ceramInvType", S.invType); } catch (_lsE) {}
+      tSync(); loadInventory();
+    }));
+})();
+async function loadInventory() {
+  const box = $("#invList");
+  const fresh = freshGen("inv");   /* v45: استجابة قديمة لا ترسم */
+  if (!(S.invData || []).length) box.innerHTML = '<div class="skl"><i></i><i></i></div>'.repeat(4);
+  try {
+    let d;
+    if (S.invTab === "low" && S.perms.low_stock) {
+      /* v46: القائمة الكاملة للسلع المنخفضة من /api/low \u2014 بلا حدّ 200 ولا فلتر ناقص */
+      let rows = (await api("/api/low")).products || [];
+      const ql = (S.invQ || "").toLowerCase();
+      if (ql) rows = rows.filter((p) => String(p.name || "").toLowerCase().indexOf(ql) >= 0);
+      try {   /* v46: استبعاد المحذوفة من قائمة المنخفضة */
+        const arch = await api("/api/products?archived=1");
+        const hidden = {};
+        (arch.products || []).forEach((p) => { hidden[p.id] = 1; });
+        rows = rows.filter((p) => !hidden[p.id]);
+      } catch (e2) {}
+      d = { products: rows.map((p) => ({ id: p.id, name: p.name, qty: p.qty, min: p.min,
+        low: true, unit: p.unit || unitOf(p.name), location: null, price: null })) };
+    } else {
+      const qp = [];
+      if (S.invQ) qp.push("q=" + encodeURIComponent(S.invQ));
+      if (S.invTab === "arch") qp.push("archived=1");
+      if (S.invTab === "low") qp.push("low=1");   /* v46: بديل للفئات بلا صلاحية low_stock */
+      d = await api("/api/products" + (qp.length ? "?" + qp.join("&") : ""));
+    }
+    if (!fresh()) return;
+    /* v139: فلتر الخيار — القائمة تُقص على سلع الخيار المختار فقط (شامل البحث والمنخفضة والمحذوفة) */
+    if (S.invType && S.invType !== "all") {
+      const __trows = (d.products || []).filter((p) => typeOfName(p.name) === S.invType);
+      d = Object.assign({}, d, { products: __trows, total: __trows.length });
+    }
+    S.invData = d.products || [];
+    if (!S.invData.length) {
+      try { const __oc0 = document.getElementById("invCount"); if (__oc0) __oc0.remove(); } catch (_e1) {}
+      const __tf = S.invType && S.invType !== "all";   /* v139 */
+      box.innerHTML = '<p class="empty">' + (S.invTab === "arch"
+        ? "لا توجد سلع محذوفة — كل السلع حية."
+        : (__tf ? "لا توجد سلع تحت خيار «" + (TYPE_LABEL[S.invType] || "") + "»" + (S.invQ ? " بهذا البحث." : ".")
+          : (S.invTab === "low" ? (S.invQ ? "لا توجد نتائج." : "✅ لا توجد سلع منخفضة.") : "لا توجد نتائج."))) + '</p>';
+      return;
+    }
+    box.innerHTML = S.invData.map((p) => {
+      if (d.limited) {
+        return '<div class="row"><div class="info"><b>' + esc(p.name) + '</b></div>'
+          + (p.available ? '<span class="badge g">متوفر</span>' : '<span class="badge r">غير متوفر</span>')
+          + '</div>';
+      }
+      const unit = p.unit ? " " + p.unit : "";
+      const qtyBadge = p.low ? '<span class="badge r">' + p.qty + unit + '</span>' : '<span class="badge g">' + p.qty + unit + '</span>';
+      /* v45: زر ⋮ واحد بجانب اسم السلعة بدل الأزرار المتناثرة — يفتح قائمة الأزرار عند الضغط */
+      const canMenu = S.invTab === "arch" ? true
+        : !!(S.perms.add_qty || S.perms.remove || S.perms.admin);
+      const menuBtn = canMenu
+        ? '<button type="button" class="mbtn" data-menu="' + p.id + '" data-n="' + esc(p.name) + '" data-q="' + (+p.qty || 0) + '" data-u="' + esc(p.unit || "") + '" title="خيارات السلعة">⋮</button>'
+        : "";
+      return '<div class="row">' + menuBtn
+        + '<div class="info" data-detail="' + p.id + '" style="cursor:pointer" title="اضغط لتفاصيل السلعة وسجل حركتها"><b>' + esc(p.name) + '</b>'
+        + '<span>' + (p.location == null
+          ? "📜 للحركة اضغط الاسم"
+          : esc(p.location || "بدون موقع") + (p.price ? " — السعر: " + p.price : "") + " • 📜 للحركة اضغط الاسم") + '</span></div>'
+        + (S.invTab === "arch" ? '<span class="badge mut">محذوفة</span>' : qtyBadge)
+        + '</div>';
+    }).join("");
+    /* v139: العدّاد يُرسم بعد الصفوف — كان يُدرج قبلها منذ v124 فمحاه innerHTML
+       فوراً ولم يظهر للمستخدم إطلاقاً (إصلاح إضافي مع الفلتر) */
+    /* v124: عدّاد النتائج — يعرف المستخدم أن القائمة كاملة لا مقتطعة،
+       وأن البحث شمل المطابقة الموسّعة (قياس معكوس/مصنع/خطأ إملائي) */
+    try {
+      const __oc = document.getElementById("invCount");
+      if (__oc) __oc.remove();
+      const __tf = S.invType && S.invType !== "all";   /* v139: عدّاد يُظهر الخيار المفعّل حتى بلا بحث */
+      if (S.invQ || __tf) {
+        const c = document.createElement("div");
+        c.id = "invCount";
+        c.style.cssText = "font-size:12.5px;color:var(--mut);margin:0 2px 8px";
+        c.textContent = (S.invQ ? "🔍 " + S.invData.length + " نتيجة عن «" + S.invQ + "»"
+            : "📦 " + S.invData.length + " سلعة")
+          + (__tf ? " — خيار «" + (TYPE_LABEL[S.invType] || "") + "» فقط" : "")
+          + (d.smart ? " — بحث دقيق: القياس يطابق قياسه فقط (بالاتجاهين) مع دعم المصانع والأخطاء الإملائية" : "");
+        box.insertBefore(c, box.firstChild);
+      }
+    } catch (_eC) {}
+    box.querySelectorAll("button[data-menu]").forEach((b) =>
+      b.addEventListener("click", () => openRowMenu(+b.dataset.menu, b.dataset.n, b.dataset.q, b.dataset.u)));
+    box.querySelectorAll("[data-detail]").forEach((el) =>
+      el.addEventListener("click", () => openDetail(+el.dataset.detail)));
+  } catch (e) { box.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
+}
+/* ── v45: قائمة خيارات السلعة — زر ⋮ واحد يظهر الأزرار عند الضغط ── */
+function openRowMenu(id, n, q, u) {   /* v123: q/u = الكمية والوحدة لمعاينة الفارق */
+  $("#dlgMenuTitle").textContent = n || "خيارات السلعة";
+  const mk = (act, label, cls) =>
+    '<button type="button" class="btn ' + cls + '" data-act="' + act + '" data-id="' + id + '" data-n="' + esc(n) + '">' + label + '</button>';
+  let h = "";
+  if (S.invTab === "arch") {
+    h += mk("restore", "♻️ استعادة إلى المخزون", "green");
+    if (S.perms.admin) h += mk("edit", "✏️ تعديل البيانات", "soft-e");
+  } else {
+    if (S.perms.add_qty) h += mk("add", "➕ إضافة كمية", "soft-g");
+    if (S.perms.remove) h += mk("remove", "➖ خصم كمية", "soft-r");
+    if (S.perms.admin) {
+      /* v123: عاد الجرد بصيغة أذكى — تكتب العدد الفعلي والخادم يحسب الفارق بنفسه */
+      h += mk("reconcile", "⚖️ ضبط الكمية الفعلية", "soft-g");
+      h += mk("edit", "✏️ تعديل البيانات", "soft-e");
+      h += mk("del", "🗑 حذف (أرشفة)", "red");
+    }
+  }
+  const bx = $("#dlgMenuBtns");
+  bx.innerHTML = h;
+  bx.querySelectorAll("button[data-act]").forEach((b) =>
+    b.addEventListener("click", () => {
+      try { $("#dlgMenu").close(); } catch (e) {}
+      const act = b.dataset.act, mid = +b.dataset.id, mn = b.dataset.n;
+      /* v123: تمرير الكمية الحالية والوحدة لوضع الضبط */
+      if (act === "add" || act === "remove" || act === "reconcile")
+        openQty(act, mid, mn, (q != null && q !== "" && !isNaN(+q)) ? +q : null, u);
+      else if (act === "edit") invEdit(mid);
+      else if (act === "del") invDelete(mid, mn);
+      else if (act === "restore") invRestore(mid, mn);
+    }));
+  const dlg = $("#dlgMenu");
+  if (!dlg.open) { try { dlg.showModal(); } catch (e) {} }
+}
+$("#dlgMenuClose").addEventListener("click", () => { try { $("#dlgMenu").close(); } catch (e) {} });
+/* ── v41: تعديل السلعة (اسم/موقع/سعر/حد) ── */
+async function invEdit(id) {
+  let p = (S.invData || []).find((x) => x.id === id);
+  if (!p) { toast("أعد تحميل القائمة أولاً.", true); return; }
+  if (p.location == null) {   /* v46: سطر من /api/low — اجلب البيانات كاملة قبل التعديل */
+    try {
+      const d = await api("/api/product/" + id);
+      if (d && d.product && !d.product.limited) p = { ...p, ...d.product };
+    } catch (e) {}
+  }
+  $("#dlgEditOld").textContent = "التعديل لا يمسّ سجل الحركة إطلاقاً";
+  $("#eName").value = p.name || "";
+  $("#eLoc").value = p.location || "";
+  $("#ePrice").value = p.price ? String(p.price) : "";
+  $("#eMin").value = p.min != null ? String(p.min) : "5";
+  $("#dlgEdit").dataset.pid = String(id);
+  $("#dlgEdit").showModal();
+}
+$("#dlgEditCancel").addEventListener("click", () => $("#dlgEdit").close());
+$("#dlgEditGo").addEventListener("click", async () => {
+  const id = +($("#dlgEdit").dataset.pid || 0);
+  const name = $("#eName").value.trim();
+  if (name.length < 2) { toast("أدخل اسم السلعة (حرفان على الأقل).", true); return; }
+  const btn = $("#dlgEditGo"); btn.disabled = true;
+  try {
+    const d = await api("/api/products/edit", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, name, location: $("#eLoc").value.trim(),
+        price: $("#ePrice").value, minimum_stock: $("#eMin").value })
+    });
+    $("#dlgEdit").close(); toast(d.message || "تم الحفظ.");
+    loadInventory(); pollNotifs();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+});
+/* ── v41: حذف ناعم + استعادة ── */
+async function invDelete(id, name) {
+  if (!confirm('حذف السلعة «' + name + '»؟\n\nستُخفى من المخزون بينما يبقى سجل حركتها\nمحفوظاً بالكامل — ويمكن استعادتها من قسم «المحذوفة».')) return;
+  if (!opGuard("arch:" + id)) return;   /* v45 */
+  try {
+    const d = await api("/api/products/archive", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, archived: true })
+    });
+    toast(d.message || "تم الحذف."); loadInventory(); pollNotifs();
+  } catch (e) { toast(e.message, true); }
+  finally { opRelease("arch:" + id); }
+}
+async function invRestore(id, name) {
+  if (!confirm('استعادة السلعة «' + name + '» إلى المخزون؟')) return;
+  if (!opGuard("arch:" + id)) return;   /* v45 */
+  try {
+    const d = await api("/api/products/archive", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, archived: false })
+    });
+    toast(d.message || "تمت الاستعادة."); loadInventory(); pollNotifs();
+  } catch (e) { toast(e.message, true); }
+  finally { opRelease("arch:" + id); }
+}
+
+/* ─── حوار الكمية ───
+   v123: وضع «ضبط الكمية الفعلية» (reconcile) — تكتب العدد الحقيقي الذي عدّدته
+   بيديك (مثال: 462) والتطبيق يحسب الفارق عن المسجّل (477) حياً أمامك ويحفظه
+   كحركة جرد بسبب «جرد: من 477 إلى 462» — بلا آلة حاسبة نهائياً. */
+const TITLES = { add: "➕ إضافة كمية", remove: "➖ إخراج كمية", reconcile: "⚖️ ضبط الكمية الفعلية" };
+function openQty(act, id, name, cur, unit) {
+  S.dlg = { act, id, chip: null, cur: (typeof cur === "number" && !isNaN(cur) ? cur : null),
+            unit: unit || "وحدة" };
+  $("#dlgTitle").textContent = TITLES[act] || act;
+  $("#dlgProd").textContent = name;
+  $("#dlgQty").value = ""; $("#dlgReason").value = "";
+  /* v123: وضع الضبط — إظهار الكمية المسجّلة + تعليمة الإدخال + تصفير المعاينة */
+  const isRec = act === "reconcile", curEl = $("#dlgCur"), diffEl = $("#dlgDiff");
+  if (isRec && S.dlg.cur != null) {
+    curEl.style.display = "";
+    curEl.innerHTML = "الكمية المسجّلة حالياً: <b dir=\"ltr\">" + S.dlg.cur + "</b> " + esc(S.dlg.unit)
+      + " — اكتب العدد الفعلي والتطبيق يحسب الفارق تلقائياً.";
+  } else { curEl.style.display = "none"; curEl.innerHTML = ""; }
+  $("#dlgQtyLabel").textContent = isRec ? "العدّ الفعلي الحقيقي (ما عدّدته)" : "الكمية";
+  diffEl.style.display = "none"; diffEl.innerHTML = "";
+  const chips = (S.reasons && S.reasons[act]) || [];
+  const wrap = $("#reasonChipsWrap");
+  wrap.style.display = chips.length ? "" : "none";
+  $("#dlgChips").innerHTML = chips.map((r) =>
+    '<button type="button" class="rchip" data-r="' + esc(r) + '">' + esc(r) + '</button>').join("");
+  $("#dlgChips").querySelectorAll(".rchip").forEach((b) =>
+    b.addEventListener("click", () => {
+      const was = b.classList.contains("on");
+      $("#dlgChips").querySelectorAll(".rchip").forEach((x) => x.classList.remove("on"));
+      if (was) { S.dlg.chip = null; } else { b.classList.add("on"); S.dlg.chip = b.dataset.r; }
+    }));
+  $("#dlgGo").textContent = isRec ? "💾 حفظ الكمية الفعلية" : "تنفيذ";
+  $("#dlg").showModal();
+}
+/* v123: معاينة الفارق الحية — الحاسبة مدمجة في الحوار (وضع الضبط فقط) */
+$("#dlgQty").addEventListener("input", () => {
+  const d = S.dlg, el = $("#dlgDiff");
+  if (!d || d.act !== "reconcile" || d.cur == null) { el.style.display = "none"; return; }
+  const raw = $("#dlgQty").value.trim();
+  if (raw === "" || isNaN(Number(raw))) { el.style.display = "none"; return; }
+  const diff = Number(raw) - d.cur;
+  if (diff === 0) {
+    el.innerHTML = "✅ مطابق للكمية المسجّلة — لن تتغير الكمية عند الحفظ.";
+    el.style.color = "var(--ok)";
+  } else if (diff > 0) {
+    el.innerHTML = "🔺 الفارق: <b dir=\"ltr\">+" + diff + "</b> " + esc(d.unit) + " — ستُضاف إلى المخزون.";
+    el.style.color = "var(--ok)";
+  } else {
+    el.innerHTML = "🔻 الفارق: <b dir=\"ltr\">−" + Math.abs(diff) + "</b> " + esc(d.unit) + " — سيُخصم من المخزون.";
+    el.style.color = "var(--bad)";
+  }
+  el.style.display = "";
+});
+$("#dlgCancel").addEventListener("click", () => $("#dlg").close());
+$("#dlgGo").addEventListener("click", async () => {
+  const qty = parseInt($("#dlgQty").value, 10);
+  /* v123: الضبط يقبل صفراً (العدّ الفعلي = لا شيء متبقٍ) */
+  if (isNaN(qty) || qty < 0 || (qty <= 0 && S.dlg.act !== "reconcile")) {
+    toast("أدخل كمية صحيحة.", true); return;
+  }
+  const unlock = lockBtn($("#dlgGo"), "جارٍ التنفيذ…");   /* v45: لا تكرار للحركة بنقر مزدوج */
+  if (!unlock) return;
+  try {
+    const chip = S.dlg.chip, extra = $("#dlgReason").value.trim();
+    const reason = [chip, extra].filter(Boolean).join(" — ");
+    const d = await api("/api/qty", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ product_id: S.dlg.id, type: S.dlg.act, quantity: qty, reason: reason })
+    });
+    $("#dlg").close(); toast(d.message || "تمت العملية."); loadInventory();
+    if ($("#v-mov").classList.contains("on")) loadMovements();   /* v67: تحديث السجل فوراً */
+    pollNotifs();
+  } catch (e) { toast(e.message, true); }
+  finally { unlock(); }
+});
+
+/* ─── الحركة v41: فلاتر كاملة + ملخص + تجميع بالأيام + CSV ───
+   v48: 4 خانات (الكل/إضافة/إخراج/جرد) — الخانة تفلتر القائمة فقط،
+   والملخص يبقى عن الفترة كاملة (النظام العام للحركة) */
+const MOV_BADGE = { add: ["g", "إضافة"], remove: ["r", "إخراج"], reconcile: ["mut", "⚖️ جرد"] };   /* v123 */
+const MOV_SEG = { msegAll: "", msegAdd: "add", msegOut: "remove" };
+function movSetType(t) {
+  if (S.mov.type === t) return;
+  S.mov.type = t;
+  Object.keys(MOV_SEG).forEach((id) => {
+    const b = $("#" + id);
+    if (b) b.classList.toggle("on", MOV_SEG[id] === t);
+  });
+  loadMovements();
+}
+Object.keys(MOV_SEG).forEach((id) => {
+  const b = $("#" + id);
+  if (b) b.addEventListener("click", () => movSetType(MOV_SEG[id]));
+});
+/* ─── v69: تصنيف حقيقي حسب النوع — الفلترة في الخادم (t.type) لا واجهة فقط ───
+   «الإضافة» تعرض إضافات اليوم أو يوم محدد، «الإخراج» كذلك، و«الجرد» كذلك —
+   وجذر شكوى «الضغط لا يحدث شيء» كان: العميل يرسل type منذ v48 والخادم يتجاهله. */
+const DAY_AR = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+function isoLocal(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+}
+function movSetPreset(p, silent) {  /* v45: silent = تعيين الفلتر دون تحميل مزدوج */
+  S.mov.preset = p;
+  document.querySelectorAll("#movDayScope .fchip[data-p]").forEach((b) =>
+    b.classList.toggle("on", b.dataset.p === p));
+  const now = new Date(); let f = "", t = "";
+  if (p === "today") { f = t = isoLocal(now); }
+  else if (p === "yest") { const d = new Date(now); d.setDate(d.getDate() - 1); f = t = isoLocal(d); }
+  /* p === "all" تبقى متاحة برمجياً — تُستخدم من «حركات السلعة» في تفاصيل المنتج */
+  S.mov.from = f; S.mov.to = t;
+  $("#movDay").value = (f && f === t) ? f : "";   /* v68: تزامن يوم التحديد */
+  if (!silent) loadMovements();
+}
+document.querySelectorAll("#movDayScope .fchip[data-p]").forEach((b) =>
+  b.addEventListener("click", () => movSetPreset(b.dataset.p)));
+/* v151 «سجل الحركة الصادق»: رقاقة عرض المستبعد (تصحيح مخزون + الجرد) — اختيارية
+   بلا حفظ محلي: افتراضياً يبقى السجل نظيفاً كما في v148 لكنه يخبرك بما يخفيه */
+(function () { var _mc = document.getElementById("movCorr");
+  if (_mc) _mc.addEventListener("click", function () {
+    S.mov.correct = !S.mov.correct;
+    _mc.classList.toggle("on", S.mov.correct);
+    loadMovements();
+  });
+})();
+/* v68: يوم محدد — اختيار تاريخ واحد يعرض حركة ذلك اليوم فقط */
+$("#movDay").addEventListener("change", () => {
+  const v = $("#movDay").value;
+  if (!v) return;
+  S.mov.from = v; S.mov.to = v; S.mov.preset = "custom";
+  document.querySelectorAll("#movDayScope .fchip[data-p]").forEach((b) => b.classList.remove("on"));
+  loadMovements();
+});
+$("#movProdChip").addEventListener("click", () => {
+  S.mov.product = 0; S.mov.product_name = "";
+  $("#movProdChip").style.display = "none";
+  loadMovements();
+});
+/* v69: تصدير CSV وحواره حُذفا مع «فلاتر موسّعة» بطلب يوسف */
+function movDayHeader(day) {
+  try {
+    const parts = String(day).split("-");
+    const d = new Date(+parts[0], +parts[1] - 1, +parts[2]);
+    return DAY_AR[d.getDay()] + " " + d.getDate() + "/" + (d.getMonth() + 1);
+  } catch (e) { return String(day); }
+}
+async function loadMovements() {
+  const box = $("#movList");
+  if (!S.perms.movements) return;
+  const fresh = freshGen("mov");   /* v45 */
+  if (!(S.mov.data || []).length) box.innerHTML = '<div class="skl"><i></i><i></i></div>'.repeat(4);
+  const q = new URLSearchParams({ limit: "300" });
+  if (S.mov.from) q.set("from", S.mov.from);
+  if (S.mov.to) q.set("to", S.mov.to);
+  if (S.mov.product) q.set("product", String(S.mov.product));
+  if (S.mov.type) q.set("type", S.mov.type);   /* v69: الخادم يفلتر بها فعلاً */
+  if (S.mov.correct) q.set("show_correct", "1");   /* v151: اعرض المستبعد */
+  const prodChip = $("#movProdChip");
+  if (S.mov.product) { $("#movProdName").textContent = S.mov.product_name || ("سلعة #" + S.mov.product); prodChip.style.display = "inline-flex"; }
+  else prodChip.style.display = "none";
+  try {
+    const d = await api("/api/movements?" + q.toString());
+    if (!fresh()) return;
+    S.mov.data = d.movements || [];
+    S.mov.summary = d.summary || null;
+    S.mov.excluded = d.excluded || null;   /* v151: ملخص المستبعد */
+    const s = S.mov.summary;
+    if (s && s.count) {
+      $("#movSum").style.display = "flex";
+      if (S.mov.type) {
+        /* v69: مع خانة نوع نشطة تظهر بطاقة واحدة واضحة لذلك النوع */
+        const one = { add: ["➕ ", "إضافة", s.add_qty, s.add_cnt, "var(--ok)"],
+                      remove: ["➖ ", "إخراج", s.remove_qty, s.remove_cnt, "var(--bad)"] }[S.mov.type];
+        $("#movSum").innerHTML =
+          '<div><b style="color:' + one[4] + '">' + one[0] + one[2] + '</b><span>' + one[1] + ' — ' + one[3] + ' عملية</span></div>';
+      } else {
+        $("#movSum").innerHTML =
+          '<div><b style="color:var(--ok)">➕ ' + s.add_qty + '</b><span>إضافة (' + s.add_cnt + ')</span></div>'
+          + '<div><b style="color:var(--bad)">➖ ' + s.remove_qty + '</b><span>إخراج (' + s.remove_cnt + ')</span></div>'
+          + '<div><b>' + s.count + '</b><span>عملية</span></div>';
+      }
+    } else { $("#movSum").style.display = "none"; }
+    if (!S.mov.data.length) {
+      const ex = S.mov.excluded;
+      if (ex && ex.count) {
+        /* v151: الفراغ الصادق — العمليات مسجلة لكنها من المستبعد من العرض */
+        box.innerHTML = '<p class="empty">✅ كل العمليات تُسجَّل في القاعدة — ضمن هذا الفلتر توجد <b>' + ex.count
+          + '</b> عملية تصحيح/جرد مخفية عن السجل (إعداد v148: «التصحيح ليس حركة عمل»).'
+          + '<br><span style="font-size:12px">اضغط رقاقة «📝 التصحيح» بالأعلى لعرضها.</span></p>';
+      } else {
+        const tn = { add: "الإضافة", remove: "الإخراج" }[S.mov.type];
+        box.innerHTML = '<p class="empty">لا توجد حركة ضمن هذا الفلتر'
+          + (tn ? ' — خانة «' + tn + '»' : '')
+          + '.<br><span style="font-size:12px">جرّب يوماً آخر من 🗓 اليوم / أمس أو اختر تاريخاً 📅.</span></p>';
+      }
+      return;
+    }
+    let html = "", lastDay = "";
+    for (const m of S.mov.data) {
+      const day = String(m.date || "").slice(0, 10);
+      if (day && day !== lastDay) { lastDay = day; html += '<div class="dayhead">📅 ' + esc(movDayHeader(day)) + '</div>'; }
+      const b = m.is_correct ? ["mut", "📝 تصحيح"] : (MOV_BADGE[m.type] || ["mut", m.type]);   /* v151 */
+      html += '<div class="row"><div class="info"><b>' + esc(m.product_name) + '</b>'
+        + '<span>' + esc(m.user_name || "—") + " • " + esc(String(m.date || "").slice(11, 16))
+        + (m.reason ? " • " + esc(m.reason) : "") + '</span></div>'
+        + '<span class="badge ' + b[0] + '">' + b[1] + " " + m.quantity + '</span></div>';
+    }
+    const shown = S.mov.data.length;
+    if (s && s.count > shown)
+      html += '<p class="hint">المعروض ' + shown + ' من ' + s.count + '.</p>';
+    /* v151: تلميح الصدق — ما يُخفى من العرض يُذكر لا يُصمت */
+    const ex = S.mov.excluded;
+    if (ex && ex.count && !S.mov.correct)
+      html += '<p class="hint">🔒 ' + ex.count + ' عملية تصحيح/جرد مستبعدة من العرض — رقاقة «📝 التصحيح» لعرضها.</p>';
+    box.innerHTML = html;
+  } catch (e) { box.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
+}
+
+/* ─── الزيت ─── */
+async function loadOil() {
+  const box = $("#oilBox");
+  const fresh = freshGen("oil");   /* v45 */
+  try {
+    const d = await api("/api/oil");
+    if (!fresh()) return;
+    if (!d.oil || !d.oil.has_cycle) {
+      box.innerHTML = '<p class="empty">لا توجد دورة زيت مسجلة بعد — سجّل أول تغيير من بوت تلغرام.</p>';
+      return;
+    }
+    const o = d.oil;
+    const pct = Math.max(0, Math.min(100, Math.round((o.since / o.limit) * 100)));
+    box.innerHTML = '<div class="oilcard ' + (o.since >= o.red ? "red" : (o.since >= o.limit ? "warn" : "")) + '">'
+      + '<b>الساعات منذ آخر تغيير: ' + o.since + '</b>'
+      + '<div style="font-size:13px;margin-top:4px">الحد: ' + o.limit + ' — الأحمر: ' + o.red + ' ساعة'
+      + (o.rate ? " — المعدل المتعلَّم: " + o.rate + " ساعة/أسبوع" : "") + '</div>'
+      + '<div class="bar"><i style="width:' + pct + '%"></i></div></div>'
+      + '<h2 class="vt">آخر القراءات</h2>'
+      + (o.readings.length ? o.readings.map((r) =>
+          '<div class="row"><div class="info"><span>' + esc(r.at) + '</span></div>'
+          + '<span class="badge">' + r.reading + ' ساعة</span></div>').join("")
+        : '<p class="empty">لا قراءات مسجلة.</p>');
+  } catch (e) { box.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
+}
+
+/* ─── المستخدمون ─── */
+/* ── v65: قائمة مستخدمين منظمة — بحث + مرشّحات فعلية + ترتيب هرمي + قسم المطرودون المطوي ── */
+S.usrFilter = "all"; S.usrQ = ""; S.usrKickOpen = false; S.usrLast = null;
+const USR_RANK = { admin: 0, manager: 1, stock: 2, seller: 3, external: 4, customer: 5 };
+function usrRank(u) { return USR_RANK[u.role] !== undefined ? USR_RANK[u.role] : 9; }
+function usrOnline(u) {
+  if (!u.last_seen) return "";
+  try {
+    if (Date.now() - new Date(u.last_seen).getTime() < 65000)
+      return ' <span class="conline" title="متصل الآن">●</span>';
+  } catch (e) {}
+  return "";
+}
+function usrMatch(u, q) {
+  if (!q) return true;
+  return [u.name, u.phone, u.email, u.web_username, u.role_label]
+    .some((v) => (v || "").toString().toLowerCase().indexOf(q) !== -1);
+}
+function usrFilterHit(u) {
+  if (S.usrFilter === "staff") return u.active && u.role !== "customer";
+  if (S.usrFilter === "cust") return u.active && u.role === "customer";
+  if (S.usrFilter === "web") return !!u.web;
+  if (S.usrFilter === "kick") return !u.active;
+  return !!u.active;   /* الكل: النشطون في القائمة والمطرودون بقسم مطوي أسفلها */
+}
+function usrRow(u) {
+  const self = u.telegram_id === S.user.telegram_id;
+  const hasTg = !!u.telegram_id;
+  let acts = "";
+  if (!self && hasTg && !u.protected) {
+    acts += '<button class="btn mini blue" data-role="' + u.telegram_id + '" data-n="' + esc(u.name) + '">🎯 الفئة</button>';
+    if (u.role !== "admin") {
+      acts += u.active
+        ? '<button class="btn mini red" data-tg="' + u.telegram_id + '" data-to="0">🚫 إيقاف</button>'
+        : '<button class="btn mini green" data-tg="' + u.telegram_id + '" data-to="1">✅ إعادة تنشيط</button>';
+    }
+  }
+  /* v64: حذف حساب التطبيق فقط (من لديه دخول ويب) — دون المساس بحسابه في البوت */
+  if (!self && !u.protected && u.web && u.telegram_id) {
+    acts += '<button class="btn mini red" data-delweb="' + (u.telegram_id || 0) + '" data-n="' + esc(u.name) + '">🗑️ حذف من التطبيق</button>';
+  }
+  acts += self
+    ? '<button class="btn mini gold" data-self="1" data-tg="' + u.telegram_id + '" data-n="' + esc(u.name) + '">🔑 كلمة مروري</button>'
+    : (hasTg ? '<button class="btn mini gold" data-tg="' + u.telegram_id + '" data-n="' + esc(u.name) + '">🔑 كلمة مرور</button>' : '');
+  const sub = [
+    (u.web && u.web_username) ? "🔑 " + esc(u.web_username) : "",
+    u.phone ? "📞 " + esc(u.phone) : "",
+    u.email ? "✉️ " + esc(u.email) : ""
+  ].filter(Boolean).join(" · ");
+  return '<div class="row"><div class="info"><b>' + esc(u.name) + usrOnline(u)
+    + (u.protected ? " 🛡" : "") + (self ? " <span class='badge'>أنت</span>" : "") + '</b>'
+    + '<span class="usub"><span class="rk rk-' + (USR_RANK[u.role] !== undefined ? u.role : "customer") + '">' + esc(u.role_label) + '</span>'
+    + (sub || (u.web ? "🔑 حساب تطبيق" : "")) + '</span></div>'
+    + (u.active ? "" : '<span class="badge r">مطرود</span>')
+    + '<div class="acts">' + acts + '</div>'
+    + '</div>';
+}
+function renderUsers() {
+  if (!S.usrLast) return;
+  const box = $("#usrList");
+  const d = S.usrLast.d, regs = S.usrLast.regs, resets = S.usrLast.resets;
+  const q = (S.usrQ || "").trim().toLowerCase();
+  const users = d.users || [];
+  $("#cAll").textContent = d.counts.all;
+  $("#cWeb").textContent = d.counts.web;
+  $("#cKick").textContent = d.counts.kicked;
+  $("#cStaff").textContent = users.filter((u) => u.active && u.role !== "customer").length;
+  $("#cCust").textContent = users.filter((u) => u.active && u.role === "customer").length;
+  let html = "";
+  if (S.usrFilter === "all") {
+    const waiting = regs.filter((w) => !q || [w.name, w.username, w.email, w.phone, w.role_label]
+      .some((v) => (v || "").toString().toLowerCase().indexOf(q) !== -1));
+    if (waiting.length) {
+      html += '<p style="margin:2px 0 8px;font-weight:800;font-size:13px;color:var(--brand)">⏳ طلبات انضمام بانتظار الموافقة (' + waiting.length + ')</p>';
+      html += waiting.map((w) =>
+        '<div class="row"><div class="info"><b>' + esc(w.name) + '</b>'
+        + '<span>' + esc(w.role_label) + (w.username ? " • 🔑 اسم الدخول: " + esc(w.username) : "") + (w.email ? " • ✉️ " + esc(w.email) : "") + (w.phone ? " • 📞 " + esc(w.phone) : "") + '</span></div>'
+        + ((w.code || "").toUpperCase().indexOf("GO") === 0 ? '<span class="badge g">Google</span>'
+          : ((w.code || "").toUpperCase().indexOf("PW") === 0 ? '<span class="badge b">🔑 اسم + رقم سر</span>' : '<span class="badge b">رمز: ' + esc(w.code) + '</span>'))
+        + '<div class="acts"><button class="btn mini green" data-appr=\'' + esc(JSON.stringify(w)) + '\'>✅ موافقة</button>'
+        + '<button class="btn mini red" data-reg="' + w.id + '">🗑 حذف</button></div>'
+        + '</div>').join("");
+    }
+    const rs = resets.filter((r) => !q || (r.username || "").toLowerCase().indexOf(q) !== -1);
+    if (rs.length) {
+      html += '<p style="margin:10px 0 8px;font-weight:800;font-size:13px;color:var(--brand)">🔑 طلبات استعادة كلمة المرور (' + rs.length + ')</p>';
+      html += rs.map((r) =>
+        '<div class="row"><div class="info"><b>' + esc(r.username) + '</b>'
+        + '<span>طالب باستعادة رقمه السري' + (r.created_at ? " • ⏰ " + esc(r.created_at) : "") + '</span></div>'
+        + '<div class="acts"><button class="btn mini gold" data-reset="' + r.id + '" data-runame="' + esc(r.username) + '">🔑 توليد رقم سر مؤقت</button></div>'
+        + '</div>').join("");
+    }
+  }
+  if (S.usrFilter === "kick") {
+    const kick = users.filter((u) => usrFilterHit(u) && usrMatch(u, q))
+      .sort((a, b) => (a.name || "").localeCompare(b.name || "", "ar"));
+    html += kick.length ? kick.map(usrRow).join("")
+      : '<p class="empty">' + (q ? "لا نتائج مطابقة لبحثك." : "لا يوجد مطرودون.") + '</p>';
+  } else {
+    const act = users.filter((u) => usrFilterHit(u) && usrMatch(u, q));
+    act.sort((a, b) => {
+      const sa = a.telegram_id === S.user.telegram_id ? 0 : 1;
+      const sb = b.telegram_id === S.user.telegram_id ? 0 : 1;
+      if (sa !== sb) return sa - sb;
+      if (usrRank(a) !== usrRank(b)) return usrRank(a) - usrRank(b);
+      return (a.name || "").localeCompare(b.name || "", "ar");
+    });
+    html += act.length ? act.map(usrRow).join("")
+      : '<p class="empty">' + (q ? "لا نتائج مطابقة لبحثك." : "لا يوجد مستخدمون هنا.") + '</p>';
+    if (S.usrFilter === "all") {
+      const kick = users.filter((u) => !u.active && usrMatch(u, q))
+        .sort((a, b) => (a.name || "").localeCompare(b.name || "", "ar"));
+      if (kick.length) {
+        html += '<button type="button" class="khead' + (S.usrKickOpen ? " open" : "") + '" id="usrKickHead">🚫 المطرودون (' + kick.length + ') <span class="karr">▶</span></button>'
+          + '<div id="usrKickList" style="display:' + (S.usrKickOpen ? "" : "none") + '">' + kick.map(usrRow).join("") + '</div>';
+      }
+    }
+  }
+  box.innerHTML = html;
+  box.querySelectorAll("button[data-tg],button[data-role],button[data-reg],button[data-appr],button[data-reset],button[data-delweb]").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.reg !== undefined) regDelete(+b.dataset.reg);
+    else if (b.dataset.appr !== undefined) { try { openApprove(JSON.parse(b.dataset.appr)); } catch (e2) {} }
+    else if (b.dataset.reset !== undefined) resetGenerate(+b.dataset.reset, b.dataset.runame);
+    else if (b.dataset.role !== undefined) openRole(+b.dataset.role, b.dataset.n);
+    else if (b.dataset.delweb !== undefined) delWeb(+b.dataset.delweb, b.dataset.n);
+    else if (b.dataset.self) openPass(null, b.dataset.n, true);
+    else if (b.dataset.to !== undefined) userToggle(+b.dataset.tg, b.dataset.to === "1");
+    else openPass(+b.dataset.tg, b.dataset.n, false);
+  }));
+  const kh = box.querySelector("#usrKickHead");
+  if (kh) kh.addEventListener("click", () => { S.usrKickOpen = !S.usrKickOpen; renderUsers(); });
+}
+async function loadUsers() {
+  const box = $("#usrList");
+  const fresh = freshGen("usr");   /* v45 */
+  try {
+    const [d, regsResp, resetsResp] = await Promise.all([
+      api("/api/users"),
+      api("/api/registrations").catch(() => ({ registrations: [] })),
+      api("/api/resets").catch(() => ({ resets: [] }))
+    ]);
+    if (!fresh()) return;
+    S.usrLast = { d, regs: (regsResp && regsResp.registrations) || [], resets: (resetsResp && resetsResp.resets) || [] };
+    renderUsers();
+  } catch (e) { box.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
+}
+/* v65: ربط البحث والمرشّحات مرة واحدة */
+$("#usrSearch").addEventListener("input", () => { S.usrQ = $("#usrSearch").value || ""; renderUsers(); });
+$("#usrChips").querySelectorAll("button.chip").forEach((b) => b.addEventListener("click", () => {
+  S.usrFilter = b.dataset.f || "all";
+  $("#usrChips").querySelectorAll("button.chip").forEach((x) => x.classList.remove("on"));
+  b.classList.add("on");
+  renderUsers();
+}));
+async function resetGenerate(id, uname) {
+  if (!confirm("توليد رقم سر مؤقت لـ «" + uname + "»؟\nستُبطل جلساته الحالية ويُستبدل رقمه السري.")) return;
+  if (!opGuard("rst:" + id)) return;   /* v45 */
+  try {
+    const d = await api("/api/resets/generate", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    });
+    alert("🔑 الرقم السري المؤقت لـ " + d.username + " هو:\n\n" + d.temp_password
+          + "\n\nأعطه له الآن (شفهياً أو واتساب) — لن يظهر مرة أخرى.\n"
+          + "سيغيّره بنفسه من الإعدادات بعد الدخول.");
+    loadUsers();
+  } catch (e) { toast(e.message, true); }
+  finally { opRelease("rst:" + id); }
+}
+async function userToggle(tid, active) {
+  if (!confirm(active ? "إعادة تنشيط هذا المستخدم؟" : "إيقاف (طرد) هذا المستخدم؟ سيُمنع من تلغرام والويب معاً.")) return;
+  if (!opGuard("tg:" + tid)) return;   /* v45 */
+  try {
+    const d = await api("/api/users/toggle", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ telegram_id: tid, active })
+    });
+    toast(d.message); loadUsers();
+  } catch (e) { toast(e.message, true); }
+  finally { opRelease("tg:" + tid); }
+}
+/* ── v64: حذف حساب التطبيق فقط — حساب البوت يبقى كما هو ── */
+async function delWeb(tid, name) {
+  if (!confirm("🗑️ حذف حساب «" + name + "» من التطبيق؟\n\n"
+    + "سيُلغى دخوله إلى التطبيق نهائياً: اسم الدخول والرقم السري والجلسات و«تذكّرني».\n"
+    + "✅ حسابه في البوت يبقى كما هو تماماً — فئته وإيقافه وكل شيء لا يتغير.\n"
+    + "💡 لإعادته إلى التطبيق لاحقاً: اضغط 🔑 كلمة مرور واضبط له رقماً سرية جديداً.")) return;
+  if (!opGuard("dw:" + tid)) return;   /* v45 */
+  try {
+    const d = await api("/api/users/delweb", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ telegram_id: tid })
+    });
+    toast("🗑️ " + d.message); loadUsers();
+  } catch (e) { toast(e.message, true); }
+  finally { opRelease("dw:" + tid); }
+}
+const ROLE_OPTS = [
+  ["admin", "👑 مدير النظام"],
+  ["manager", "🧑‍💼 مدير البوت"],
+  ["stock", "📦 عامل مخزون"],
+  ["seller", "🛍 بائع"],
+  ["external", "🌍 بائع خارجي"],
+  ["customer", "👤 عميل"]
+];
+S.roleDlg = null;
+function openRole(tid, name) {
+  S.roleDlg = { tid, name, role: null };
+  $("#dlgRoleUser").textContent = name;
+  $("#dlgRoleChips").innerHTML = ROLE_OPTS.map((o) =>
+    '<button type="button" class="rchip" data-r="' + o[0] + '">' + o[1] + '</button>').join("");
+  $("#dlgRoleChips").querySelectorAll(".rchip").forEach((b) => b.addEventListener("click", () => {
+    $("#dlgRoleChips").querySelectorAll(".rchip").forEach((x) => x.classList.remove("on"));
+    b.classList.add("on"); S.roleDlg.role = b.dataset.r;
+  }));
+  $("#dlgRole").showModal();
+}
+$("#dlgRoleCancel").addEventListener("click", () => $("#dlgRole").close());
+$("#dlgRoleGo").addEventListener("click", async () => {
+  if (!S.roleDlg || !S.roleDlg.role) { toast("اختر الفئة أولاً.", true); return; }
+  if (S.roleDlg.role === "admin" && !confirm("ترقية هذا المستخدم إلى مدير؟ سيصبح له كل الصلاحيات بما فيها إدارة المستخدمين.")) return;
+  const unlock = lockBtn($("#dlgRoleGo"), "جارٍ التنفيذ…");   /* v45 */
+  if (!unlock) return;
+  try {
+    const d = await api("/api/users/role", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ telegram_id: S.roleDlg.tid, role: S.roleDlg.role })
+    });
+    toast(d.message + " — ستظهر الصلاحيات في تطبيقه تلقائياً خلال لحظات."); $("#dlgRole").close(); loadUsers();
+  } catch (e) { toast(e.message, true); }
+  finally { unlock(); }
+});
+async function regDelete(id) {
+  if (!confirm("حذف طلب الانضمام هذا؟ لن يصل أي إشعار لصاحبه.")) return;
+  if (!opGuard("reg:" + id)) return;   /* v45 */
+  try {
+    const d = await api("/api/registrations/delete", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    });
+    toast(d.message); loadUsers();
+  } catch (e) { toast(e.message, true); }
+  finally { opRelease("reg:" + id); }
+}
+/* ── حوار كلمة المرور (لنفسك وللموظفين) ── */
+S.passDlg = null;
+function openPass(tid, name, self) {
+  S.passDlg = { tid, self, name };
+  $("#dlgPassTitle").textContent = self ? "🔑 كلمة مروري" : "🔑 كلمة مرور موظف";
+  $("#dlgPassUser").textContent = name;
+  $("#oldWrap").style.display = self ? "" : "none";
+  $("#fOldPass").value = ""; $("#fNewPass").value = "";
+  $("#dlgPass").showModal();
+}
+$("#dlgPassCancel").addEventListener("click", () => $("#dlgPass").close());
+$("#dlgPassGo").addEventListener("click", async () => {
+  const np = $("#fNewPass").value;
+  if (np.length < 8) { toast("كلمة المرور قصيرة — 8 أحرف على الأقل مع حروف وأرقام.", true); return; }
+  const unlock = lockBtn($("#dlgPassGo"), "جارٍ الحفظ…");   /* v45 */
+  if (!unlock) return;
+  try {
+    let d;
+    if (S.passDlg.self) {
+      d = await api("/api/changepass", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_password: $("#fOldPass").value, new_password: np })
+      });
+      /* v41: تغيير كلمة المرور يُبطل الجلسات — نعيد الدخول تلقائياً بالكلمة الجديدة */
+      $("#dlgPass").close();
+      toast(d.message || "تم تغيير كلمة المرور ✅");
+      try {
+        if (S.user && S.user.web_username) {
+          const lr = await api("/api/login", {
+            noKick: true,
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: S.user.web_username, password: np })
+          });
+          if (lr.remember) remSave(lr.remember, S.user.name);   /* v47: رمز تذكّر جديد بعد تغيير الكلمة */
+          const me = await api("/api/me");
+          showApp(me);
+          toast("🔑 تم التغيير وبقيت داخل التطبيق ✅");
+          switchView("v-set");
+        }
+      } catch (e2) { showLogin(false); }
+      return;
+    } else {
+      d = await api("/api/users/webpass", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telegram_id: S.passDlg.tid, password: np })
+      });
+    }
+    $("#dlgPass").close(); toast(d.message || "تم الحفظ."); loadUsers();
+  } catch (e) { toast(e.message, true); }
+  finally { unlock(); }
+});
+
+/* ─── الطلبات ─── */
+S.ordSeg = "pend"; S.pendingData = []; S.incData = { orders: [], admin: false };
+$("#segPend").addEventListener("click", () => {
+  S.ordSeg = "pend"; $("#segPend").classList.add("on"); $("#segInc").classList.remove("on"); renderOrders();
+});
+$("#segInc").addEventListener("click", () => {
+  S.ordSeg = "inc"; $("#segInc").classList.add("on"); $("#segPend").classList.remove("on"); renderOrders();
+});
+async function loadOrders() {
+  const box = $("#ordList");
+  const fresh = freshGen("ord");   /* v45 */
+  try {
+    const results = await Promise.all([api("/api/pending"), api("/api/incoming")]);
+    if (!fresh()) return;
+    S.pendingData = results[0].pending || [];
+    S.incData = results[1];
+    renderOrders();
+  } catch (e) { box.innerHTML = '<p class="empty">' + esc(e.message) + '</p>'; }
+}
+function fmtDate(s) { return String(s || "").replace("T", " ").slice(0, 16); }
+function renderOrders() {
+  const bar = $("#ordBar"), box = $("#ordList");
+  if (S.ordSeg === "pend") {
+    bar.innerHTML = "";
+    const list = S.pendingData || [];
+    box.innerHTML = list.length ? list.map((p) =>
+      '<div class="row"><div class="info"><b>' + esc(p.product_name) + '</b>'
+      + '<span>' + esc(p.user_name || "—") + " • " + fmtDate(p.created_at)
+      + " • متوفر الآن: " + p.product_qty + '</span></div>'
+      + '<span class="badge r">⏳ ' + p.pending_qty + '</span></div>').join("")
+      : '<p class="empty">✅ لا توجد طلبات معلقة.</p>';
+    return;
+  }
+  const d = S.incData || { orders: [], admin: false };
+  bar.innerHTML = '<button class="btn mini gold" id="btnNewOrd" style="margin-bottom:10px">＋ طلب توريد جديد</button>';
+  $("#btnNewOrd").addEventListener("click", () => {
+    $("#oName").value = ""; $("#oQty").value = 1; $("#dlgOrd").showModal();
+  });
+  const ST = { pending: ["r", "⏳ قيد التوريد"], received: ["n", "🔧 جاري التجهيز"] };
+  /* v48: بطاقة مطابِقة للبوت تماماً — صورة الوصل ظاهرة + «🚚 طلب #n | 👤 | 📦»
+     وزرا البوت نفسه: ✅ جاهز (إنجاز + إشعار) و⏳ غير جاهز (إشعار فقط بلا تغيير حالة) */
+  box.innerHTML = d.orders.length ? d.orders.map((o) => {
+    const st = ST[o.status] || ["mut", o.status];
+    let acts = "";
+    if (d.admin) {
+      acts += '<button class="btn mini green" data-oact="complete" data-oid="' + o.id + '">✅ جاهز</button>';
+      acts += '<button class="btn mini gray" data-oact="notready" data-oid="' + o.id + '">⏳ غير جاهز</button>';
+    }
+    if (d.admin || o.mine)
+      acts += '<button class="btn mini gray" data-orct="up" data-oid="' + o.id + '">📸 ' + (o.has_photo ? "استبدال الوصل" : "تصوير الوصل") + '</button>';
+    const ph = o.has_photo
+      ? '<img class="ordph" loading="lazy" alt="وصل التوريد" src="/api/incoming/' + o.id + '/thumb" data-view="' + o.id + '">'
+      : '<div class="ordph none" ' + ((d.admin || o.mine) ? 'data-up="' + o.id + '" title="أضف صورة الوصل"' : "") + '>⚠️<br>بدون صورة وصل</div>';
+    return '<div class="row ordcard">' + ph
+      + '<div class="info"><b>🚚 طلب #' + o.id + '</b>'
+      + '<span>👤 ' + esc(o.user_name || "—") + " • 📦 " + esc(o.product_name) + " • 🔢 " + esc(o.quantity) + '</span>'
+      + '<span>⏰ ' + fmtDate(o.created_at) + '</span></div>'
+      + '<span class="badge ' + st[0] + '">' + st[1] + '</span>'
+      + (acts ? '<div class="acts">' + acts + '</div>' : "")
+      + '</div>';
+  }).join("")
+    + '<p class="hint" style="width:100%">📤 عدد الطلبات: ' + d.orders.length + '</p>'
+  : '<p class="empty">📭 لا توجد طلبات توريد حالياً.</p>';
+  box.querySelectorAll("button[data-oact]").forEach((b) =>
+    b.addEventListener("click", () => incomingAdvance(+b.dataset.oid, b.dataset.oact)));
+  box.querySelectorAll("button[data-orct]").forEach((b) =>
+    b.addEventListener("click", () => receiptUpload(+b.dataset.oid)));
+  box.querySelectorAll("img[data-view]").forEach((im) =>
+    im.addEventListener("click", () => receiptView(+im.dataset.view)));
+  box.querySelectorAll(".ordph.none[data-up]").forEach((el) =>
+    el.addEventListener("click", () => receiptUpload(+el.dataset.up)));
+}
+async function incomingAdvance(id, action) {
+  /* v48: تأكيد واحد فقط لـ «جاهز» (إجراء نهائي) — «غير جاهز» فوري مثل البوت تماماً */
+  if (action === "complete" && !confirm("تعليم الطلب جاهزاً؟ سيصل إشعار للطالب.")) return;
+  if (!opGuard("adv:" + id + ":" + action)) return;   /* v45: لا تكرار */
+  try {
+    const d = await api("/api/incoming/advance", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, action })
+    });
+    toast(d.message || "تم."); loadOrders();
+  } catch (e) { toast(e.message, true); }
+  finally { opRelease("adv:" + id + ":" + action); }
+}
+$("#dlgOrdCancel").addEventListener("click", () => $("#dlgOrd").close());
+$("#dlgOrdGo").addEventListener("click", async () => {
+  const name = $("#oName").value.trim();
+  const qty = parseInt($("#oQty").value, 10) || 0;
+  if (name.length < 2) { toast("أدخل اسم السلعة المطلوبة.", true); return; }
+  if (qty < 1) { toast("أدخل كمية صحيحة.", true); return; }
+  const unlock = lockBtn($("#dlgOrdGo"), "جارٍ الإرسال…");   /* v45: لا تكرار للطلب */
+  if (!unlock) return;
+  try {
+    const d = await api("/api/incoming/create", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ product_name: name, quantity: qty })
+    });
+    $("#dlgOrd").close(); toast(d.message || "تم إرسال الطلب."); loadOrders();
+  } catch (e) { toast(e.message, true); }
+  finally { unlock(); }
+});
+
+/* ─── تفاصيل السلعة v41: أزرار تعديل/حذف/استعادة + سجل السلعة الكامل ─── */
+async function openDetail(id) {
+  const fresh = freshGen("det");   /* v45: أحدث فتح يفوز */
+  $("#detBody").innerHTML = '<p class="empty">جارٍ التحميل…</p>';
+  $("#dlgDetail").showModal();
+  try {
+    const d = await api("/api/product/" + id);
+    if (!fresh() || !$("#dlgDetail").open) return;
+    const p = d.product;
+    if (p.limited) {
+      $("#detBody").innerHTML = '<p><b>' + esc(p.name) + '</b></p>'
+        + (p.available ? '<p class="badge g">✅ متوفرة حالياً</p>' : '<p class="badge r">❌ غير متوفرة حالياً</p>');
+      return;
+    }
+    const hist = p.history || [];
+    const histHtml = hist.length
+      ? hist.map((t) => {
+          const ic = t.t === "add" ? "🟢" : (t.t === "reconcile" ? "⚖️" : "🔴");
+          const sign = t.t === "add" ? "+" : (t.t === "reconcile" ? "=" : "-");
+          return '<div class="hrow"><span>' + ic + " " + esc(t.date) + " — " + sign + esc(t.q)
+            + " " + esc(p.unit) + '</span>'
+            + '<small>' + esc(t.op) + (t.reason ? " • " + esc(t.reason) : "") + '</small></div>';
+        }).join("")
+      : '<p class="empty">لا توجد حركات مسجلة بعد.</p>';
+    let acts = "";
+    if (!p.archived) {
+      if (S.perms.add_qty) acts += '<button class="btn mini green" id="detAdd">➕ إضافة</button>';
+      if (S.perms.remove) acts += '<button class="btn mini red" id="detRem">➖ إخراج</button>';
+      /* v123: ضبط الكمية الفعلية — المدير/المشرف (نفس شرط الخادم) */
+      if (S.perms.admin) acts += '<button class="btn mini gold" id="detRec">⚖️ ضبط العدد</button>';
+    }
+    if (S.perms.admin)
+      acts += '<button class="btn mini gold" id="detEdit">✏️ تعديل</button>';
+    if (S.perms.movements)
+      acts += '<button class="btn mini gray" id="detMov">📜 كل الحركات</button>';
+    if (S.perms.admin)
+      acts += p.archived
+        ? '<button class="btn mini green" id="detRes">♻️ استعادة</button>'
+        : '<button class="btn mini red" id="detDel">🗑 حذف</button>';
+    $("#detBody").innerHTML =
+      '<p style="font-size:17px;font-weight:700;margin:0 0 6px">' + esc(p.name)
+      + (p.archived ? ' <span class="badge mut">محذوفة</span>' : "") + '</p>'
+      + '<div class="hrow" style="background:var(--bg);border-radius:10px;padding:8px 10px">'
+      + '<span>' + (p.low ? '🔴' : '🟢') + " الكمية: <b>" + p.qty + " " + esc(p.unit) + '</b></span>'
+      + '<small>' + "الحد الأدنى: " + p.min
+      + (p.location ? " • الموقع: " + esc(p.location) : "")
+      + (p.price ? " • السعر: " + p.price : "")
+      + (p.created ? " • أُضيفت: " + p.created : "") + '</small></div>'
+      + (acts ? '<div style="display:flex;gap:8px;margin:10px 0;flex-wrap:wrap">' + acts + '</div>' : "")
+      + '<p style="margin:10px 0 4px;font-weight:700">📜 سجل الحركات (' + hist.length + ')</p>'
+      + histHtml;
+    if (S.perms.add_qty && !p.archived) $("#detAdd").addEventListener("click", () => { $("#dlgDetail").close(); openQty("add", p.id, p.name); });
+    if (S.perms.remove && !p.archived) $("#detRem").addEventListener("click", () => { $("#dlgDetail").close(); openQty("remove", p.id, p.name); });
+    if (S.perms.admin && !p.archived) $("#detRec").addEventListener("click", () => { $("#dlgDetail").close(); openQty("reconcile", p.id, p.name, p.qty, p.unit); });   /* v123 */
+    if (S.perms.admin) {
+      $("#detEdit").addEventListener("click", () => {
+        $("#dlgDetail").close();
+        S.invTab = p.archived ? "arch" : "all";
+        invEditFrom(p);
+      });
+      if (p.archived) $("#detRes").addEventListener("click", () => { $("#dlgDetail").close(); invRestore(p.id, p.name); });
+      else $("#detDel").addEventListener("click", () => { $("#dlgDetail").close(); invDelete(p.id, p.name); });
+    }
+    if (S.perms.movements) $("#detMov").addEventListener("click", () => {
+      $("#dlgDetail").close();
+      S.mov.product = p.id; S.mov.product_name = p.name;
+      movSetPreset("all");
+      switchView("v-mov");
+    });
+  } catch (e) {
+    $("#detBody").innerHTML = '<p class="empty">' + esc(e.message) + '</p>';
+  }
+}
+/* فتح حوار التعديل من كائن تفاصيل كامل (بغض النظر عن القائمة) */
+function invEditFrom(p) {
+  $("#dlgEditOld").textContent = "التعديل لا يمسّ سجل الحركة إطلاقاً";
+  $("#eName").value = p.name || "";
+  $("#eLoc").value = p.location || "";
+  $("#ePrice").value = p.price ? String(p.price) : "";
+  $("#eMin").value = p.min != null ? String(p.min) : "5";
+  $("#dlgEdit").dataset.pid = String(p.id);
+  $("#dlgEdit").showModal();
+}
+$("#dlgDetail").addEventListener("click", (e) => { if (e.target === $("#dlgDetail")) $("#dlgDetail").close(); });
+
+/* ─── وصل التوريد: تصوير بالكاميرا + عارض ─── */
+let receiptTarget = 0;
+function shrinkImage(file, maxSide, quality) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      try {
+        let w = img.width, h = img.height;
+        const sc = Math.min(1, maxSide / Math.max(w, h));
+        w = Math.max(1, Math.round(w * sc)); h = Math.max(1, Math.round(h * sc));
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        c.getContext("2d").drawImage(img, 0, 0, w, h);
+        URL.revokeObjectURL(url);
+        resolve(c.toDataURL("image/jpeg", quality));
+      } catch (e) { URL.revokeObjectURL(url); reject(e); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("تعذر قراءة الصورة")); };
+    img.src = url;
+  });
+}
+function receiptUpload(id) {
+  receiptTarget = id;
+  const inp = $("#receiptFile");
+  inp.value = "";
+  inp.click();
+}
+$("#receiptFile").addEventListener("change", async () => {
+  const f = $("#receiptFile").files && $("#receiptFile").files[0];
+  if (!f || !receiptTarget) return;
+  if (!opGuard("receipt:" + receiptTarget)) return;   /* v45: لا رفع مزدوج */
+  toast("جارٍ تجهيز الصورة…");
+  try {
+    const dataUrl = await shrinkImage(f, 1280, 0.75);
+    const d = await api("/api/incoming/receipt", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: receiptTarget, photo: dataUrl, mime: "image/jpeg" })
+    });
+    toast(d.message || "تم حفظ الوصل."); loadOrders();
+  } catch (e) { toast(e.message || "فشل رفع الوصل", true); }
+  finally { opRelease("receipt:" + receiptTarget); }
+});
+async function receiptView(id) {
+  try {
+    const blob = await fetchBlob("/api/incoming/" + id + "/receipt");
+    const img = $("#photoImg");
+    if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+    img.dataset.url = URL.createObjectURL(blob);
+    img.src = img.dataset.url;
+    $("#dlgPhoto").showModal();
+  } catch (e) { toast("تعذر عرض الوصل", true); }
+}
+$("#dlgPhotoClose").addEventListener("click", () => $("#dlgPhoto").close());
+
+/* ─── إضافة سلعة جديدة (مدراء) ─── */
+S.newType = "other";
+const TYPE_META = {
+  motif:  { prefix: "motif",   unit: "قطعة",  ph: "مثال: motif decor beige 60x60" },
+  "12060":{ prefix: "120/60",  unit: "قطعة",  ph: "مثال: 120/60 loire gris" },
+  plante: { prefix: "plante",  unit: "قطعة",  ph: "مثال: plante blanche 30/60" },
+  other:  { prefix: "",        unit: "كرتون", ph: "مثال: hexa ceram decor beige 30/90" }
+};
+$("#nTypeChips").querySelectorAll(".rchip").forEach((b) =>
+  b.addEventListener("click", () => {
+    $("#nTypeChips").querySelectorAll(".rchip").forEach((x) => x.classList.remove("on"));
+    b.classList.add("on");
+    S.newType = b.dataset.t;
+    $("#nQtyLbl").textContent = "الكمية الأولية (" + TYPE_META[S.newType].unit + ")";
+    $("#nName").placeholder = TYPE_META[S.newType].ph;
+  }));
+$("#btnAddProd").addEventListener("click", () => {
+  $("#nName").value = ""; $("#nQty").value = 0; $("#nMin").value = 5;
+  $("#nPrice").value = ""; $("#nLoc").value = "";
+  $("#dlgNew").showModal();
+});
+$("#dlgNewCancel").addEventListener("click", () => $("#dlgNew").close());
+$("#dlgNewGo").addEventListener("click", async () => {
+  let name = $("#nName").value.trim();
+  if (name.length < 2) { toast("أدخل اسم السلعة.", true); return; }
+  const meta = TYPE_META[S.newType] || TYPE_META.other;
+  if (meta.prefix) {
+    const low = name.toLowerCase();
+    const okp = S.newType === "12060"
+      ? (low.startsWith("120/60") || low.startsWith("120x60") || low.startsWith("120×60"))
+      : low.startsWith(meta.prefix);
+    if (!okp) name = meta.prefix + " " + name;
+  }
+  const qty = parseInt($("#nQty").value, 10) || 0;
+  const min = parseInt($("#nMin").value, 10) || 0;
+  const unlock = lockBtn($("#dlgNewGo"), "جارٍ الإضافة…");   /* v45: لا تكرار للسلعة */
+  if (!unlock) return;
+  try {
+    const d = await api("/api/products/create", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, quantity: qty, minimum_stock: min,
+        price: $("#nPrice").value || 0, location: $("#nLoc").value.trim() })
+    });
+    $("#dlgNew").close(); toast(d.message || "تمت الإضافة."); loadInventory();
+    pollNotifs();
+  } catch (e) { toast(e.message, true); }
+  finally { unlock(); }
+});
+
+/* ─── v41: الإعدادات والملف الشخصي ─── */
+async function refreshMe() {
+  try {
+    const me = await api("/api/me");
+    S.user = me.user; S.perms = me.perms || {};
+    renderHeader();
+    renderProfile();
+  } catch (e) {}
+}
+function renderProfile() {
+  if (!S.user) return;
+  const u = S.user;
+  $("#pName").value = u.display_name || u.name || "";
+  $("#pUname").textContent = u.web_username || "—";
+  $("#pRole").textContent = "🎯 " + (u.role_label || "");
+  if (u.avatar) {
+    $("#pAv").src = u.avatar; $("#pAv").style.display = "";
+    $("#pAvInit").style.display = "none"; $("#btnAvRemove").style.display = "";
+  } else {
+    $("#pAv").style.display = "none"; $("#pAvInit").style.display = "flex";
+    $("#btnAvRemove").style.display = "none";
+    $("#pAvInit").textContent = (u.name || "؟").trim().charAt(0) || "؟";
+  }
+}
+$("#btnAvChange").addEventListener("click", () => {
+  const inp = $("#avatarFile"); inp.value = ""; inp.click();
+});
+$("#avatarFile").addEventListener("change", async () => {
+  const f = $("#avatarFile").files && $("#avatarFile").files[0];
+  if (!f) return;
+  toast("جارٍ تجهيز الصورة…");
+  try {
+    const dataUrl = await shrinkImage(f, 256, 0.82);
+    const d = await api("/api/profile", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ avatar: dataUrl })
+    });
+    toast(d.message || "تم حفظ الصورة ✅");
+    await refreshMe();
+  } catch (e) { toast(e.message, true); }
+});
+$("#btnAvRemove").addEventListener("click", async () => {
+  try {
+    const d = await api("/api/profile", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ avatar: "" })
+    });
+    toast(d.message || "تمت إزالة الصورة.");
+    await refreshMe();
+  } catch (e) { toast(e.message, true); }
+});
+$("#btnNameSave").addEventListener("click", async () => {
+  const name = $("#pName").value.trim();
+  if (name.length < 2) { toast("الاسم قصير — حرفان على الأقل.", true); return; }
+  const btn = $("#btnNameSave"); btn.disabled = true;
+  try {
+    const d = await api("/api/profile", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name })
+    });
+    toast(d.message || "تم حفظ الاسم ✅");
+    await refreshMe();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+});
+$("#btnUname").addEventListener("click", () => {
+  $("#uNew").value = S.user && S.user.web_username ? S.user.web_username : "";
+  $("#uPass").value = "";
+  $("#dlgUser").showModal();
+});
+$("#dlgUserCancel").addEventListener("click", () => $("#dlgUser").close());
+$("#dlgUserGo").addEventListener("click", async () => {
+  const username = $("#uNew").value.trim().replace(/^@/, "");
+  const password = $("#uPass").value;
+  if (username.length < 3) { toast("اسم الدخول 3 أحرف على الأقل (لاتينية/أرقام).", true); return; }
+  if (!password) { toast("أدخل كلمة المرور الحالية للتأكيد.", true); return; }
+  const btn = $("#dlgUserGo"); btn.disabled = true;
+  try {
+    const d = await api("/api/profile/username", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password })
+    });
+    $("#dlgUser").close();
+    toast(d.message || "تم التغيير ✅");
+    if (S.user) S.user.web_username = d.username || username;
+    renderProfile();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+});
+/* v179: أزرار وضع العرض الثلاثة — تطبيق فوري كامل للشكل، والاعتماد على الحساب من زر الثيم */
+$("#thLight").addEventListener("click", () => applyTheme("light", true));
+$("#thDark").addEventListener("click", () => applyTheme("dark", true));
+$("#thSys").addEventListener("click", () => applyTheme("system", true));
+$("#btnMyPass").addEventListener("click", () => openPass(null, S.user ? S.user.name : "", true));
+async function doLogout() {
+  try { await api("/api/logout", { method: "POST" }); } catch (e) {}
+  showLogin();
+}
+$("#btnLogout2").addEventListener("click", doLogout);
+
+/* ─── الإشعارات: جرس + مركز + بث حي — مع توفير البطارية v41 ─── */
+const KIND_IC = { add: "📥", remove: "📤", new_item: "🆕", low: "🔴", low_ok: "✅", info: "🔔" };
+function fmtAgo(ts) {
+  try {
+    const ms = Date.now() - new Date(ts).getTime();
+    if (!(ms >= 0)) return "";
+    const m = Math.floor(ms / 60000);
+    if (m < 1) return "الآن";
+    if (m < 60) return "منذ " + m + " د";
+    const h = Math.floor(m / 60);
+    if (h < 24) return "منذ " + h + " س";
+    return "منذ " + Math.floor(h / 24) + " ي";
+  } catch (e) { return ""; }
+}
+function renderBadge() {
+  const b = $("#nBadge"), n = S.notif.unread || 0;
+  b.textContent = n > 99 ? "99+" : String(n);
+  b.style.display = n > 0 ? "flex" : "none";
+}
+function renderNotifList() {
+  const box = $("#notifList");
+  const items = S.notif.items || [];
+  if (!items.length) { box.innerHTML = '<p class="empty">لا إشعارات بعد.</p>'; return; }
+  box.innerHTML = items.map((n) =>
+    '<div class="nrow"><div class="nt">' + (KIND_IC[n.kind] || "🔔") + " " + esc(n.title) + '</div>'
+    + (n.body ? '<div class="nb">' + esc(n.body) + '</div>' : "")
+    + '<div class="nm">' + esc(n.actor || "") + (n.actor ? " • " : "")
+    + (n.source === "web" ? "من التطبيق" : "من تلغرام")
+    + " • " + esc(fmtAgo(n.ts) || n.created_at) + '</div></div>').join("");
+}
+async function pollNotifs() {
+  if (!S.user || S.notif.busy) return;   /* v45: لا تداخل بين فحصين */
+  try { refreshPerms(false); } catch (e) {}   /* v63: مزامنة الصلاحيات دورياً (خنقة داخلية دقيقة) */
+  S.notif.busy = true;
+  try {
+    const d = await api("/api/notifications?after=" + S.notif.lastId + "&limit=30");
+    S.notif.lastId = d.last_id || S.notif.lastId;
+    S.notif.unread = d.unread || 0;
+    if (d.items && d.items.length) {
+      S.notif.items = d.items.concat(S.notif.items).slice(0, 50);
+      if (S.notif.ready) {
+        d.items.slice(0, 3).forEach((n) =>
+          appNotify(n.title || "إشعار", n.body || ""));
+      }
+      S.notif.ready = true;
+      if ($("#dlgNotif").open) renderNotifList();
+    }
+    renderBadge();
+  } catch (e) {}
+  finally { S.notif.busy = false; }
+}
+function startNotifPolling() {
+  stopNotifPolling();
+  S.notif.timer = setInterval(pollNotifs, 20000);
+  pollNotifs();
+}
+function stopNotifPolling() {
+  if (S.notif.timer) { clearInterval(S.notif.timer); S.notif.timer = null; }
+  S.notif.items = []; S.notif.lastId = 0; S.notif.unread = 0; S.notif.ready = false;
+  renderBadge();
+}
+/* v41: توفير البطارية — المؤقت يتوقف كلياً عندما التطبيق مخفي، ويستأنف
+   بمزامنة فورية لحظة العودة. الإشعارات وهم يصلون عبر تلغرام والتطبيق. */
+document.addEventListener("visibilitychange", () => {
+  if (!S.user) return;
+  if (document.hidden) {
+    if (S.notif.timer) { clearInterval(S.notif.timer); S.notif.timer = null; }
+  } else {
+    try { pollNotifs(); } catch (e) {}
+    if (!S.notif.timer) S.notif.timer = setInterval(pollNotifs, 20000);
+  }
+});
+function webNotifAllowed() {
+  try {
+    if (window.AndroidBridge) return false;
+    return ("Notification" in window) && Notification.permission === "granted" && document.hidden;
+  } catch (e) { return false; }
+}
+function webNotify(title, body, icon) {
+  try {
+    if (("Notification" in window) && Notification.permission === "granted" && document.hidden)
+      new Notification(title, { body: String(body || "").slice(0, 250), icon: icon || "/icon.png" });
+  } catch (e) {}
+}
+function askWebNotifPerm() {
+  try {
+    if (window.AndroidBridge) return;
+    if (("Notification" in window) && Notification.permission === "default")
+      Notification.requestPermission();
+  } catch (e) {}
+}
+function appNotify(title, body) {
+  try {
+    if (window.AndroidBridge && typeof window.AndroidBridge.notify === "function") {
+      window.AndroidBridge.notify(String(title || "إشعار"), String(body || "").slice(0, 300));
+      return;
+    }
+  } catch (e) {}
+  webNotify(title, body, "/icon.png");
+}
+$("#btnNotif").addEventListener("click", () => {
+  renderNotifList();
+  $("#dlgNotif").showModal();
+  if (S.notif.unread > 0) {
+    S.notif.unread = 0; renderBadge();
+    api("/api/notifications/read", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ last_id: S.notif.lastId })
+    }).catch(() => {});
+  }
+});
+$("#dlgNotifClose").addEventListener("click", () => $("#dlgNotif").close());
+
+/* ─── دخول/خروج ─── */
+/* ─── v120: خزنة الثقة — حصانة تامة لتسجيل الدخول ضد أي تحديث أو تغيير ───
+   رمز «تذكّرني» يُحفظ في 4 مواضع (localStorage ×3 + sessionStorage) ويُقرأ أول موقع سليم؛
+   فلا مسار واحد لفقدانه: أي «مسح كاش» أو تحديث SW أو إعادة نشر يُحيط بها جميعاً أو لا شيء.
+   المسح الكامل يتم فقط عند خروج يدوي أو رفض قاطع صريح من الخادم — لا مساس بها في دورة التحديث.
+   المفتاح القديم ceram_remember بقي أول القائمة — أجهزة المستخدمين الحالية تنجو بلا دخول جديد. */
+const _TRUST_KEYS = ["ceram_remember", "leroi_trust_bak", "leroi_trust_v2"];
+function _trustParse(raw) {
+  try { const o = JSON.parse(raw); if (o && o.t) return o; } catch (e) {}
+  return null;
+}
+function remGet() {
+  for (let i = 0; i < _TRUST_KEYS.length; i++) {
+    try { const o = _trustParse(localStorage.getItem(_TRUST_KEYS[i])); if (o) return o; } catch (e) {}
+  }
+  try { const o = _trustParse(sessionStorage.getItem(_TRUST_KEYS[0])); if (o) return o; } catch (e) {}
+  return null;
+}
+function remSave(t, n) {
+  const s = JSON.stringify({ t: t, n: n });
+  for (let i = 0; i < _TRUST_KEYS.length; i++) {
+    try { localStorage.setItem(_TRUST_KEYS[i], s); } catch (e) {}
+  }
+  try { sessionStorage.setItem(_TRUST_KEYS[0], s); } catch (e) {}
+}
+function remClear() {
+  for (let i = 0; i < _TRUST_KEYS.length; i++) {
+    try { localStorage.removeItem(_TRUST_KEYS[i]); } catch (e) {}
+  }
+  try { sessionStorage.removeItem(_TRUST_KEYS[0]); } catch (e) {}
+}
+function renderRememberCard() {
+  const r = remGet();
+  if (!r || !r.t) {
+    $("#rememberCard").style.display = "none"; $("#passPane").style.display = ""; return;
+  }
+  $("#rmName").textContent = r.n || "حسابي";
+  $("#rmInit").textContent = (r.n || "؟").trim().charAt(0) || "؟";
+  $("#rememberCard").style.display = ""; $("#passPane").style.display = "none";
+}
+async function doRememberLogin() {
+  /* v120: يمسح رمز التذكّر فقط عند الرفض القاطع من الخادم (رمز غير صالح/منتهٍ/حساب موقوف)،
+     ولا يمسحه أبداً على أخطاء الشبكة أو الخادم العابرة — جذر «ضياع المستخدمين».
+     المسح يتم داخل v94SessionLost/v94Recover عند remember_invalid فقط، ويمسح خزنة الثقة كاملة. */
+  if (window.v94Recover) { try { await window.v94Recover({ manual: true }); return; } catch (e94) { return; } }
+  const r = remGet(); if (!r || !r.t) return;
+  const btn = $("#btnRemember");
+  const unlock = lockBtn(btn, "جارِ الدخول...");
+  try {
+    const d = await api("/api/remember/login", { noKick: true, method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: r.t }) });
+    remSave(d.remember || r.t, (d.user && d.user.name) || r.n);   /* دوران الرمز */
+    const me = await api("/api/me");
+    showApp(me);
+  } catch (e) {
+    $("#rememberCard").style.display = "none"; $("#passPane").style.display = "";
+    const err = $("#loginErr");
+    err.textContent = e.message; err.style.display = "block";
+  } finally { if (unlock) unlock(); }
+}
+$("#btnRemember").addEventListener("click", doRememberLogin);
+$("#lnkOtherAcc").addEventListener("click", (e) => { e.preventDefault();
+  $("#rememberCard").style.display = "none"; $("#passPane").style.display = ""; $("#fUser").focus(); });
+async function doLogin() {
+  const err = $("#loginErr"); err.style.display = "none";
+  $("#btnLogin").disabled = true; $("#btnLogin").textContent = "جارِ الدخول...";
+  try {
+    const r = await api("/api/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: $("#fUser").value, password: $("#fPass").value })
+    });
+    if (r.remember) remSave(r.remember, (r.user && r.user.name) || $("#fUser").value);   /* v47 */
+    const me = await api("/api/me");
+    showApp(me);
+  } catch (e) {
+    err.textContent = e.message; err.style.display = "block";
+  } finally {
+    $("#btnLogin").disabled = false; $("#btnLogin").textContent = "دخول";
+  }
+}
+$("#btnSetup").addEventListener("click", doSetup);
+["#sUser", "#sPass", "#sPass2"].forEach((s) =>
+  $(s).addEventListener("keydown", (e) => { if (e.key === "Enter") doSetup(); }));
+
+$("#btnLogin").addEventListener("click", doLogin);
+
+/* ─── الإعداد الأول (أول مدير) ─── */
+async function doSetup() {
+  const err = $("#setupErr"); err.style.display = "none";
+  const name = $("#sUser").value.trim(), p1 = $("#sPass").value, p2 = $("#sPass2").value;
+  if (name.length < 2) { err.textContent = "أدخل اسم مستخدم (حرفان على الأقل)."; err.style.display = "block"; return; }
+  if (p1.length < 8) { err.textContent = "كلمة المرور يجب أن تكون 8 أحرف على الأقل وتجمع حروف وأرقاماً."; err.style.display = "block"; return; }
+  if (p1 !== p2) { err.textContent = "تأكيد كلمة المرور غير مطابق."; err.style.display = "block"; return; }
+  const btn = $("#btnSetup"); btn.disabled = true; btn.textContent = "جارِ الإنشاء...";
+  try {
+    await api("/api/setup", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, password: p1, confirm: p2 })
+    });
+    const me = await api("/api/me");
+    toast("تم إنشاء حسابك — أنت المدير الآن ✅");
+    showApp(me);
+  } catch (e) {
+    err.textContent = e.message; err.style.display = "block";
+  } finally {
+    btn.disabled = false; btn.textContent = "إنشاء الحساب والدخول";
+  }
+}
+$("#fPass").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+$("#fUser").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#fPass").focus(); });
+
+/* ─── إقلاع ─── */
+(async function boot() {
+  applyTheme(currentTheme(), false);
+  /* v120: الثيم المؤسسي من الكاش المحلي فوراً — قبل أي شبكة (لا وميض ألوان) */
+  try { const _ot = localStorage.getItem("ceram_org_theme"); if (_ot && ORG_THEMES[_ot]) applyOrgTheme(_ot); } catch (e) {}
+  if ("serviceWorker" in navigator) {
+    try { navigator.serviceWorker.register("/sw.js").catch(() => {}); } catch (e) {}
+  }
+  let setupMode = false;
+  try {
+    const st = await fetch("/api/status", { credentials: "same-origin" });
+    const d = await st.json();
+    setupMode = !!(d && d.setup);
+    S.selfRegister = !!(d && d.self_register);
+    S.serverVersion = (d && d.version) || "";
+    if (d && d.reasons) S.reasons = d.reasons;
+    S.googleLogin = !!(d && d.google_login);
+    $("#btnGoogle").style.display = S.googleLogin ? "" : "none";
+    $("#gDiv").style.display = S.googleLogin ? "flex" : "none";
+    /* v120: الثيم المؤسسي من الخادم — يشمل شاشة الدخول قبل أي تسجيل */
+    if (d && d.theme && ORG_THEMES[d.theme] && d.theme !== S.orgTheme) applyOrgTheme(d.theme);
+    $("#setAbout").textContent = "الإصدار v74" + (S.serverVersion ? " — الخادم " + S.serverVersion : "");
+  } catch (e2) {}
+  const q = new URLSearchParams(location.search);
+  if (q.get("google")) {
+    showLogin(setupMode);
+    handleGoogleReturn(q);
+    try { history.replaceState(null, "", location.pathname); } catch (e3) {}
+    return;
+  }
+  try {
+    const me = await api("/api/me");
+    showApp(me);
+  } catch (e) {
+    showLogin(setupMode);
+  }
+})();
+
+/* ─── التحديث الداخلي v44: فحص دوري للإصدار + تحديث بنقرة «نعم» دون إعادة تثبيت ─── */
+const APP_VER = "__PWA_VER__";
+S.updDismissed = "";
+function swCleanup() {
+  try {
+    if ("caches" in window && caches.keys) {
+      caches.keys().then((ks) => ks.forEach((k) => caches.delete(k))).catch(() => {});
+    }
+    if ("serviceWorker" in navigator && navigator.serviceWorker.getRegistrations) {
+      navigator.serviceWorker.getRegistrations()
+        .then((rs) => rs.forEach((r) => { try { r.unregister(); } catch (e) {} }))
+        .catch(() => {});
+    }
+    if (window.AndroidBridge && typeof window.AndroidBridge.clearCache === "function") {
+      try { window.AndroidBridge.clearCache(); } catch (e) {}
+    }
+  } catch (e) {}
+}
+function doAppUpdate() {
+  toast("جارٍ التحديث…");
+  swCleanup();
+  const v = S.serverVersion || String(Date.now());
+  setTimeout(() => {
+    try {
+      location.replace(location.pathname + "?upd=" + encodeURIComponent(v) + (location.hash || ""));
+    } catch (e) { location.reload(); }
+  }, 400);
+}
+function checkAppUpdate(manual) {   /* v45: manual = رسائل صريحة + تعيد Promise<boolean> */
+  return fetch("/api/status", { credentials: "same-origin" }).then((r) => r.json()).then((d) => {
+    const v = (d && d.version) || "";
+    if (v) S.serverVersion = v;
+    /* v120: التقاط الثيم المؤسسي دورياً — تغيير المدير يصل للجميع خلال ≤5 دقائق */
+    if (d && d.theme && ORG_THEMES[d.theme] && d.theme !== S.orgTheme) applyOrgTheme(d.theme);
+    const about = $("#setAbout");
+    if (about) about.textContent = "الإصدار " + APP_VER + (v ? " — الخادم " + v : "");
+    if (v && v !== APP_VER && v !== S.updDismissed) {
+      const dlg = $("#dlgUpd");
+      if (dlg && !dlg.open) { try { dlg.showModal(); } catch (e) {} }
+      return true;
+    }
+    if (manual) toast("أنت على أحدث إصدار ✅ " + APP_VER);
+    return false;
+  }).catch(() => {
+    if (manual) toast("تعذر الفحص — تحقق من الاتصال.", true);
+    return false;
+  });
+}
+$("#btnUpdYes").addEventListener("click", () => {
+  try { $("#dlgUpd").close(); } catch (e) {}
+  doAppUpdate();
+});
+$("#btnChkUpd").addEventListener("click", () => {
+  const unlock = lockBtn($("#btnChkUpd"), "جارٍ الفحص…");
+  checkAppUpdate(true).finally(() => { if (unlock) unlock(); });
+});
+$("#btnUpdLater").addEventListener("click", () => {
+  S.updDismissed = S.serverVersion || "";
+  try { $("#dlgUpd").close(); } catch (e) {}
+});
+try {
+  if (new URLSearchParams(location.search).get("upd")) {
+    history.replaceState(null, "", location.pathname);
+  }
+} catch (e) {}
+setInterval(checkAppUpdate, 300000);  /* كل 5 دقائق */
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) checkAppUpdate();  /* فحص لحظة العودة للتطبيق */
+});
+setTimeout(checkAppUpdate, 8000);     /* فحص أول بعد الإقلاع بقليل */
+
+</script>
+</body>
+</html>
