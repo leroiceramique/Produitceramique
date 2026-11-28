@@ -502,10 +502,10 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
 <!-- التطبيق -->
 <div id="app">
   <header>
-    <!-- v206 بطلب المالك: ⚙️ وحده في الزاوية اليمنى العليا وعليه شارة
-         غير المقروء — الإشعارات 🔔 والإبلاغ عن الأخطاء 🐞 والثيمات
-         والتحديثات كلها من لوحة الإعدادات التي تنفتح بالضغط عليه -->
-    <div class="bellwrap"><button id="btnSet" title="الإعدادات والملف الشخصي">⚙️</button><span id="nBadge">0</span></div>
+    <!-- v206 بطلب المالك: ⚙️ الإعدادات و🔔 الإشعارات متجاوران في الزاوية اليمنى
+         العليا مقابل اسم التطبيق، والشارة غير المقروءة على 🔔 — أما الإبلاغ عن
+         الأخطاء 🐞 والثيمات والتحديثات فمن لوحة الإعدادات التي تنفتح بـ⚙️ -->
+    <div class="bellwrap"><button id="btnSet" title="الإعدادات والملف الشخصي">⚙️</button><button id="btnNotif" title="الإشعارات">🔔</button><span id="nBadge">0</span></div>
     <img src="/icon.png" alt="">
     <div class="t"><b>مخزون السيراميك</b><span id="hUser">—</span></div>
   </header>
@@ -1395,6 +1395,7 @@ function switchView(id) {
 document.querySelectorAll("nav.tabs button").forEach((b) =>
   b.addEventListener("click", () => switchView(b.dataset.v)));
 $("#btnSet").addEventListener("click", openSetPanel);   /* v206: لوحة الإعدادات المنسدلة أعلى اليمين */
+$("#btnNotif").addEventListener("click", openNotifCenter);   /* v206: 🔔 عاد للهيدر مقابل اسم التطبيق بطلب المالك */
 /* ── v45: بطاقات الرئيسية تعمل بالضغط — كل السلع / المنخفضة / حركة اليوم ── */
 $("#cardProd").addEventListener("click", () => { invSetTab("all", true); switchView("v-inv"); });
 $("#cardLow").addEventListener("click", () => { invSetTab("low", true); switchView("v-inv"); });
