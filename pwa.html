@@ -205,10 +205,10 @@ nav.tabs button.on{color:var(--brand);background:var(--brandsoft);font-weight:80
 .view{display:none}.view.on{display:block}
 h2.vt{font-size:17px;margin:4px 0 12px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;
-  text-align:center;box-shadow:var(--shadow)}
-.stat b{display:block;font-size:22px;color:var(--brand)}
-.stat span{font-size:11.5px;color:var(--mut)}
+.stat{background:var(--card,#ffffff);border:1px solid var(--line,#e3e5e8);border-radius:14px;padding:12px;
+  text-align:center;box-shadow:var(--shadow,none)}
+.stat b{display:block;font-size:22px;color:var(--brand,#5865f2)}
+.stat span{font-size:11.5px;color:var(--mut,#6d6f78)}
 .oilcard{border-radius:14px;padding:14px;color:#fff;margin-bottom:14px;
   background:linear-gradient(135deg,#23a55a,#1a7a42)}
 .oilcard.warn{background:linear-gradient(135deg,#e8a013,#b45309)}
@@ -322,20 +322,20 @@ html[data-theme="dark"] .rk-external{background:rgba(235,69,158,.16);color:#ff85
 .prodchip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60vw}
 /* v41: ملخص الفترة */
 .sumcard{display:flex;gap:8px;margin-bottom:10px}
-.sumcard div{flex:1;background:var(--card);border:1px solid var(--line);border-radius:12px;
-  padding:9px 6px;text-align:center;box-shadow:var(--shadow)}
+.sumcard div{flex:1;background:var(--card,#ffffff);border:1px solid var(--line,#e3e5e8);border-radius:12px;
+  padding:9px 6px;text-align:center;box-shadow:var(--shadow,none)}
 .sumcard b{display:block;font-size:16px}
 .sumcard span{font-size:10.5px;color:var(--mut)}
 /* v68: أزرار أنواع الحركة — عرض حسب اليوم (وليست تنفيذاً) */
 .tgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:10px}
 .tbtn{display:flex;flex-direction:column;align-items:center;gap:3px;padding:11px 4px;
-  background:var(--card);border:1.5px solid var(--line);border-radius:13px;
-  font-size:16px;cursor:pointer;line-height:1;color:var(--ink);box-shadow:var(--shadow)}
+  background:var(--card,#ffffff);border:1.5px solid var(--line,#e3e5e8);border-radius:13px;
+  font-size:16px;cursor:pointer;line-height:1;color:var(--ink,#2e3338);box-shadow:var(--shadow,none)}
 .tbtn span{font-size:11.5px;font-weight:800}
 .tbtn.on{color:#fff;border-color:transparent}
-.tbtn.t-all.on{background:var(--brand)}
-.tbtn.t-add.on{background:var(--ok)}
-.tbtn.t-out.on{background:var(--bad)}
+.tbtn.t-all.on{background:var(--brand,#5865f2)}
+.tbtn.t-add.on{background:var(--ok,#23a55a)}
+.tbtn.t-out.on{background:var(--bad,#d83c3e)}
 /* .tbtn.t-rec.on removed — زر الجرد أُزيل */
 .daypick{display:inline-flex;align-items:center;gap:6px;background:var(--card);
   border:1.5px solid var(--line);border-radius:99px;padding:5px 12px;font-size:12.5px}
@@ -3197,6 +3197,9 @@ function checkAppUpdate(manual) {   /* v45: manual = رسائل صريحة + ت�
     const about = $("#setAbout");
     if (about) about.textContent = "الإصدار " + APP_VER + (v ? " — الخادم " + v : "");
     if (v && v !== APP_VER && v !== S.updDismissed) {
+      /* v213: حوار «تحديث جديد» لم يعد يفتح تلقائياً بطلب المالك —
+         الفحص التلقائي صامت؛ الفحص اليدوي من ⚙️ يفتحه عند وجود نسخة أحدث */
+      if (!manual) return false;
       const dlg = $("#dlgUpd");
       if (dlg && !dlg.open) { try { dlg.showModal(); } catch (e) {} }
       return true;
