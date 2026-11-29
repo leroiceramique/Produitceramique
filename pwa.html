@@ -624,6 +624,15 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
       <div class="setback" id="setBackBar">
         <button class="btn mini gray" id="setBackBtn">↩ رجوع</button>
       </div>
+      <!-- v216: تطبيق الزيت المنفرد — يظهر لمن يملك صلاحية شاشة الزيت -->
+      <div class="card" id="oilAppCard" style="display:none;align-items:center;gap:12px;margin-top:12px">
+        <span style="font-size:26px;line-height:1">🔧</span>
+        <a href="/oil" target="_blank" rel="noopener" style="flex:1;min-width:0;text-decoration:none;color:inherit">
+          <b style="font-size:14px">زيت الرافعة — تطبيق منفرد</b>
+          <div style="font-size:12px;color:#6d6f78;margin-top:2px">شاشة سريعة لقراءة العداد وتغيير الزيت — تُثبَّت بأيقونة مستقلة على الهاتف</div>
+        </a>
+        <span style="color:#6d6f78">‹</span>
+      </div>
       <div class="card setprof" id="setProfCard">
         <div class="avwrap">
           <img id="pAv" class="avatar" alt="" style="display:none">
@@ -1368,6 +1377,8 @@ function applyPerms() {
   $("#segArch").style.display = S.perms.admin ? "" : "none";
   $("#tabMov").style.display = S.perms.movements ? "" : "none";
   $("#tabOil").style.display = S.perms.oil ? "" : "none";
+  var _oilAppCard = document.getElementById("oilAppCard"); /* v216: بطاقة تطبيق الزيت المنفرد */
+  if (_oilAppCard) _oilAppCard.style.display = S.perms.oil ? "flex" : "none";
   $("#tabUsers").style.display = S.perms.users ? "" : "none";
   $("#btnBcast2").style.display = (S.perms.users || S.perms.admin) ? "" : "none";   /* v206 */
 }

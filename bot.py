@@ -29949,6 +29949,493 @@ _IDENTITY_APPLY_JS = r'''(function(){
 })();'''
 
 
+# ═══════════════════════════════════════════════════════════
+# ── v216 (ختم 93): تطبيق الزيت المنفرد — /oil ──
+# طلب المالك: «حبيت نضيف تطبيق منفرد موجود أصلاً بلوحة التحكم» —
+# شاشة زيت الرافعة الشوكية (تبويب v-oil في التطبيق + حلقة مراقبة
+# البوت v87) ترقى لتطبيق ويب مستقل: صفحة /oil بمانيفست وعامل خدمة
+# تُثبَّت على الهاتف بأيقونة واسم خاصين، تقرأ وتكتب بنفس جلسة
+# التطبيق الرئيسي (كوكي same-origin — لا نظام دخول جديد)، وبنفس
+# بوابة الصلاحية (_pwa_perm_map oil = المدراء والمديرون)، وبنفس
+# دوال القاعدة (oil_record_reading / oil_record_change /
+# oil_recent_log) — بلا جدول جديد ولا منطق مكرر.
+# دروس مطبقة: الهوية من اللقطة حصراً (v215)، القرص لا يُمس (v214)،
+# فشل قاعدة رشيق بلا NoneType (v203)، وتدقيق audit_log لكل كتابة.
+# ═══════════════════════════════════════════════════════════
+
+_OIL_SW_JS = r"""/* v216: عامل خدمة تطبيق الزيت — غلاف فقط، البيانات حية دائماً */
+var OIL_CACHE = "oilapp-v216";
+self.addEventListener("install", function (e) {
+  e.waitUntil(caches.open(OIL_CACHE).then(function (c) {
+    return c.addAll(["/oil", "/oil/manifest.webmanifest", "/icon.png"]).catch(function () {});
+  }).then(function () { return self.skipWaiting(); }));
+});
+self.addEventListener("activate", function (e) {
+  e.waitUntil(caches.keys().then(function (ks) {
+    return Promise.all(ks.filter(function (k) { return k !== OIL_CACHE; })
+      .map(function (k) { return caches.delete(k); }));
+  }).then(function () { return self.clients.claim(); }));
+});
+self.addEventListener("fetch", function (e) {
+  if (e.request.method !== "GET") return;
+  var u = new URL(e.request.url);
+  if (u.pathname.indexOf("/api/") === 0) return;  /* واجهة البيانات حية بلا كاش */
+  e.respondWith(caches.match(e.request).then(function (hit) {
+    return fetch(e.request).then(function (res) {
+      if (res && res.ok) {
+        var cp = res.clone();
+        caches.open(OIL_CACHE).then(function (c) { c.put(e.request, cp); });
+      }
+      return res;
+    }).catch(function () { return hit || caches.match("/oil"); });
+  }));
+});
+"""
+
+_OIL_APP_HTML = r"""<!doctype html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#c99a2e">
+<link rel="manifest" href="/oil/manifest.webmanifest">
+<link rel="icon" href="/icon.png">
+<title>🔧 زيت الرافعة الشوكية</title>
+<style>
+:root { --acc:#c99a2e; --ok:#2fa36b; --warn:#e8a013; --bad:#f23f43;
+        --ink:#1c1e22; --mut:#6d6f78; --bg:#f4f1ea; --card:#fffdf8; --line:#e3e5e8; }
+* { box-sizing:border-box; margin:0; padding:0; }
+html,body { min-height:100%; }
+body { font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;
+       background:var(--bg); color:var(--ink); }
+.wrap { max-width:640px; margin:0 auto; padding:12px 14px 40px; }
+header { display:flex; align-items:center; gap:10px; padding:4px 0 14px; }
+header img { width:42px; height:42px; border-radius:12px; object-fit:cover;
+             border:1px solid var(--line); background:#fff; display:none; }
+header .tt { flex:1; min-width:0; }
+header h1 { font-size:18px; line-height:1.3; }
+header .sub { font-size:12px; color:var(--mut); margin-top:2px;
+              white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.icb { border:1px solid var(--line); background:var(--card); width:38px; height:38px;
+       border-radius:12px; font-size:17px; cursor:pointer; color:var(--ink); }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px;
+        padding:14px; margin-bottom:12px; }
+.gate { text-align:center; padding:26px 16px; }
+.gate .gic { font-size:34px; margin-bottom:8px; }
+.gate b { font-size:15px; }
+.gate p { font-size:13px; color:var(--mut); margin:8px 0 14px; line-height:1.7; }
+.btn { display:inline-block; border:0; border-radius:12px; padding:10px 18px;
+       font-size:14px; font-weight:800; color:#fff; background:var(--acc);
+       cursor:pointer; text-decoration:none; font-family:inherit; }
+.btn.gray { background:#e3e5e8; color:var(--ink); }
+.btn.warn { background:var(--warn); }
+.btn:disabled { opacity:.55; cursor:default; }
+.oilcard { border-radius:14px; padding:16px; color:#fff; margin-bottom:12px;
+           background:linear-gradient(135deg,var(--ok),#237a4e); }
+.oilcard.warn { background:linear-gradient(135deg,#e8a013,#b45309); }
+.oilcard.bad { background:linear-gradient(135deg,#f23f43,#c03537); }
+.oilcard.err { background:linear-gradient(135deg,#6d6f78,#3f4247); }
+.oilcard .ol-t { font-size:15px; font-weight:800; }
+.oilcard .ol-big { font-size:26px; font-weight:900; margin:8px 0 10px; }
+.oilcard .ol-bar { height:8px; border-radius:999px; background:rgba(255,255,255,.25); overflow:hidden; }
+.oilcard .ol-bar i { display:block; height:100%; width:0; background:#fff; border-radius:999px; transition:width .4s; }
+.oilcard .ol-x { font-size:12px; opacity:.92; margin-top:8px; line-height:1.6; }
+.statrow { display:flex; gap:8px; margin-bottom:12px; }
+.stat { flex:1; background:var(--card); border:1px solid var(--line); border-radius:12px;
+        padding:10px 6px; text-align:center; min-width:0; }
+.stat b { display:block; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.stat span { font-size:11px; color:var(--mut); }
+.act b { font-size:14px; }
+.act .hint { font-size:12px; color:var(--mut); margin:6px 0 10px; line-height:1.6; }
+.row2 { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+.row2 input { flex:1; min-width:120px; border:1px solid var(--line); border-radius:12px;
+              padding:10px 12px; font-size:14px; font-family:inherit; background:#fff; color:var(--ink); }
+.act .btn { margin-top:10px; }
+.lst { list-style:none; }
+.lst li { display:flex; justify-content:space-between; gap:10px; padding:9px 2px;
+          border-bottom:1px dashed var(--line); font-size:13px; }
+.lst li:last-child { border-bottom:0; }
+.lst li span { color:var(--mut); font-size:12px; text-align:left; }
+.lst li.empty { justify-content:center; color:var(--mut); border:0; }
+.inst { font-size:12px; color:var(--mut); line-height:1.7; }
+footer { text-align:center; font-size:11px; color:var(--mut); padding-top:6px; }
+.toast { position:fixed; right:50%; transform:translateX(50%); bottom:18px;
+         background:#1c1e22; color:#fff; font-size:13px; font-weight:700;
+         padding:9px 16px; border-radius:999px; opacity:0; pointer-events:none;
+         transition:opacity .25s; max-width:90vw; z-index:9; }
+.toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img id="hLogo" alt="الشعار">
+    <div class="tt">
+      <h1>🔧 زيت الرافعة الشوكية</h1>
+      <div class="sub">تطبيق منفرد من نظام <span id="hSys">…</span></div>
+    </div>
+    <button class="icb" id="btnRe" title="تحديث">⟳</button>
+  </header>
+
+  <div class="card gate" id="gate" style="display:none">
+    <div class="gic">🔑</div>
+    <b>سجّل الدخول من التطبيق الرئيسي أولاً</b>
+    <p>هذه الشاشة تقرأ جلسة الخادم نفسه — لا دخول منفرد هنا.
+       افتح التطبيق الرئيسي وسجّل حسابك، ثم ارجع لهذه الشاشة.</p>
+    <a class="btn" href="/">فتح التطبيق الرئيسي</a>
+  </div>
+
+  <div class="card gate" id="noperm" style="display:none">
+    <div class="gic">🔒</div>
+    <b>شاشة الزيت للمدراء فقط</b>
+    <p>حسابك الحالي لا يملك صلاحية شاشة الزيت — راجع مدير النظام.</p>
+  </div>
+
+  <main id="app" style="display:none">
+    <div class="oilcard" id="oilCard">
+      <div class="ol-t" id="olTitle">جارِ التحميل…</div>
+      <div class="ol-big" id="olSince">—</div>
+      <div class="ol-bar"><i id="olBar"></i></div>
+      <div class="ol-x" id="olExtra"></div>
+    </div>
+    <div class="statrow" id="statRow"></div>
+    <div class="card act">
+      <b>📝 تحديث قراءة العداد</b>
+      <div class="row2">
+        <input id="inRead" type="number" inputmode="decimal" step="0.1" min="0" placeholder="القراءة الحالية (ساعة)">
+        <button class="btn" id="btnRead">حفظ</button>
+      </div>
+    </div>
+    <div class="card act">
+      <b>🔧 تسجيل تغيير زيت جديد</b>
+      <p class="hint">يبدأ دورة جديدة من قراءة اليوم ويصفّر العدّ — يُسجَّل في سجل الصيانة.</p>
+      <div class="row2">
+        <input id="inCh" type="number" inputmode="decimal" step="0.1" min="0" placeholder="قراءة العداد الآن">
+        <input id="inNote" maxlength="120" placeholder="ملاحظة (اختياري)">
+      </div>
+      <button class="btn warn" id="btnCh">تسجيل التغيير</button>
+    </div>
+    <div class="card">
+      <b>📈 آخر القراءات</b>
+      <ul class="lst" id="readList"></ul>
+    </div>
+    <div class="card">
+      <b>🛠 سجل الصيانة</b>
+      <ul class="lst" id="logList"></ul>
+    </div>
+    <div class="card inst">📲 لتثبيته تطبيقاً منفرداً: افتح هذه الصفحة في متصفح الهاتف ← قائمة المتصفح ⋮ ← «إضافة إلى الشاشة الرئيسية» — تظهر بأيقونة واسم مستقلين.</div>
+  </main>
+
+  <footer>من نظام <span id="ftName">…</span> — v216</footer>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(function () {
+"use strict";
+var $ = function (s) { return document.querySelector(s); };
+function toast(m, ok) {
+  var t = $("#toast"); if (!t) return;
+  t.textContent = m; t.style.opacity = "1";
+  if (ok === false) t.style.background = "#c03537";
+  setTimeout(function () { t.style.opacity = "0"; }, 2600);
+}
+function show(which) {
+  ["gate", "noperm", "app"].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) el.style.display = (id === which) ? "block" : "none";
+  });
+}
+function fmtAt(s) {
+  if (!s) return "—";
+  try { return new Date(s).toLocaleString("ar", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); }
+  catch (e) { return String(s); }
+}
+function fillReadings(o) {
+  var l = $("#readList"); if (!l) return; l.innerHTML = "";
+  var rs = (o && o.readings) ? o.readings.slice().reverse() : [];
+  if (!rs.length) { l.innerHTML = '<li class="empty">لا قراءات مسجلة بعد</li>'; return; }
+  rs.forEach(function (r) {
+    var li = document.createElement("li");
+    li.innerHTML = "<b>⚡ " + r.reading + " ساعة</b><span>" + fmtAt(r.at) + "</span>";
+    l.appendChild(li);
+  });
+}
+function fillLog(log) {
+  var l = $("#logList"); if (!l) return; l.innerHTML = "";
+  if (!log || !log.length) { l.innerHTML = '<li class="empty">لا تغييرات مسجلة بعد</li>'; return; }
+  log.forEach(function (r) {
+    var li = document.createElement("li");
+    var tx = "🔧 " + r.hours_at_change + " ساعة" + (r.note ? " — " + r.note : "");
+    li.innerHTML = "<b>" + tx + "</b><span>" + fmtAt(r.changed_at)
+      + (r.recorded_by_name ? " — " + r.recorded_by_name : "") + "</span>";
+    l.appendChild(li);
+  });
+}
+function renderErr(msg) {
+  var card = $("#oilCard");
+  card.className = "oilcard err";
+  $("#olTitle").textContent = "⚠️ تعذر القراءة";
+  $("#olSince").textContent = "—";
+  $("#olBar").style.width = "0";
+  $("#olExtra").textContent = msg || "أعد المحاولة بالزر ⟳";
+  $("#statRow").innerHTML = "";
+  fillReadings(null); fillLog(null);
+}
+function render(d) {
+  var o = d && d.oil;
+  if (!o || !o.has_cycle) {
+    $("#olTitle").textContent = "🔧 زيت الرافعة";
+    $("#olSince").textContent = "لا دورة نشطة بعد";
+    $("#olBar").style.width = "0";
+    $("#olExtra").textContent = "سجّل قراءة العداد، وعند تغيير الزيت سجّل التغيير لتبدأ الدورة.";
+    $("#statRow").innerHTML = "";
+    fillReadings(o); fillLog(d && d.log);
+    return;
+  }
+  var lvl = o.since >= o.red ? "bad" : (o.since >= o.limit ? "warn" : "ok");
+  var card = $("#oilCard");
+  card.className = "oilcard " + (lvl === "bad" ? "bad" : (lvl === "warn" ? "warn" : ""));
+  $("#olTitle").textContent = lvl === "bad" ? "🔴 تغيير إجباري فوراً"
+    : (lvl === "warn" ? "🟠 حان وقت التغيير" : "✅ الحالة جيدة");
+  $("#olSince").textContent = o.since + " ساعة منذ آخر تغيير";
+  $("#olBar").style.width = Math.max(0, Math.min(100,
+    Math.round((o.since / (o.red || o.limit || 1)) * 100))) + "%";
+  $("#olExtra").textContent = "الحد الاعتيادي " + o.limit + " ساعة — الحد الأحمر " + o.red + " ساعة"
+    + (o.rate ? " — المعدل ~" + o.rate + " ساعة/أسبوع" : "");
+  $("#statRow").innerHTML =
+    '<div class="stat"><b>' + (o.current != null ? o.current : "—") + '</b><span>القراءة الحالية</span></div>'
+    + '<div class="stat"><b>' + (o.baseline != null ? o.baseline : "—") + '</b><span>خط الأساس</span></div>'
+    + '<div class="stat"><b>' + fmtAt(o.last_change) + '</b><span>آخر تغيير</span></div>';
+  fillReadings(o); fillLog(d.log);
+}
+async function load() {
+  var res, d = null;
+  try { res = await fetch("/api/oil/app", { credentials: "same-origin" }); }
+  catch (e) { toast("لا يوجد اتصال بالخادم", false); return; }
+  try { d = await res.json(); } catch (e) {}
+  if (res.status === 401) { show("gate"); return; }
+  if (res.status === 403) { show("noperm"); return; }
+  if (!res.ok || (d && d.ok === false)) {
+    show("app"); renderErr((d && d.error) || "خطأ غير متوقع — أعد المحاولة بالزر ⟳");
+    return;
+  }
+  show("app"); render(d);
+}
+async function act(path, body, btn, okMsg) {
+  btn.disabled = true;
+  var old = btn.textContent; btn.textContent = "…";
+  try {
+    var res = await fetch(path, { credentials: "same-origin", method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    var d = null; try { d = await res.json(); } catch (e) {}
+    if (res.status === 401) { show("gate"); return; }
+    if (res.status === 403) { show("noperm"); return; }
+    if (!res.ok || (d && d.ok === false)) { toast((d && d.error) || "فشل الحفظ", false); return; }
+    toast(okMsg);
+    $("#inRead").value = ""; $("#inCh").value = ""; $("#inNote").value = "";
+    if (d && d.ok && d.oil) render(d); else load();  /* الحمولة التعافية قد تكون فاشلة رشيقاً */
+  } catch (e) { toast("خطأ شبكة — أعد المحاولة", false); }
+  finally { btn.disabled = false; btn.textContent = old; }
+}
+function numVal(sel) {
+  var v = parseFloat(String($(sel).value || "").replace(",", "."));
+  return (isNaN(v) || v < 0) ? null : v;
+}
+function applyIdentity() {
+  try {
+    var I = window.__OIL_IDENT__; if (!I) return;
+    if (I.sp_accent) {
+      document.documentElement.style.setProperty("--acc", I.sp_accent);
+      var m = document.querySelector('meta[name="theme-color"]');
+      if (m) m.setAttribute("content", I.sp_accent);
+    }
+    var lg = $("#hLogo");
+    if (lg && I.logo_ver != null) { lg.src = "/icon.png?v=" + I.logo_ver; lg.style.display = "block"; }
+    var nm = I.ext_name || "";
+    var hs = $("#hSys"); if (hs && nm) hs.textContent = nm;
+    var ft = $("#ftName"); if (ft && nm) ft.textContent = nm;
+  } catch (e) {}
+}
+document.addEventListener("DOMContentLoaded", function () {
+  applyIdentity();
+  var br = $("#btnRead");
+  if (br) br.addEventListener("click", function () {
+    var v = numVal("#inRead");
+    if (v == null) { toast("أدخل قراءة صحيحة أكبر من أو تساوي صفر", false); return; }
+    act("/api/oil/reading", { current: v }, br, "تم حفظ القراءة ✅");
+  });
+  var bc = $("#btnCh");
+  if (bc) bc.addEventListener("click", function () {
+    var v = numVal("#inCh");
+    if (v == null) { toast("أدخل قراءة صحيحة أكبر من أو تساوي صفر", false); return; }
+    if (!window.confirm("تسجيل تغيير زيت جديد يبدأ دورة جديدة ويصفّر العدّ. متابعة؟")) return;
+    act("/api/oil/change", { reading: v, note: ($("#inNote").value || "").trim() }, bc, "تم تسجيل التغيير ✅");
+  });
+  var bre = $("#btnRe");
+  if (bre) bre.addEventListener("click", load);
+  load();
+  try { if ("serviceWorker" in navigator) navigator.serviceWorker.register("/oil/sw.js"); } catch (e) {}
+});
+})();
+</script>
+</body>
+</html>
+"""
+
+def _oil_identity_inject(body, ident):
+    """حقن هوية تطبيق الزيت قبل </body> — من اللقطة حصراً (نمط v215).
+    فشل القاعدة أو اللقطة لا يمس الصفحة — تُقدَّم بالهوية الافتراضية."""
+    if b"</body>" not in body:
+        return body
+    js = ("window.__OIL_IDENT__="
+          + json.dumps(ident or {}, ensure_ascii=False).replace("</", "<\\/") + ";")
+    return body.replace(b"</body>",
+                        ('<script id="oilIdentity">' + js + "</script>").encode("utf-8")
+                        + b"</body>", 1)
+
+
+def _oil_app_manifest_data():
+    """بيان تطبيق الزيت المنفرد — من لقطة الهوية (الاسم يتبع البطاقة)."""
+    ident = _identity_now()
+    accent = str(ident.get("sp_accent") or "#c99a2e")
+    name = "زيت الرافعة"
+    if ident.get("ext_name"):
+        name = name + " — " + str(ident["ext_name"])
+    manifest = {
+        "name": name,
+        "short_name": "الزيت",
+        "dir": "rtl", "lang": "ar",
+        "start_url": "/oil", "scope": "/oil",
+        "display": "standalone",
+        "background_color": "#f4f1ea",
+        "theme_color": accent,
+        "icons": [{"src": "/icon.png", "sizes": "512x512",
+                   "type": "image/jpeg", "purpose": "any"},
+                  {"src": "/icon.png", "sizes": "512x512",
+                   "type": "image/jpeg", "purpose": "maskable"}],
+    }
+    if os.getenv("STAGING", "").strip() == "1":  # v203: اسم مميز للنسخة التجريبية
+        manifest["name"] += " — تجريبية"
+    return manifest
+
+
+def _pwa_api_oil_app(user):
+    """حمولة تطبيق الزيت المنفرد (v216) = شاشة الزيت + سجل الصيانة.
+    None بلا صلاحية (نمط _pwa_api_oil حرفياً) — وفشل القاعدة رشيق دائماً:
+    دوال الزيت تلتقط أعطال الاستعلام لكن get_connection قد يرفع قبلها،
+    فنلف الكل ونعيد حمولة ok:false برسالة عربية بدل استثناء 500 (درس v203)."""
+    try:
+        base = _pwa_api_oil(user)
+        if base is None:
+            return None
+        try:
+            base["log"] = [{"hours_at_change": float(r.get("hours_at_change") or 0),
+                            "recorded_by_name": str(r.get("recorded_by_name") or ""),
+                            "note": str(r.get("note") or ""),
+                            "changed_at": str(r.get("changed_at") or "")}
+                           for r in (oil_recent_log(10) or [])]
+        except Exception as e:
+            logging.warning("[OILAPP][v216] قراءة سجل الصيانة فشلت رشيقاً: " + str(e)[:120])
+            base["log"] = []
+        return base
+    except Exception as e:
+        logging.warning("[OILAPP][v216] قراءة حالة الزيت فشلت رشيقاً: " + str(e)[:140])
+        return {"ok": False,
+                "error": "تعذر قراءة حالة الزيت من قاعدة البيانات — أعد المحاولة بعد قليل."}
+
+
+async def oil_app_page_handler(request):
+    """v216: صفحة تطبيق الزيت المنفرد — HTML فقط، البيانات عبر الجلسة."""
+    _v216_html = _OIL_APP_HTML.encode("utf-8")
+    try:  # حقن الهوية الحية من اللقطة — فشلها لا يمس الصفحة
+        _v216_html = _oil_identity_inject(_v216_html, await _pwa_run(_identity_get))
+    except Exception as _v216_err:
+        logging.warning("[OILAPP][v216] تخطي حقن الهوية: " + str(_v216_err)[:160])
+    return web.Response(body=_v216_html, content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def oil_app_manifest_handler(request):
+    await _pwa_run(_identity_get)  # تحديث اللقطة ثم البناء منها (نمط المانيفست الرئيسي)
+    return web.json_response(_oil_app_manifest_data(),
+                             dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+async def oil_app_sw_handler(request):
+    return web.Response(text=_OIL_SW_JS, content_type="application/javascript",
+                        charset="utf-8", headers={"Cache-Control": "no-store"})
+
+
+async def pwa_oil_app_handler(request):
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    data = await _pwa_run(_pwa_api_oil_app, user)
+    if data is None:
+        return _pwa_err(403, "شاشة الزيت للمدراء فقط.")
+    return _pwa_jr(data)
+
+
+async def pwa_oil_reading_handler(request):
+    """v216: تحديث قراءة عداد الزيت من التطبيق المنفرد (المدراء)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["oil"]:
+        return _pwa_err(403, "شاشة الزيت للمدراء فقط.")
+    try:
+        body = await request.json()
+    except Exception:
+        return _pwa_err(400, "طلب غير صالح.")
+    try:
+        val = round(float(str(body.get("current", "")).replace(",", ".").strip()), 1)
+    except (TypeError, ValueError):
+        return _pwa_err(400, "القراءة يجب أن تكون رقماً (ساعة العداد).")
+    if val < 0 or val > 999999:
+        return _pwa_err(400, "القراءة خارج النطاق المسموح (0 – 999999).")
+    who = str(user.get("first_name") or user.get("web_username") or "الإدارة")
+    try:
+        await _pwa_run(oil_record_reading, who, val)
+    except Exception as e:
+        logging.warning("[OILAPP][v216] حفظ القراءة فشل: " + str(e)[:140])
+        return _pwa_err(503, "تعذر الوصول إلى قاعدة البيانات — أعد المحاولة.")
+    await _pwa_run(_audit_log, "oil_app_reading", user,
+                   details="تطبيق الزيت — قراءة عداد جديدة: " + str(val),
+                   ip=request.remote or "؟")
+    data = await _pwa_run(_pwa_api_oil_app, user)
+    return _pwa_jr(data or {"ok": True})
+
+
+async def pwa_oil_change_handler(request):
+    """v216: تسجيل تغيير زيت جديد من التطبيق المنفرد (المدراء)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["oil"]:
+        return _pwa_err(403, "شاشة الزيت للمدراء فقط.")
+    try:
+        body = await request.json()
+    except Exception:
+        return _pwa_err(400, "طلب غير صالح.")
+    try:
+        val = round(float(str(body.get("reading", "")).replace(",", ".").strip()), 1)
+    except (TypeError, ValueError):
+        return _pwa_err(400, "القراءة يجب أن تكون رقماً (ساعة العداد).")
+    if val < 0 or val > 999999:
+        return _pwa_err(400, "القراءة خارج النطاق المسموح (0 – 999999).")
+    note = str(body.get("note") or "").strip()[:200]
+    who = str(user.get("first_name") or user.get("web_username") or "الإدارة")
+    try:
+        await _pwa_run(oil_record_change, who, val, note)
+    except Exception as e:
+        logging.warning("[OILAPP][v216] تسجيل التغيير فشل: " + str(e)[:140])
+        return _pwa_err(503, "تعذر الوصول إلى قاعدة البيانات — أعد المحاولة.")
+    await _pwa_run(_audit_log, "oil_app_change", user,
+                   details="تطبيق الزيت — تغيير زيت جديد عند " + str(val) + " ساعة",
+                   ip=request.remote or "؟")
+    data = await _pwa_run(_pwa_api_oil_app, user)
+    return _pwa_jr(data or {"ok": True})
+
 async def pwa_manifest_handler(request):
     await _pwa_run(_identity_get)  # v215: لقطة الهوية حية عند كل قراءة مانيفست
     manifest = {
@@ -38408,6 +38895,13 @@ def register_pwa_routes(app):
     app.router.add_get("/api/admin/identity", pwa_admin_identity_get_handler)
     app.router.add_post("/api/admin/identity", pwa_admin_identity_set_handler)
     app.router.add_post("/api/admin/identity/logo", pwa_admin_identity_logo_handler)
+    # ── v216 (ختم 93): تطبيق الزيت المنفرد — صفحة + مانيفست + عامل خدمة + API ──
+    app.router.add_get("/oil", oil_app_page_handler)
+    app.router.add_get("/oil/manifest.webmanifest", oil_app_manifest_handler)
+    app.router.add_get("/oil/sw.js", oil_app_sw_handler)
+    app.router.add_get("/api/oil/app", pwa_oil_app_handler)
+    app.router.add_post("/api/oil/reading", pwa_oil_reading_handler)
+    app.router.add_post("/api/oil/change", pwa_oil_change_handler)
 
     # ── v115: مصانع السلع — قائمة معالج الإضافة القابلة للإضافة من طرف المدير ──
     app.router.add_get("/api/factories", pwa_factories_list_handler)
