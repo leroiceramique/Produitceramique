@@ -29259,14 +29259,701 @@ async def pwa_page_handler(request):
     if request.path == "/sw.js":
         return web.Response(text=_PWA_SW_JS.replace("__PWA_VER__", PWA_VERSION), content_type="application/javascript",
                             charset="utf-8", headers={"Cache-Control": "no-store"})
-    return web.Response(body=_pwa_read_html(), content_type="text/html", charset="utf-8",
+    _v215_html = _pwa_read_html()
+    try:  # v215: حقن بطاقة الهوية الحية — من اللقطة، وفشلها لا يمس الصفحة
+        _v215_html = _identity_inject(_v215_html, await _pwa_run(_identity_get))
+    except Exception as _v215_err:
+        logging.warning("[IDENTITY][v215] تخطي حقن الهوية: " + str(_v215_err)[:160])
+    return web.Response(body=_v215_html, content_type="text/html", charset="utf-8",
                         headers={"Cache-Control": "no-store"})
 
 
+
+
+# ═══════════════════════════════════════════════════════════
+# ── v215 (ختم 92): بطاقة الهوية الموحدة + لوحة تحكم المالك ──
+# الفكرة: كل ما يختلف بين تطبيق وآخر (الأسماء، رسالة الترحيب، الشعار،
+# الألوان) يصبح بيانات في صف واحد (app_settings → app_identity) تقرأه
+# اللوحة والواجهة من نفس المصدر — «الهوية بيانات والكود لا يُمس».
+# مبادئ صارمة موروثة من دروس v203/v210/v214:
+#   • بلا أي تغيير بصري حتى يعدّل المالك البطاقة: الافتراضيات = الهوية
+#     الحالية حرفياً (ألوان النبض نفسها وورق LE ROI نفسه).
+#   • لا NoneType: كل قارئة تعيد بطاقة كاملة مدموجة مع الافتراضيات —
+#     فشل القاعدة يعيد آخر لقطة أو الافتراضيات ولا يرفع أبداً.
+#   • القاعدة تُقرأ في الـ executor فقط (TTL 15 ث) وتُخزَّن لقطة؛ مسار
+#     التقديم يحقن من اللقطة حصراً — لا انتظار قاعدة على حلقة الأحداث.
+#   • الحقن عند التقديم يعالج أي نسخة pwa.html على القرص (القرص لا يُمس).
+#   • اللوحة /admin للمدير الرئيسي وحده + تدقيق كامل في audit_log.
+#   • المرحلة القادمة (multi-tenant): كل عميل = بطاقة في جدول هوية
+#     مستقل + توكن خاص — هذه النواة مصممة لتفصل حينها بلا إعادة كتابة.
+# ═══════════════════════════════════════════════════════════
+
+_IDENTITY_KEY = "app_identity"
+
+# الافتراضيات = هوية LE ROI الحالية حرفياً — النشر بلا تغيير بصرية
+_IDENTITY_DEFAULTS = {
+    "ext_name": "مخزون السيراميك",        # الاسم الخارجي (مانيفست/شاشة الهاتف)
+    "int_name": "مخزون السيراميك",        # الاسم الداخلي (سبلاش/عنوان المتصفح)
+    "short_name": "المخزون",              # الاسم المختصر تحت الأيقونة
+    "wm_line": "LE ROI · DE LA CÉRAMIQUE",  # سطر العلامة في شاشة الدخول
+    "welcome_msg": "",                    # رسالة الترحيب (فارغة = بلا سطر جديد)
+    "ok": "#2fa36b",                      # أخضر التوريد (نبض المخزون)
+    "bad": "#e05d4b",                     # أحمر البيع (نبض المخزون)
+    "sp_bg": "#f4f1ea",                   # خلفية سبلاش الإقلاع (ورق LE ROI)
+    "sp_card": "#fffdf8",                 # بطاقة السبلاش
+    "sp_cardline": "#eadfc8",             # إطار البطاقة
+    "sp_ink": "#231a08",                  # حبر العنوان
+    "sp_msg": "#8a7a5c",                  # حبر الرسائل
+    "sp_accent": "#c99a2e",               # الذهبي (الدوّار وزر إعادة المحاولة)
+    "logo_ver": 0,                        # طابع الشعار لكاسح الكاش
+    "updated_at": "",                     # آخر حفظ (نص جاهز للعرض)
+}
+
+_IDENTITY_TEXT_LIMITS = {"ext_name": 48, "int_name": 48, "short_name": 16,
+                         "wm_line": 40, "welcome_msg": 180}
+_IDENTITY_HEX_FIELDS = ("ok", "bad", "sp_bg", "sp_card", "sp_cardline",
+                        "sp_ink", "sp_msg", "sp_accent")
+_IDENTITY_FIELDS = tuple(_IDENTITY_TEXT_LIMITS) + _IDENTITY_HEX_FIELDS
+
+_IDENTITY_SNAPSHOT = dict(_IDENTITY_DEFAULTS)   # اللقطة الحية (لا None أبداً)
+_IDENTITY_LOCK = threading.Lock()
+_IDENTITY_CACHE_T = 0.0
+_IDENTITY_TTL = 15.0
+
+_IDENTITY_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _identity_now():
+    """بطاقة كاملة مدموجة مع الافتراضيات — تعيد dict دائماً، لا None أبداً
+    (الدرس المكتمل: أي قارئة قد تعيد None تتحول لاحقاً إلى خطأ NoneType)."""
+    with _IDENTITY_LOCK:
+        snap = dict(_IDENTITY_SNAPSHOT)
+    for k, v in _IDENTITY_DEFAULTS.items():
+        if snap.get(k) is None:
+            snap[k] = v
+    return snap
+
+
+def _identity_get():
+    """يحدّث اللقطة من القاعدة (TTL) ويعيد بطاقة كاملة دائماً.
+    يُستدعى داخل executor (_pwa_run) فقط — لا قاعدة في مسار التقديم."""
+    global _IDENTITY_CACHE_T
+    with _IDENTITY_LOCK:
+        if _IDENTITY_CACHE_T and (time.time() - _IDENTITY_CACHE_T) < _IDENTITY_TTL:
+            return dict(_IDENTITY_SNAPSHOT)
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM app_settings WHERE key = %s", (_IDENTITY_KEY,))
+            row = cur.fetchone()
+            raw = row[0] if row and row[0] else None
+        release_connection(conn)
+        conn = None
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                with _IDENTITY_LOCK:
+                    _IDENTITY_SNAPSHOT.update(data)
+        _IDENTITY_CACHE_T = time.time()
+    except Exception as e:
+        logging.warning("[IDENTITY][v215] قراءة البطاقة من القاعدة فشلت — تبقى اللقطة: "
+                        + str(e)[:160])
+        _IDENTITY_CACHE_T = time.time()   # لا نطارق القاعدة في كل طلب عند عطلها
+        if conn:
+            try:
+                release_connection(conn)
+            except Exception:
+                pass
+    return _identity_now()
+
+
+def _identity_save(patch, actor="لوحة المالك"):
+    """حفظ مصفّى ومتحقق منه للبطاقة. يعيد (بطاقة، None) أو (None، رسالة).
+    القيم المجهولة تُرفض — وهذا المسار لا يلمس أي جدول آخر."""
+    global _IDENTITY_CACHE_T
+    if not isinstance(patch, dict):
+        return None, "حمولة غير صالحة."
+    cur_data = _identity_now()
+    for k, v in patch.items():
+        if k not in _IDENTITY_FIELDS:
+            return None, "حقل غير معروف: " + str(k)
+        if k in _IDENTITY_HEX_FIELDS:
+            if not isinstance(v, str) or not _IDENTITY_HEX_RE.match(v):
+                return None, "لون غير صالح: " + str(k)
+            cur_data[k] = v.lower()
+        else:
+            if not isinstance(v, str):
+                return None, "قيمة نصية مطلوبة: " + str(k)
+            v = v.strip()
+            if len(v) > _IDENTITY_TEXT_LIMITS[k]:
+                return None, k + " أطول من الحد (" + str(_IDENTITY_TEXT_LIMITS[k]) + ")"
+            cur_data[k] = v
+    cur_data["updated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    payload = json.dumps(cur_data, ensure_ascii=False)
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (_IDENTITY_KEY, payload))
+        conn.commit()
+        release_connection(conn)
+        conn = None
+    except Exception as e:
+        if conn:
+            try:
+                release_connection(conn)
+            except Exception:
+                pass
+        logging.warning("[IDENTITY][v215] حفظ البطاقة فشل: " + str(e)[:160])
+        return None, "تعذر الوصول إلى قاعدة البيانات — أعد المحاولة."
+    with _IDENTITY_LOCK:
+        _IDENTITY_SNAPSHOT.update(cur_data)
+        _IDENTITY_CACHE_T = time.time()
+    try:  # كسر كاش pwa.html — احتياطاً؛ الحقن الحي يقرأ اللقطة مباشرة أصلاً
+        _pwa_html_cache["mtime"] = 0.0
+    except Exception:
+        pass
+    logging.info("[IDENTITY][v215] حفظ البطاقة بواسطة " + str(actor)[:40])
+    return dict(cur_data), None
+
+
+def _identity_inject(body, ident):
+    """حقن سكربت الهوية قبل </body> — من اللقطة حصراً (بلا قاعدة هنا).
+    يعمل على أي نسخة pwa.html على القرص (درس v214: القرص لا يُمس أبداً)."""
+    if b"</body>" not in body:
+        return body
+    js = _IDENTITY_APPLY_JS.replace("__IDENTITY_JSON__",
+                                    json.dumps(ident, ensure_ascii=False).replace("</", "<\\/"))
+    return body.replace(b"</body>",
+                        ('<script id="v215identity">' + js + "</script>").encode("utf-8")
+                        + b"</body>", 1)
+
+
+def _identity_logo_store(raw):
+    """حفظ الشعار في app_assets (نفس مفتاح v88) + ترقيم logo_ver.
+    يعيد (logo_ver، None) أو (None، رسالة خطأ)."""
+    global _THEME_LOGO_BYTES
+    conn = None
+    try:
+        conn = get_connection()
+        _theme_logo_ensure_table(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO app_assets (key, data) VALUES (%s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, "
+                "updated_at = NOW()",
+                ("brand_logo", psycopg2.Binary(raw)))
+        conn.commit()
+        release_connection(conn)
+        conn = None
+    except Exception as e:
+        if conn:
+            try:
+                release_connection(conn)
+            except Exception:
+                pass
+        logging.warning("[IDENTITY][v215] حفظ الشعار فشل: " + str(e)[:160])
+        return None, "تعذر حفظ الشعار في قاعدة البيانات."
+    _THEME_LOGO_BYTES = raw          # كاش الذاكرة يخدم الجلب القادم فوراً
+    saved, err = _identity_save({"logo_ver": int(_identity_now()["logo_ver"] or 0) + 1})
+    if err:
+        return None, err
+    return saved["logo_ver"], None
+
+
+def _pwa_identity_admin_gate(user):
+    """v215: بوابة بطاقة الهوية — المدير الرئيسي وحده (فحص في الخادم دائماً)."""
+    return bool(user) and user.get("role") == ROLE_ADMIN
+
+
+_PWA_ADMIN_403_HTML = (
+    "<!doctype html><html dir=\"rtl\" lang=\"ar\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"></head>"
+    "<body style=\"font-family:sans-serif;text-align:center;padding:40px;background:#f4f1ea\">"
+    "<h2 style=\"color:#231a08\">🔒 لوحة بطاقة الهوية للمدير الرئيسي وحده</h2>"
+    "<p style=\"color:#8a7a5c\">افتح هذا الرابط من حساب المالك داخل التطبيق "
+    "(أو من جهاز سجّل الدخول بحساب المالك).</p></body></html>")
+
+_PWA_ADMIN_HTML = r'''<!doctype html>
+<html dir="rtl" lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>بطاقة الهوية — لوحة المالك</title>
+<style>
+:root{--brand:#5865f2;--ink:#1c1f26;--mut:#6d7280;--bg:#eef0f4;--card:#fff;--line:#e3e6ec;--rad:14px;--sh:0 8px 28px rgba(20,24,40,.09)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 system-ui,"Segoe UI",Tahoma,Arial,sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:14px clamp(10px,3vw,22px) 70px}
+header.top{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:6px 0 16px}
+header.top h1{font-size:clamp(18px,4.5vw,25px);margin:0;flex:1;min-width:200px}
+.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:12.5px;color:var(--mut)}
+.chip b{color:var(--ink)}
+.grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(280px,.9fr);gap:16px;align-items:start}
+@media(max-width:760px){.grid{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);padding:16px;box-shadow:var(--sh);margin-bottom:16px}
+.card h3{margin:0 0 4px;font-size:16px}
+.card p.sub{margin:0 0 14px;font-size:12.5px;color:var(--mut)}
+.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.fld label{display:block;font-size:12.5px;font-weight:800;margin-bottom:5px}
+.fld .hint{font-size:11px;color:var(--mut);margin-top:4px}
+.fld input[type=text],.fld textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;font-size:14px;background:#fbfcfe;color:var(--ink)}
+.fld input:focus,.fld textarea:focus{outline:0;border-color:var(--brand)}
+textarea{resize:vertical}
+.badge{display:inline-block;font-size:10.5px;font-weight:800;border-radius:6px;padding:2px 7px;vertical-align:2px;margin-inline-start:6px}
+.b-now{background:#e2f5ea;color:#186a3e}.b-apk{background:#fff1e0;color:#8a4d0b}
+.cw{display:flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:7px 10px;margin-bottom:8px}
+.cw span{font-size:12px;flex:1}
+.cw input[type=color]{width:36px;height:30px;border:0;background:none;padding:0;cursor:pointer}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;border-radius:11px;padding:10px 18px;font:inherit;font-weight:800;font-size:13.5px;cursor:pointer}
+.btn.ok{background:#2fa36b;color:#fff}
+.btn.gho{background:var(--bg);border:1px solid var(--line);color:var(--ink)}
+.btn:disabled{opacity:.5;cursor:default}
+.savebar{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin-top:16px;padding-top:14px;border-top:1px dashed var(--line)}
+.savebar .last{font-size:12px;color:var(--mut)}
+.logoRow{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.logoRow img{width:56px;height:56px;border-radius:14px;object-fit:contain;background:#f4f1ea;border:1px solid var(--line)}
+.phoneWrap{position:sticky;top:12px}
+@media(max-width:760px){.phoneWrap{position:static}}
+.scr{width:min(280px,86vw);margin:0 auto;background:#10141b;border-radius:30px;padding:9px;box-shadow:0 14px 36px rgba(10,14,25,.3)}
+.scrIn{position:relative;height:470px;border-radius:22px;overflow:hidden}
+@media(max-width:600px){.scrIn{height:430px}}
+.sp{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#f4f1ea}
+.spCard{display:flex;flex-direction:column;align-items:center;gap:12px;padding:26px 32px;border-radius:20px;background:#fffdf8;border:1px solid #eadfc8;box-shadow:0 12px 36px rgba(60,45,10,.14);max-width:84vw;text-align:center}
+.spCard img{width:56px;height:56px;border-radius:14px;object-fit:contain}
+.spT{font-size:15px;font-weight:900;color:#231a08}
+.spW{font-size:12px;font-weight:800;color:#8a7a5c;letter-spacing:.5px}
+.spMsg{font-size:12.5px;font-weight:700;color:#8a7a5c;line-height:1.7}
+.spSpin{width:24px;height:24px;border-radius:50%;border:3px solid rgba(160,130,60,.25);border-top-color:#c99a2e;animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.pu{position:absolute;inset:0;display:none;flex-direction:column;padding:14px 12px;gap:9px;background:#f6f7f9}
+.pu.on{display:flex}
+.pu h4{margin:0;font-size:14.5px}
+.puSvg{background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 6px 2px}
+.puLeg{display:flex;gap:14px;justify-content:center;font-size:11px;color:var(--mut)}
+.puLeg i{width:9px;height:9px;border-radius:3px;display:inline-block;margin-inline-end:4px;vertical-align:-1px}
+.seg{display:flex;background:#eceef2;border-radius:9px;padding:3px;margin-inline-start:auto}
+.seg button{border:0;background:transparent;font:inherit;font-size:11px;padding:3px 10px;border-radius:7px;cursor:pointer;color:var(--mut)}
+.seg button.on{color:#fff;font-weight:800}
+.barRow{background:#fff;border:1px solid var(--line);border-radius:11px;padding:8px 10px;font-size:11.5px}
+.barRow .v93bar{height:5px;background:#eceef2;border-radius:3px;margin-top:5px;overflow:hidden}
+.barRow .v93bar i{display:block;height:100%;border-radius:3px;transition:width .4s ease}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%) translateY(20px);background:#1c1f26;color:#fff;border-radius:999px;padding:10px 20px;font-size:13px;opacity:0;transition:.3s;z-index:99;max-width:88vw;text-align:center}
+#toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+.err{background:#fdecec;border:1px solid #f0b4b4;color:#8c2525;border-radius:12px;padding:10px 14px;font-size:13px;margin-bottom:12px;display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1>🪪 بطاقة الهوية — لوحة المالك</h1>
+    <span class="chip">آخر تحديث: <b id="upd">—</b></span>
+    <span class="chip">حفظ = فوري داخل التطبيق</span>
+  </header>
+  <div class="err" id="errBox"></div>
+
+  <div class="grid">
+    <div>
+      <section class="card">
+        <h3>الأسماء والنصوص</h3>
+        <p class="sub">كل ما يختلف بين تطبيق وآخر — بيع التطبيق لشركة أخرى = تعديل هذه الحقول فقط.</p>
+        <div class="fgrid">
+          <div class="fld"><label>الاسم الخارجي <span class="badge b-apk">شاشة الهاتف/APK</span></label>
+            <input type="text" id="f_ext" maxlength="48"><div class="hint">اسم التطبيق المثبت — يتطلب حزمة APK جديدة لتطبيق الهاتف الأصلي.</div></div>
+          <div class="fld"><label>الاسم الداخلي <span class="badge b-now">فوري</span></label>
+            <input type="text" id="f_int" maxlength="48"><div class="hint">عنوان سبلاش الترحيب وعنوان المتصفح — فوري بعد الحفظ.</div></div>
+          <div class="fld"><label>الاسم المختصر <span class="badge b-apk">شاشة الهاتف/APK</span></label>
+            <input type="text" id="f_short" maxlength="16"><div class="hint">تحت الأيقونة على شاشة الهاتف.</div></div>
+          <div class="fld"><label>سطر العلامة (شاشة الدخول) <span class="badge b-now">فوري</span></label>
+            <input type="text" id="f_wm" maxlength="40"><div class="hint">مثل LE ROI · DE LA CÉRAMIQUE — اتركه كما هو إن لم ترغب بالتغيير.</div></div>
+        </div>
+        <div class="fld" style="margin-top:12px">
+          <label>رسالة صفحة الترحيب <span class="badge b-now">فوري</span> <span id="wcnt" style="color:var(--mut);font-weight:400"></span></label>
+          <textarea id="f_welcome" rows="3" maxlength="180" placeholder="نص ترحيبي يظهر في بطاقة الإقلاع قبل الدخول — اتركه فارغاً لإخفائه"></textarea>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>الألوان</h3>
+        <p class="sub">ألوان النبض تُطبَّق فوراً على كل الأجهزة عند الحفظ؛ ألوان السبلاش تظهر عند كل إقلاع.</p>
+        <div class="fgrid">
+          <div>
+            <div class="cw"><input type="color" id="c_bad"><span>عمليات البيع (أحمر النبض)</span></div>
+            <div class="cw"><input type="color" id="c_ok"><span>عمليات التوريد (أخضر النبض)</span></div>
+          </div>
+          <div>
+            <div class="cw"><input type="color" id="c_bg"><span>خلفية السبلاش</span></div>
+            <div class="cw"><input type="color" id="c_card"><span>بطاقة السبلاش</span></div>
+            <div class="cw"><input type="color" id="c_cline"><span>إطار البطاقة</span></div>
+          </div>
+          <div>
+            <div class="cw"><input type="color" id="c_ink"><span>حبر العنوان</span></div>
+            <div class="cw"><input type="color" id="c_msg"><span>حبر الرسائل</span></div>
+            <div class="cw"><input type="color" id="c_accent"><span>الذهبي (الدوّار والزر)</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>الشعار الموحّد</h3>
+        <p class="sub">يخدم كل مكان تظهر فيه الأيقونة: /icon.png، السبلاش، شاشة الدخول، والمانيفست.</p>
+        <div class="logoRow">
+          <img id="logoPrev" src="/icon.png?v=0" alt="الشعار">
+          <div style="flex:1;min-width:180px">
+            <input type="file" id="logoFile" accept="image/png,image/jpeg" style="font-size:12.5px">
+            <div class="hint" style="margin-top:6px">PNG أو JPG — مربّع الشكل أفضل — حتى 300KB. يتحدث فوراً على كل الأجهزة (بلا كاش).</div>
+          </div>
+          <button class="btn gho" id="btnLogo">⬆️ رفع الشعار</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>الحفظ</h3>
+        <p class="sub">الحفظ يكتب البطاقة في قاعدة البيانات ويصل لكل المستخدمين فوراً (داخل التطبيق).</p>
+        <div class="savebar">
+          <button class="btn ok" id="btnSave">💾 حفظ البطاقة</button>
+          <button class="btn gho" id="btnReset">إرجاع القيم</button>
+          <span class="last" id="lastSave">آخر حفظ: —</span>
+        </div>
+      </section>
+    </div>
+
+    <div class="phoneWrap">
+      <div style="display:flex;gap:8px;justify-content:center;margin-bottom:8px">
+        <button class="btn gho" id="swSplash" style="padding:7px 14px">👋 الترحيب</button>
+        <button class="btn gho" id="swPulse" style="padding:7px 14px">📊 النبض</button>
+      </div>
+      <div class="scr"><div class="scrIn">
+        <div class="sp" id="pvSplash">
+          <div class="spCard">
+            <img id="pvLogo" src="/icon.png?v=0" alt="">
+            <div class="spT" id="pvInt">مخزون السيراميك</div>
+            <div class="spW" id="pvWm">LE ROI · DE LA CÉRAMIQUE</div>
+            <div class="spSpin" id="pvSpin"></div>
+            <div class="spMsg" id="pvMsg">جاري استعادة جلستك…</div>
+            <div class="spMsg" id="pvWelcome" style="display:none"></div>
+          </div>
+        </div>
+        <div class="pu" id="pvPulse">
+          <div style="display:flex;align-items:center"><h4>📊 نبض المخزون</h4>
+            <div class="seg" id="pvSeg"><button class="on" data-p="w">أسبوعي</button><button data-p="m">شهري</button></div></div>
+          <div class="puSvg" id="pvChart"></div>
+          <div class="puLeg"><span><i id="pvLgBad"></i>بيع</span><span><i id="pvLgOk"></i>توريد</span></div>
+          <div class="barRow">🏺 بورسلين أرضيات 60×60<div class="v93bar"><i id="pvBar" style="width:62%"></i></div></div>
+          <div class="barRow">🧱 سيراميك حوائط 30×60<div class="v93bar"><i id="pvBar2" style="width:38%"></i></div></div>
+          <div style="text-align:center;color:var(--mut);font-size:10.5px;margin-top:auto">بيانات تجريبية للمعاينة — الألوان تتبع البطاقة</div>
+        </div>
+      </div></div>
+      <div style="text-align:center;font-size:11.5px;color:var(--mut);margin-top:8px">معاينة حية — تتبع الحقول لحظياً قبل الحفظ</div>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+"use strict";
+/* v215: لوحة بطاقة الهوية — تستهلك /api/admin/identity (جلسة المدير الرئيسي نفسها) */
+var DEFAULTS = __IDENTITY__;
+var I = {};
+var SAVING = false;
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]; }); }
+function toast(t){ var e = $("toast"); e.textContent = t; e.classList.add("on"); clearTimeout(e._h); e._h = setTimeout(function(){ e.classList.remove("on"); }, 2800); }
+function showErr(m){ var e = $("errBox"); if (m) { e.textContent = m; e.style.display = "block"; } else { e.style.display = "none"; } }
+function lighten(hex, amt){
+  var n = parseInt(hex.slice(1), 16);
+  if (isNaN(n)) return hex;
+  var r = Math.min(255, ((n >> 16) & 255) + amt), g = Math.min(255, ((n >> 8) & 255) + amt), b = Math.min(255, (n & 255) + amt);
+  return "#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1);
+}
+var FIELDS = ["ext_name","int_name","short_name","wm_line","welcome_msg"];
+var COLORS = [["ok","c_ok"],["bad","c_bad"],["sp_bg","c_bg"],["sp_card","c_card"],["sp_cardline","c_cline"],["sp_ink","c_ink"],["sp_msg","c_msg"],["sp_accent","c_accent"]];
+function fillForm(){
+  $("f_ext").value = I.ext_name || ""; $("f_int").value = I.int_name || "";
+  $("f_short").value = I.short_name || ""; $("f_wm").value = I.wm_line || "";
+  $("f_welcome").value = I.welcome_msg || ""; wc();
+  COLORS.forEach(function(p){ $(p[1]).value = I[p[0]] || "#000000"; });
+  $("upd").textContent = I.updated_at || "—";
+  $("lastSave").textContent = "آخر حفظ: " + (I.updated_at || "—");
+  $("logoPrev").src = "/icon.png?v=" + (I.logo_ver || 0);
+  $("pvLogo").src = "/icon.png?v=" + (I.logo_ver || 0);
+  renderPreview();
+}
+function wc(){ $("wcnt").textContent = "(" + ($("f_welcome").value || "").length + "/180)"; }
+var CH = { w: { l: ["أحد","إثنين","ثلاثاء","أربعاء","خميس","جمعة","سبت"], s: [2,5,0,8,3,6,4], a: [12,6,9,4,15,7,10] },
+           m: { l: ["١","٥","١٠","١٥","٢٠","٢٥","٣٠"], s: [18,22,15,26,20,30,24], a: [60,45,70,55,80,65,72] } };
+var period = "w";
+function chartSvg(){
+  var d = CH[period], n = d.l.length, W = 300, H = 112, slot = W / n, bw = Math.min(13, slot * 0.26), mx = 1, i, s = "";
+  for (i = 0; i < n; i++) mx = Math.max(mx, d.s[i], d.a[i]);
+  s += '<line x1="0" y1="100" x2="' + W + '" y2="100" stroke="#e3e6ec" stroke-width="1"/>';
+  for (i = 0; i < n; i++) {
+    var cx = i * slot, hs = Math.round(d.s[i] / mx * 84), ha = Math.round(d.a[i] / mx * 84);
+    if (hs > 0) s += '<rect x="' + (cx + slot * 0.16).toFixed(1) + '" y="' + (100 - hs) + '" width="' + bw + '" height="' + hs + '" rx="2" fill="' + I.bad + '"/>';
+    if (ha > 0) s += '<rect x="' + (cx + slot * 0.52).toFixed(1) + '" y="' + (100 - ha) + '" width="' + bw + '" height="' + ha + '" rx="2" fill="' + I.ok + '"/>';
+    s += '<text x="' + (cx + slot / 2).toFixed(1) + '" y="111" font-size="8" fill="#6d7280" text-anchor="middle">' + d.l[i] + '</text>';
+  }
+  return '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block">' + s + "</svg>";
+}
+function renderPreview(){
+  $("pvInt").textContent = I.int_name || "";
+  $("pvWm").textContent = I.wm_line || "";
+  $("pvWm").style.display = I.wm_line ? "" : "none";
+  var w = $("pvWelcome");
+  if (I.welcome_msg) { w.textContent = I.welcome_msg; w.style.display = ""; } else { w.style.display = "none"; }
+  $("pvSplash").style.background = I.sp_bg;
+  var c = $("pvSplash").querySelector(".spCard");
+  c.style.background = I.sp_card; c.style.borderColor = I.sp_cardline;
+  $("pvInt").style.color = I.sp_ink; $("pvWm").style.color = I.sp_msg; $("pvMsg").style.color = I.sp_msg;
+  $("pvSpin").style.borderTopColor = I.sp_accent;
+  $("pvChart").innerHTML = chartSvg();
+  $("pvLgBad").style.background = I.bad; $("pvLgOk").style.background = I.ok;
+  var g = "linear-gradient(90deg," + I.bad + "," + lighten(I.bad, 40) + ")";
+  $("pvBar").style.background = g; $("pvBar2").style.background = g;
+}
+function bind(){
+  $("f_ext").addEventListener("input", function(){ I.ext_name = this.value; renderPreview(); });
+  $("f_int").addEventListener("input", function(){ I.int_name = this.value; renderPreview(); });
+  $("f_short").addEventListener("input", function(){ I.short_name = this.value; });
+  $("f_wm").addEventListener("input", function(){ I.wm_line = this.value; renderPreview(); });
+  $("f_welcome").addEventListener("input", function(){ I.welcome_msg = this.value; wc(); renderPreview(); });
+  COLORS.forEach(function(p){
+    $(p[1]).addEventListener("input", function(){ I[p[0]] = this.value; renderPreview(); });
+  });
+  $("swSplash").addEventListener("click", function(){ $("pvSplash").style.display = "flex"; $("pvPulse").classList.remove("on"); });
+  $("swPulse").addEventListener("click", function(){ $("pvSplash").style.display = "none"; $("pvPulse").classList.add("on"); });
+  $("pvSeg").addEventListener("click", function(e){
+    var b = e.target.closest("button"); if (!b) return;
+    period = b.dataset.p;
+    Array.prototype.forEach.call($("pvSeg").children, function(x){ x.classList.toggle("on", x === b); });
+    renderPreview();
+  });
+  $("btnReset").addEventListener("click", function(){ I = JSON.parse(JSON.stringify(SAVED)); fillForm(); toast("أُرجعت القيم كما هي على الخادم"); });
+  $("btnLogo").addEventListener("click", uploadLogo);
+  $("btnSave").addEventListener("click", save);
+}
+var SAVED = null;
+function payload(){
+  var p = {};
+  FIELDS.forEach(function(k){ p[k] = I[k] || ""; });
+  COLORS.forEach(function(c){ p[c[0]] = I[c[0]]; });
+  return p;
+}
+async function save(){
+  if (SAVING) return;
+  SAVING = true; $("btnSave").disabled = true; showErr("");
+  try {
+    const r = await fetch("/api/admin/identity", { method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload()) });
+    const d = await r.json().catch(function(){ return null; });
+    if (r.status === 200 && d && d.ok) {
+      SAVED = JSON.parse(JSON.stringify(d.identity));
+      I = JSON.parse(JSON.stringify(d.identity));
+      fillForm();
+      toast("✅ تم الحفظ — البطاقة حية على كل الأجهزة");
+    } else if (r.status === 403) {
+      showErr("هذه اللوحة للمدير الرئيسي وحده — افتحها من حساب المالك داخل التطبيق.");
+    } else {
+      showErr((d && d.error) || "تعذر الحفظ — أعد المحاولة.");
+    }
+  } catch (e) { showErr("انقطع الاتصال بالخادم — أعد المحاولة."); }
+  SAVING = false; $("btnSave").disabled = false;
+}
+async function uploadLogo(){
+  var f = $("logoFile").files[0];
+  if (!f) { toast("اختر ملف الشعار أولًا"); return; }
+  if (f.size > 300 * 1024) { showErr("الشعار أكبر من 300KB — صغّر الصورة ثم أعد المحاولة."); return; }
+  $("btnLogo").disabled = true; showErr("");
+  try {
+    var fd = new FormData(); fd.append("file", f);
+    const r = await fetch("/api/admin/identity/logo", { method: "POST", credentials: "same-origin", body: fd });
+    const d = await r.json().catch(function(){ return null; });
+    if (r.status === 200 && d && d.ok) {
+      I.logo_ver = d.logo_ver; SAVED && (SAVED.logo_ver = d.logo_ver);
+      $("logoPrev").src = "/icon.png?v=" + d.logo_ver; $("pvLogo").src = "/icon.png?v=" + d.logo_ver;
+      toast("✅ الشعار تحدّث على كل الأجهزة");
+    } else if (r.status === 403) { showErr("هذه اللوحة للمدير الرئيسي وحده."); }
+    else { showErr((d && d.error) || "تعذر رفع الشعار."); }
+  } catch (e) { showErr("انقطع الاتصال بالخادم — أعد المحاولة."); }
+  $("btnLogo").disabled = false;
+}
+async function boot(){
+  I = JSON.parse(JSON.stringify(DEFAULTS));
+  SAVED = JSON.parse(JSON.stringify(DEFAULTS));
+  fillForm(); bind();
+  try {
+    const r = await fetch("/api/admin/identity", { credentials: "same-origin" });
+    const d = await r.json().catch(function(){ return null; });
+    if (r.status === 200 && d && d.ok) { SAVED = d.identity; I = JSON.parse(JSON.stringify(d.identity)); fillForm(); }
+    else if (r.status === 403) { showErr("هذه اللوحة للمدير الرئيسي وحده — افتحها من حساب المالك."); }
+  } catch (e) { /* القيم الابتدائية معروضة */ }
+}
+boot();
+</script>
+</body>
+</html>
+'''
+
+
+async def pwa_admin_panel_handler(request):
+    """لوحة المالك /admin — تُقدَّم بجلسة المدير الرئيسي فقط (فحص الخادم)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_identity_admin_gate(user):
+        return web.Response(status=403, text=_PWA_ADMIN_403_HTML,
+                            content_type="text/html", charset="utf-8")
+    await _pwa_run(_identity_get)
+    ident_json = json.dumps(_identity_now(), ensure_ascii=False).replace("</", "<\\/")
+    return web.Response(body=_PWA_ADMIN_HTML.replace("__IDENTITY__", ident_json).encode("utf-8"),
+                        content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def pwa_admin_identity_get_handler(request):
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_identity_admin_gate(user):
+        return _pwa_err(403, "بطاقة الهوية للمدير الرئيسي وحده.")
+    ident = await _pwa_run(_identity_get)
+    return _pwa_jr({"ok": True, "identity": ident})
+
+
+async def pwa_admin_identity_set_handler(request):
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_identity_admin_gate(user):
+        return _pwa_err(403, "بطاقة الهوية للمدير الرئيسي وحده.")
+    try:
+        body = await request.json()
+    except Exception:
+        return _pwa_err(400, "طلب غير صالح.")
+    admin_name = str(user.get("first_name") or user.get("web_username") or "المالك")
+    ident, save_err = await _pwa_run(_identity_save, body, admin_name)
+    await _pwa_run(_audit_log, "identity_save" if ident else "identity_save_fail",
+                   user, details=str(save_err or "بطاقة الهوية تحدّثت")[:120],
+                   ip=request.remote or "؟")
+    if save_err:
+        return _pwa_err(400, save_err)
+    return _pwa_jr({"ok": True, "identity": ident})
+
+
+async def pwa_admin_identity_logo_handler(request):
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_identity_admin_gate(user):
+        return _pwa_err(403, "بطاقة الهوية للمدير الرئيسي وحده.")
+    try:
+        post = await request.post()
+        f = post.get("file")
+        raw = f.file.read() if f is not None and hasattr(f, "file") else None
+    except Exception:
+        return _pwa_err(400, "تعذر قراءة الملف.")
+    if not raw:
+        return _pwa_err(400, "لم يُرسل ملف الشعار.")
+    if len(raw) > 300 * 1024:
+        return _pwa_err(400, "الشعار أكبر من 300KB.")
+    if not (raw[:3] == b"\xff\xd8\xff" or raw[:8] == b"\x89PNG\r\n\x1a\n"):
+        return _pwa_err(400, "الصورة يجب أن تكون PNG أو JPG.")
+    admin_name = str(user.get("first_name") or user.get("web_username") or "المالك")
+    ver, logo_err = await _pwa_run(_identity_logo_store, raw)
+    await _pwa_run(_audit_log, "identity_logo" if ver else "identity_logo_fail",
+                   user, details=str(logo_err or ("شعار جديد — إصدار " + str(ver)))[:120],
+                   ip=request.remote or "؟")
+    if logo_err:
+        return _pwa_err(400, logo_err)
+    return _pwa_jr({"ok": True, "logo_ver": ver})
+
+
+# سكربت تطبيق الهوية داخل المتصفح — يُحقن قبل </body> مع كل صفحة مقدَّمة.
+# يعمل على بنية v210/v214 الحالية حرفياً: نفس مراسي السبلاش وطبقات v93.
+_IDENTITY_APPLY_JS = r'''(function(){
+  var I = __IDENTITY_JSON__; if(!I) return;
+  try { if(I.int_name) document.title = I.int_name; } catch(e){}
+  try {
+    var lg = document.getElementById('login');
+    if (lg) {
+      var h1 = lg.querySelector('h1'); if (h1 && I.int_name) h1.textContent = I.int_name;
+      var wm = lg.querySelector('.wm'); if (wm && I.wm_line) wm.textContent = I.wm_line;
+      var li = lg.querySelector('img.logo, img'); if (li) li.src = '/icon.png?v=' + (I.logo_ver||0);
+    }
+  } catch(e){}
+  try {
+    var bs = document.getElementById('bootSplash');
+    if (bs) {
+      bs.style.background = I.sp_bg;
+      var card = bs.querySelector('div');
+      if (card) { card.style.background = I.sp_card; card.style.borderColor = I.sp_cardline; }
+      var im = bs.querySelector('img');
+      if (im) { im.src = '/icon.png?v=' + (I.logo_ver||0); im.style.display = ''; }
+      var tt = im && im.nextElementSibling; if (tt && I.int_name) tt.textContent = I.int_name;
+      var msg = document.getElementById('bsMsg');
+      if (msg && I.welcome_msg) {
+        var w = document.getElementById('bsWelcome');
+        if (!w) { w = document.createElement('div'); w.id = 'bsWelcome';
+          w.style.cssText = 'font-size:12px;font-weight:800;line-height:1.6;max-width:230px;margin-top:2px';
+          msg.parentNode.insertBefore(w, msg); }
+        w.textContent = I.welcome_msg; w.style.color = I.sp_ink; w.style.opacity = '0.85';
+      }
+      var sp = document.getElementById('bsSpin');
+      if (sp) { sp.style.borderTopColor = I.sp_accent; sp.style.borderBottomColor = I.sp_accent; sp.style.borderLeftColor = I.sp_accent; }
+      var rt = document.getElementById('bsRetry');
+      if (rt) rt.style.background = 'linear-gradient(135deg,' + I.sp_accent + ',' + I.sp_accent + ')';
+    }
+  } catch(e){}
+  var PULSE_OK = '#2fa36b', PULSE_BAD = '#e05d4b';
+  function lighten(hex){
+    var n = parseInt(hex.slice(1),16); if(isNaN(n)) return hex;
+    var r = Math.min(255,((n>>16)&255)+40), g = Math.min(255,((n>>8)&255)+40), b = Math.min(255,(n&255)+40);
+    return '#'+((1<<24)+(r<<16)+(g<<8)+b).toString(16).slice(1);
+  }
+  function recolor(root){
+    if ((!I.ok || I.ok === PULSE_OK) && (!I.bad || I.bad === PULSE_BAD)) return false;
+    root = root || document; var ch = false, i, j;
+    if (I.ok && I.ok !== PULSE_OK) {
+      var oks = root.querySelectorAll('[fill="' + PULSE_OK + '"]');
+      for (i=0;i<oks.length;i++){ oks[i].setAttribute('fill', I.ok); ch = true; }
+      var la = root.querySelectorAll('.v93legend .l-add i');
+      for (i=0;i<la.length;i++){ if (la[i].style.background !== I.ok) { la[i].style.background = I.ok; ch = true; } }
+    }
+    if (I.bad && I.bad !== PULSE_BAD) {
+      var bads = root.querySelectorAll('[fill="' + PULSE_BAD + '"]');
+      for (j=0;j<bads.length;j++){ bads[j].setAttribute('fill', I.bad); ch = true; }
+      var ls = root.querySelectorAll('.v93legend .l-sold i');
+      for (j=0;j<ls.length;j++){ if (ls[j].style.background !== I.bad) { ls[j].style.background = I.bad; ch = true; } }
+      var bars = root.querySelectorAll('.v93bar i');
+      var g = 'linear-gradient(90deg,' + I.bad + ',' + lighten(I.bad) + ')';
+      for (j=0;j<bars.length;j++){ if (bars[j].style.background !== g) { bars[j].style.background = g; ch = true; } }
+    }
+    return ch;
+  }
+  try { recolor(document); } catch(e){}
+  try {
+    var mo = new MutationObserver(function(muts){
+      for (var k=0;k<muts.length;k++){
+        var m = muts[k];
+        if (m.type === 'attributes') { recolor(document); }
+        else if (m.addedNodes && m.addedNodes.length) { recolor(document); }
+      }
+    });
+    mo.observe(document.documentElement, {childList:true, subtree:true, attributes:true, attributeFilter:['fill']});
+  } catch(e){}
+  setInterval(function(){ try { recolor(document); } catch(e){} }, 2500);
+})();'''
+
+
 async def pwa_manifest_handler(request):
+    await _pwa_run(_identity_get)  # v215: لقطة الهوية حية عند كل قراءة مانيفست
     manifest = {
-        "name": "مخزون السيراميك",
-        "short_name": "المخزون",
+        "name": _identity_now()["ext_name"],
+        "short_name": _identity_now()["short_name"],
         "dir": "rtl", "lang": "ar",
         "start_url": "/", "scope": "/",
         "display": "standalone",
@@ -37715,6 +38402,13 @@ def register_pwa_routes(app):
     app.router.add_post("/api/products/create", pwa_products_create_handler)
     # ── v120: الثيم المؤسسي — المدير يطبّق الهوية اللونية على جميع المستخدمين ──
     app.router.add_post("/api/theme/set", pwa_theme_set_handler)
+
+    # ── v215: بطاقة الهوية + لوحة المالك (المدير الرئيسي وحده) ──
+    app.router.add_get("/admin", pwa_admin_panel_handler)
+    app.router.add_get("/api/admin/identity", pwa_admin_identity_get_handler)
+    app.router.add_post("/api/admin/identity", pwa_admin_identity_set_handler)
+    app.router.add_post("/api/admin/identity/logo", pwa_admin_identity_logo_handler)
+
     # ── v115: مصانع السلع — قائمة معالج الإضافة القابلة للإضافة من طرف المدير ──
     app.router.add_get("/api/factories", pwa_factories_list_handler)
     app.router.add_post("/api/factories/add", pwa_factories_add_handler)
@@ -37905,8 +38599,8 @@ def _pwa_pages_icon_bytes():
 
 def _pwa_pages_manifest():
     return {
-        "name": "مخزون السيراميك",
-        "short_name": "المخزون",
+        "name": _identity_now()["ext_name"],   # v215: من بطاقة الهوية
+        "short_name": _identity_now()["short_name"],
         "dir": "rtl", "lang": "ar",
         "start_url": "/", "scope": "/",
         "display": "standalone",
