@@ -390,14 +390,16 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
 <body>
 
 <!-- v210: سبلاش الإقلاع — يغطي الشاشة من أول بكسل في كل الأوضاع (لا وميض لشاشة التسجيل أبداً).
-     يُرفع فقط حين يُحسم المصير: جلسة سليمة ← المخزون، لا جلسة ← شاشة التسجيل، سقوط الشبكة ← انقطاع الاتصال -->
-<div id="bootSplash" style="position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:var(--bg,#f2f3f5)">
-  <div style="display:flex;flex-direction:column;align-items:center;gap:13px;padding:30px 38px;border-radius:22px;background:var(--card,#fff);box-shadow:0 14px 44px rgba(0,0,0,.13);max-width:86vw;text-align:center">
+     يُرفع فقط حين يُحسم المصير: جلسة سليمة ← المخزون، لا جلسة ← شاشة التسجيل، سقوط الشبكة ← انقطاع الاتصال
+     v211: ألوان ثابتة بهوية ورق LE ROI (كريمي/ذهبي) لا تتبع متغيرات الثيم — الوضع الليلي
+     كان يجعل الخلفية #1e1f22 فتُقرأ «شاشة سوداء» فوق الصفحة الرئيسية — بلاغ المالك -->
+<div id="bootSplash" style="position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:#f4f1ea">
+  <div style="display:flex;flex-direction:column;align-items:center;gap:13px;padding:30px 38px;border-radius:22px;background:#fffdf8;border:1px solid #eadfc8;box-shadow:0 14px 44px rgba(60,45,10,.14);max-width:86vw;text-align:center">
     <img src="/icon.png" alt="" style="width:64px;height:64px;border-radius:16px;object-fit:contain" onerror="this.style.display='none'">
-    <div style="font-size:16px;font-weight:900;color:var(--ink,#2e3338)">مخزون السيراميك</div>
-    <div id="bsSpin" style="width:28px;height:28px;border-radius:50%;border:3px solid rgba(120,120,120,.22);border-top-color:var(--brand,#5865f2);animation:bspin .8s linear infinite"></div>
-    <div id="bsMsg" style="font-size:13.5px;font-weight:700;color:var(--mut,#6d6f78);line-height:1.7">جاري استعادة جلستك…</div>
-    <button id="bsRetry" type="button" style="display:none;border:0;border-radius:12px;padding:10px 28px;font-size:14px;font-weight:800;color:#fff;background:var(--brand,#5865f2);cursor:pointer;font-family:inherit">🔄 إعادة المحاولة</button>
+    <div style="font-size:16px;font-weight:900;color:#231a08">مخزون السيراميك</div>
+    <div id="bsSpin" style="width:28px;height:28px;border-radius:50%;border:3px solid rgba(160,130,60,.25);border-top-color:#c99a2e;animation:bspin .8s linear infinite"></div>
+    <div id="bsMsg" style="font-size:13.5px;font-weight:700;color:#8a7a5c;line-height:1.7">جاري استعادة جلستك…</div>
+    <button id="bsRetry" type="button" style="display:none;border:0;border-radius:12px;padding:10px 28px;font-size:14px;font-weight:800;color:#fff;background:linear-gradient(135deg,#e0b64c,#c99a2e);cursor:pointer;font-family:inherit">🔄 إعادة المحاولة</button>
   </div>
 </div>
 <style>@keyframes bspin{to{transform:rotate(360deg)}}</style>
