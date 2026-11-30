@@ -2,12 +2,15 @@
 # dashboard.render.com ← New + ← Blueprint ← اختر المستودع ← Apply
 # التطبيق مستقل تماماً: بوت تلغرام + واجهة ويب PWA، وجداول قاعدة البيانات
 # تُزرَع ذاتياً عند الإقلاع الأول (لا ترحيل ولا خطوات يدوية).
+# v220: أمر البناء يطبّق رقعة الفرض الفعلي (patches/ + apply_v220_patch.py)
+# قبل التشغيل — رقعة idempotent مع فحص py_compile واسترجاع تلقائي؛ أي فشل
+# فيها لا يوقف النشر (يستمر بالنسخة الأصلية).
 services:
   - type: web
     name: company-inventory-app
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && (python apply_v220_patch.py || echo "⚠️ v220 patch skipped - deploying unpatched")
     startCommand: python bot.py
     healthCheckPath: /health
     envVars:
