@@ -30755,9 +30755,20 @@ def _integration_limit_hit(doc, limit_key, table, where, label):
             " — للرفع تواصل مع مزوّد الخدمة.")
 
 
+@web.middleware
 async def _integration_gate_middleware(request, handler):
     """v220: وسيط الفرض الفعلي على كل طلبات PWA — فشل رشيق دائماً: أي خطأ
-    غير متوقع يعالج الطلب عادياً حتى لا يوقف هذا الوسيط التطبيق أبداً."""
+    غير متوقع يعالج الطلب عادياً حتى لا يوقف هذا الوسيط التطبيق أبداً.
+
+    v222 (ختم 97): تزيين @web.middleware إلزامي — بدونه يعامل aiohttp الدالة
+    كـ«نمط قديم» (مصنع وسيط) ويستدعيها بالشكل (Application, handler) فيصير
+    المتغير request هنا كائن التطبيق كله لا الطلب، وينهار كل طلب بـ
+    AttributeError على request.method ثم request.path — 500 عارية على كل
+    صفحة وكل /api/ — وهذا هو سبب تعذر فتح حساب الدخول بكلمات المرور وبحساب
+    جوجل معاً (سجلات Render 2026-11-30: تجاوز رشيق ثم انهيار pwa_page_handler).
+    شبكة الأمان isinstance تحمي من أي تغيير مستقبلي في بروتوكول الوسائط."""
+    if not isinstance(request, web.Request):  # v222: مرّر بلا مساس إن غيّر aiohttp البروتوكول
+        return await handler(request)
     try:
         if request.method == "OPTIONS":
             return await handler(request)
@@ -30828,7 +30839,13 @@ def _pwa_crash_reason(e):
     return "خطأ غير متوقع — أبلغ مزوّد الخدمة بهذا الرمز: " + s[:120]
 
 
+@web.middleware
 async def _pwa_crash_guard_middleware(request, handler):
+    # v222: @web.middleware إلزامي — نفس سبب عطل وسيط الفرض بالضبط
+    # (بدون التزيين يستقبل هذا الوسيط كائن Application بدل الطلب فيمرر
+    #  الكائن الخاطئ لكل ما بعده ولا يلتقط أي عطل إطلاقاً).
+    if not isinstance(request, web.Request):  # v222: شبكة أمان بروتوكولية
+        return await handler(request)
     try:
         return await handler(request)
     except web.HTTPException:
@@ -30843,6 +30860,12 @@ async def _pwa_crash_guard_middleware(request, handler):
             return _pwa_err(503, "🛠️ " + reason)
         return web.Response(body=_PWA_CRASH_GUARD_HTML, status=503,
                             content_type="text/html", charset="utf-8")
+
+
+# v222 (ختم 97): سطر تحقق يظهر في لوج Render عند الإقلاع — دليل أن النشر الجديد
+# (الوسائط المزينة) يعمل فعلاً. إن غاب هذا السطر من اللوج فالملف القديم ما زال منشوراً.
+print("[V222] توافق الوسائط مفعّل: @web.middleware على الفرض وحارس العطل — "
+      "سبب 500 على كل طلب وتعذر الدخول (كلمات المرور وGoogle) مُصلح.")
 
 
 # إبطال الكاش فوراً بعد أي دفع جديد من اللوحة — التحكم يصل خلال الطلب التالي.
@@ -39958,7 +39981,7 @@ if __name__ == "__main__":
         print("[BOT] Webhook mode, port " + str(port) + ", url: " + url)
         webhook_app = web.Application(middlewares=[_pwa_crash_guard_middleware,
                                         _pwa_sec_middleware,
-                                        _integration_gate_middleware],  # v220 الفرض الفعلي + v221 حارس العطل
+                                        _integration_gate_middleware],  # v220 الفرض الفعلي + v221 حارس العطل + v222 توافق aiohttp
                                       client_max_size=64 * 1024 * 1024)
         webhook_app.router.add_get("/health", _health_handler)
         register_pwa_routes(webhook_app)
@@ -39975,7 +39998,7 @@ if __name__ == "__main__":
     elif render_port:
         health_app = web.Application(middlewares=[_pwa_crash_guard_middleware,
                                         _pwa_sec_middleware,
-                                        _integration_gate_middleware],  # v220 الفرض الفعلي + v221 حارس العطل
+                                        _integration_gate_middleware],  # v220 الفرض الفعلي + v221 حارس العطل + v222 توافق aiohttp
                                      client_max_size=64 * 1024 * 1024)
         health_app.router.add_get("/health", _health_handler)
         register_pwa_routes(health_app)
