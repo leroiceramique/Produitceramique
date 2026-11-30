@@ -3246,5 +3246,110 @@ document.addEventListener("visibilitychange", () => {
 setTimeout(checkAppUpdate, 8000);     /* فحص أول بعد الإقلاع بقليل */
 
 </script>
+
+<script>
+/* ═══ v220: خريطة اللوحة على الواجهة — قفل الاشتراك المنتهي + إخفاء الميزات المطفأة ═══
+   الفرض الحقيقي على الخادم (وسيط v220 في bot.py) — هذه الطبقة تجميلية فقط:
+   تُخفي ما يعرفه الخادم مطفأً وتعرض شريط الاشتراك وحاجز القفل عند الانتهاء. */
+(function(){
+"use strict";
+var FEAT_VIEWS = {
+  inventory_read: "v-inv",
+  movement: "v-mov",
+  orders: "v-ord",
+  readings: "v-oil",
+  workers_mgmt: "v-users"
+};
+var LOCK_ID = "subLockOverlay", BANNER_ID = "subBanner";
+
+function ensureLock(){
+  var o = document.getElementById(LOCK_ID);
+  if (o) return o;
+  o = document.createElement("div");
+  o.id = LOCK_ID;
+  o.style.cssText = "position:fixed;inset:0;z-index:9999;display:none;"
+    + "align-items:center;justify-content:center;background:rgba(244,246,250,.97)";
+  o.innerHTML = '<div style="background:#fff;border:1px solid #e3e6ec;border-radius:18px;'
+    + 'padding:34px 30px;max-width:420px;text-align:center;margin:16px;'
+    + 'box-shadow:0 8px 30px rgba(27,37,89,.10)">'
+    + '<div style="font-size:44px">⏳</div>'
+    + '<h1 style="font-size:19px;margin:10px 0 8px">انتهى اشتراك هذا التطبيق</h1>'
+    + '<p style="font-size:14px;color:#6d7280;line-height:1.9;margin:0">'
+    + 'وصلت إلى نهاية مدة الاشتراك.<br>للتجديد أو إعادة التفعيل تواصل مع مزوّد الخدمة.</p></div>';
+  document.body.appendChild(o);
+  return o;
+}
+function ensureBanner(){
+  var b = document.getElementById(BANNER_ID);
+  if (b) return b;
+  b = document.createElement("div");
+  b.id = BANNER_ID;
+  b.style.cssText = "position:sticky;top:0;z-index:998;padding:8px 12px;"
+    + "font-size:13px;font-weight:800;text-align:center;color:#fff";
+  var app = document.getElementById("app");
+  if (app) app.insertBefore(b, app.firstChild);
+  return b;
+}
+function apply(f, s){
+  // 1) القفل عند انتهاء الاشتراك
+  var lock = null;
+  if (s && s.plan && (s.status === "expired" ||
+      (typeof s.days === "number" && s.days < 0))) {
+    lock = ensureLock();
+    lock.style.display = "flex";
+  } else if ((lock = document.getElementById(LOCK_ID))) {
+    lock.style.display = "none";
+  }
+  // 2) شريط تنبيه «تنتهي قريباً»
+  var bar = null;
+  if (s && s.plan && s.status === "expiring") {
+    bar = ensureBanner();
+    bar.style.background = "#b07d18";
+    bar.textContent = "💳 الاشتراك: " + (s.label || s.plan) + " — " + (s.status_label || "")
+      + (typeof s.days === "number" ? " (" + s.days + " يوم)" : "");
+  } else if ((bar = document.getElementById(BANNER_ID))) {
+    bar.remove();
+  }
+  if (lock && lock.style.display === "flex") return; // القفل يغني عن الإخفاء
+  // 3) إخفاء أقسام الميزات المطفأة
+  Object.keys(FEAT_VIEWS).forEach(function(k){
+    var off = (f[k] === false || f[k] === 0);
+    var view = document.getElementById(FEAT_VIEWS[k]);
+    var tab = document.querySelector('nav.tabs button[data-v="' + FEAT_VIEWS[k] + '"]');
+    if (off) {
+      if (tab) tab.style.display = "none";
+      if (view) {
+        if (view.classList.contains("on")) {
+          var home = document.querySelector('nav.tabs button[data-v="v-home"]');
+          if (home) home.click();
+        }
+        view.style.display = "none";
+      }
+    } else {
+      if (tab) tab.style.display = "";
+      if (view) view.style.display = "";
+    }
+  });
+  var add = document.getElementById("btnAddProd");
+  if (add && f.inventory_write === false) add.style.display = "none";
+  var low = document.getElementById("cardLow");
+  if (low && f.alerts_pulse === false) low.style.display = "none";
+}
+async function sync(){
+  try {
+    var r = await fetch("/api/features", { credentials: "same-origin" });
+    if (r.status === 401) return;           /* زائر غير مسجّل — بلا خريطة */
+    if (!r.ok) return;
+    var d = await r.json();
+    apply(d.features || {}, d.subscription || {});
+  } catch (e) { /* بلا صوت — الواجهة تعمل بلا خريطة */ }
+}
+sync();
+setInterval(sync, 30000);
+document.addEventListener("visibilitychange", function(){
+  if (!document.hidden) sync();
+});
+})();
+</script>
 </body>
 </html>
