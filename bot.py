@@ -18,7 +18,13 @@ from aiohttp import web
 import psycopg2
 import psycopg2.pool
 import psycopg2.extras
-from dotenv import load_dotenv
+# v218: python-dotenv صار اختيارياً — غيابه لا يوقف إقلاع البوت أبداً
+# (Render يحقن متغيرات البيئة من لوحة الخدمة مباشرة دون ملف .env)
+try:
+    from dotenv import load_dotenv
+except ImportError:                       # البيئة بلا dotenv — بديل صامت
+    def load_dotenv(*_a, **_k):
+        return False
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery
 from telegram.constants import ParseMode
 from telegram.error import BadRequest
@@ -30926,6 +30932,147 @@ async def pwa_panel_apps_del_handler(request):
         return _pwa_err(400, del_err)
     return _pwa_jr({"ok": True})
 
+# ═══════════════════════════════════════════════════════════
+#  v218: بوابة لوحة تحكم الشركات — مدمجة أصلاً (لا لصق يدوي)
+#  تستقبل الدفع من اللوحة وتخزّن الصلاحيات والاشتراك في app_settings
+# ═══════════════════════════════════════════════════════════
+
+# ═══ v218 (ختم 95): بوابة لوحة تحكم الشركات — الدفع الفعلي للصلاحيات والاشتراك ═══
+
+_INTEGRATION_CFG_KEY = "integration_config"
+_INTEGRATION_KEY_ROW = "app_integration_key"
+
+
+def _integration_get():
+    """قراءة إعدادات اللوحة — فشل رشيق يعيد قاموساً فارغاً."""
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM app_settings WHERE key = %s",
+                            (_INTEGRATION_CFG_KEY,))
+                r = cur.fetchone()
+            conn.commit()
+            if r and r[0]:
+                d = json.loads(r[0])
+                return d if isinstance(d, dict) else {}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            release_connection(conn)
+    except Exception as e:
+        logging.warning("[INTEGRATION][v218] قراءة الإعدادات فشلت رشيقاً: " + str(e)[:140])
+    return {}
+
+
+def _integration_get_key():
+    """مفتاح القبول: المخزَّد أولاً ثم متغير البيئة INTEGRATION_KEY."""
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM app_settings WHERE key = %s",
+                            (_INTEGRATION_KEY_ROW,))
+                r = cur.fetchone()
+            conn.commit()
+            if r and r[0]:
+                return str(r[0])
+        except Exception:
+            conn.rollback()
+        finally:
+            release_connection(conn)
+    except Exception:
+        pass
+    return str(os.environ.get("INTEGRATION_KEY") or "")
+
+
+def _integration_set(doc, new_key=None):
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS app_settings ("
+                        "key TEXT PRIMARY KEY, value TEXT)")
+            cur.execute("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                        (_INTEGRATION_CFG_KEY,
+                         json.dumps(doc if isinstance(doc, dict) else {},
+                                    ensure_ascii=False)))
+            if new_key:
+                cur.execute("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+                            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                            (_INTEGRATION_KEY_ROW, str(new_key)))
+        conn.commit()
+        return True
+    except Exception as e:
+        conn.rollback()
+        logging.warning("[INTEGRATION][v218] حفظ الإعدادات فشل: " + str(e)[:140])
+        return False
+    finally:
+        release_connection(conn)
+
+
+def _integration_feature(key, default=True):
+    """قيمة ميزة من آخر دفع للوحة — الافتراضي مفعّل إن لم يوجد دفع."""
+    doc = _integration_get()
+    feats = doc.get("features") if isinstance(doc.get("features"), dict) else {}
+    v = feats.get(key, default)
+    return v
+
+
+def _integration_feature_on(key):
+    v = _integration_feature(key, True)
+    return bool(v) if isinstance(v, bool) else bool(int(v or 0))
+
+
+def _integration_subscription():
+    doc = _integration_get()
+    s = doc.get("subscription")
+    return s if isinstance(s, dict) else {}
+
+
+async def pwa_integration_config_handler(request):
+    """الدفع من لوحة تحكم الشركات — تحقق المفتاح، تخزين، تدقيق."""
+    given = request.headers.get("X-Integration-Key", "")
+    stored = await _pwa_run(_integration_get_key)
+    if stored and given != stored:
+        user = {"id": None, "name": "integration:" + (given[:6] or "؟")}
+        await _pwa_run(_audit_log, "integration_push_fail", user,
+                       details="مفتاح تكامل خاطئ — دفع مرفوض",
+                       ip=request.remote or "؟")
+        return _pwa_err(401, "مفتاح التكامل غير صحيح.")
+    try:
+        body = await request.json()
+    except Exception:
+        return _pwa_err(400, "حمولة غير صالحة.")
+    if not isinstance(body, dict) or not isinstance(body.get("features", {}), dict):
+        return _pwa_err(400, "حمولة ناقصة — يجب أن تحمل features.")
+    doc = {"version": str(body.get("version") or ""),
+           "pushed_at": str(body.get("pushed_at") or ""),
+           "features": body.get("features") or {},
+           "subscription": body.get("subscription") if
+                           isinstance(body.get("subscription"), dict) else {}}
+    new_key = given if not stored else None
+    ok = await _pwa_run(_integration_set, doc, new_key)
+    user = {"id": None, "name": "integration:" + (given[:6] or "bootstrap")}
+    await _pwa_run(_audit_log, "integration_push_ok" if ok else "integration_push_fail",
+                   user, details="دفع من لوحة الشركات: " + str(body.get("version") or "")[:40],
+                   ip=request.remote or "؟")
+    if not ok:
+        return _pwa_err(500, "تعذر حفظ الإعدادات في قاعدة الشركة.")
+    return _pwa_jr({"ok": True, "stored": True})
+
+
+async def pwa_features_public_handler(request):
+    """خريطة الميزات لأي مستخدم مسجل داخل تطبيق الشركة — بلا مفاتيح."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    doc = await _pwa_run(_integration_get)
+    return _pwa_jr({"ok": True, "features": doc.get("features") or {},
+                    "subscription": doc.get("subscription") or {}})
+
+
 async def pwa_manifest_handler(request):
     await _pwa_run(_identity_get)  # v215: لقطة الهوية حية عند كل قراءة مانيفست
     manifest = {
@@ -39273,6 +39420,8 @@ def register_pwa_routes(app):
     app.router.add_get("/sw.js", pwa_page_handler)
     app.router.add_get("/manifest.webmanifest", pwa_manifest_handler)
     app.router.add_get("/icon.png", pwa_icon_handler)
+    app.router.add_post("/api/integration/config", pwa_integration_config_handler)  # v218: بوابة لوحة الشركات
+    app.router.add_get("/api/features", pwa_features_public_handler)                # v218: خريطة الميزات للواجهة
     app.router.add_get("/app/version.json", app_update_manifest_handler)  # v157: التحديث الذاتي — بيان النسخة
     app.router.add_get("/app/latest.apk", app_update_apk_handler)         # v157: التحديث الذاتي — حزمة APK
     app.router.add_get("/app_version.json", app_update_manifest_handler)  # v200: توافق خلفي — الاسم القديم
