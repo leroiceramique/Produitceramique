@@ -30793,6 +30793,58 @@ async def _integration_gate_middleware(request, handler):
         return await handler(request)
 
 
+# ── v221: حارس العطل العام — أي استثناء غير ملتقط لا يعود 500 خاماً أبداً ──
+# العطل المُبلَّغ عنه: «خطأ شبكة 500» وتعذّر الدخول بكلمات المرور وبجوجل معاً.
+# الجذر: فشل الاتصال بقاعدة PostgreSQL يرفع RuntimeError من get_connection()
+# خارج كتل المعالجة الآمنة في بعض المسارات فيصل المتصفح كـ500 عارية بلا معنى.
+# هذا الوسيط مسجَّل أولاً (خارج بقية الوسائط) على تطبيقَي aiohttp: يلتقط أي
+# استثناء غير متوقع ويعيد رسالة عربية تحدد السبب فعلياً + يسجل الخطأ الحقيقي
+# في اللوج. إعادة التوجيه HTTP المقصودة (دخول Google، 404 مسار مجهول…) تمر
+# كما هي دون أي لمس.
+_PWA_CRASH_GUARD_HTML = (
+    "<!doctype html><html dir=\"rtl\" lang=\"ar\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>عطل مؤقت</title><style>body{font-family:system-ui,Tahoma,sans-serif;"
+    "background:#f4f6fa;display:flex;align-items:center;justify-content:center;"
+    "min-height:100vh;margin:0}.box{background:#fff;border:1px solid #e3e6ec;"
+    "border-radius:18px;padding:34px 30px;max-width:420px;text-align:center;"
+    "box-shadow:0 8px 30px rgba(27,37,89,.10)}h1{font-size:19px;margin:10px 0 8px}"
+    "p{font-size:14px;color:#6d7280;line-height:1.9;margin:0}</style></head>"
+    "<body><div class=\"box\"><div class=\"ic\">🛠️</div><h1>عطل مؤقت في الخدمة</h1>"
+    "<p>حدث خطأ غير متوقع أثناء معالجة طلبك.<br>أعد المحاولة بعد لحظات — "
+    "وإن تكرر راجع مزوّد الخدمة مع لقطة من هذه الصفحة.</p></div></body></html>"
+)
+
+
+def _pwa_crash_reason(e):
+    """v221: تسمية صادقة لسبب العطل حسب نوع الاستثناء — تظهر للمستخدم بدل 500 غامض."""
+    s = repr(e)
+    if "No database connection available" in s:
+        return "قاعدة البيانات غير متاحة — تحقق من حالة قاعدة PostgreSQL وDATABASE_URL على Render."
+    if "DATABASE_URL" in s and ("not set" in s or "not initialized" in s):
+        return "متغير DATABASE_URL غير مضبوط على الخدمة — أضفه من Environment على Render."
+    if "OperationalError" in s or "could not connect" in s or "Connection refused" in s:
+        return "تعذر الاتصال بقاعدة البيانات — القاعدة متوقفة أو منتهية أو الرابط خاطئ."
+    return "خطأ غير متوقع — أبلغ مزوّد الخدمة بهذا الرمز: " + s[:120]
+
+
+async def _pwa_crash_guard_middleware(request, handler):
+    try:
+        return await handler(request)
+    except web.HTTPException:
+        raise                     # توجيهات ورفض HTTP المقصودة تمر كما هي
+    except asyncio.CancelledError:
+        raise
+    except Exception as _crash_e:
+        logging.error("[CRASH-GUARD][v221] " + request.method + " " + request.path
+                      + " ← " + repr(_crash_e)[:300])
+        reason = _pwa_crash_reason(_crash_e)
+        if request.path.startswith("/api/"):
+            return _pwa_err(503, "🛠️ " + reason)
+        return web.Response(body=_PWA_CRASH_GUARD_HTML, status=503,
+                            content_type="text/html", charset="utf-8")
+
+
 # إبطال الكاش فوراً بعد أي دفع جديد من اللوحة — التحكم يصل خلال الطلب التالي.
 # إعادة الربط هنا تُغيّر الدالة التي تستدعيها بوابة v218 أعلاه (اسم على مستوى
 # الوحدة يُبحث عنه عند كل استدعاء).
@@ -37977,7 +38029,28 @@ async def pwa_status_handler(request):
         has = await _pwa_run(_pwa_has_accounts)
     except Exception:
         has = True  # عند خطأ القاعدة لا نُظهر شاشة الإعداد
-    return _pwa_jr({"ok": True, "setup": not has, "version": PWA_VERSION,
+    # v221: مؤشر صحة قاعدة البيانات — يكشف فوراً في /api/status سبب تعذّر الدخول.
+    # اتصال مستقل سريع (مهلة 3ث خارج الـPool) لا يبطئ الاستجابة ولا يفسدها.
+    _db_ok, _db_err = None, ""
+    try:
+        def _v221_db_probe():
+            _kw = dict(DB_CONNECT_KWARGS)
+            _kw["connect_timeout"] = 3
+            _c = psycopg2.connect(get_active_db_url(), **_kw)
+            try:
+                with _c.cursor() as _cur:
+                    _cur.execute("SELECT 1")
+                    _cur.fetchone()
+            finally:
+                _c.close()
+            return True
+        await asyncio.wait_for(_pwa_run(_v221_db_probe), timeout=8)
+        _db_ok = True
+    except Exception as _db_e:
+        _db_ok = False
+        _db_err = _pwa_crash_reason(_db_e)[:180]
+    return _pwa_jr({"ok": True, "db_ok": _db_ok, "db_err": _db_err,
+                    "setup": not has, "version": PWA_VERSION,
                     "theme": _org_theme_get(),   # v120: الثيم المؤسسي — يصل حتى شاشة الدخول
                     "storage": ("supabase" if _supabase_enabled() else "db"),  # v89: وضع التخزين
                     "self_register": _pwa_self_register_enabled(),
@@ -39762,6 +39835,7 @@ if __name__ == "__main__":
                  + " + neg-qty + activity-chart"
                  + " + session-guard + top-wording + users-ui + invoice-bridge + invoice-boxes + invoice-dl-fix + invoice-dl-browser + icon-fallback + invoice-swap + swap-general + app-mic + native-ui + schema-guard + exp-home + exp-vault"
                  + " + chips-free + mig-guard + exp-name-fix + exp-flip + pin-clean + add-wizard + prod-factory + anon-notify + prod-size + cat-sizes + pending-del + workers-sal + smart-search + purge-del + pages-domain + size-precision-search + desktop-sidebar + pages-boot-pro + truth-log + role-perms-ui + smart-resolve + perms-uid + reminder-bounds + broadcast-uid + nav-perms"
+                 + " + v220-integration-force + v221-crash-guard"
                  + " + users-revert39 + google-merge40 + sso-bridge41 + google-claim42 + google-direct43 + self-update-v168 + backup-all-deps57) =====")
     logging.info("[SUPABASE] storage mode: "
                  + ("supabase bucket '" + SUPABASE_BUCKET + "'" if _supabase_enabled()
@@ -39882,8 +39956,9 @@ if __name__ == "__main__":
         webhook_path = "/webhook"
         url = WEBHOOK_URL + webhook_path
         print("[BOT] Webhook mode, port " + str(port) + ", url: " + url)
-        webhook_app = web.Application(middlewares=[_pwa_sec_middleware,
-                                        _integration_gate_middleware],  # v220: الفرض الفعلي للوحة
+        webhook_app = web.Application(middlewares=[_pwa_crash_guard_middleware,
+                                        _pwa_sec_middleware,
+                                        _integration_gate_middleware],  # v220 الفرض الفعلي + v221 حارس العطل
                                       client_max_size=64 * 1024 * 1024)
         webhook_app.router.add_get("/health", _health_handler)
         register_pwa_routes(webhook_app)
@@ -39898,8 +39973,9 @@ if __name__ == "__main__":
             secret_token=secret_token,
             drop_pending_updates=True, webhook_app=webhook_app)
     elif render_port:
-        health_app = web.Application(middlewares=[_pwa_sec_middleware,
-                                        _integration_gate_middleware],  # v220: الفرض الفعلي للوحة
+        health_app = web.Application(middlewares=[_pwa_crash_guard_middleware,
+                                        _pwa_sec_middleware,
+                                        _integration_gate_middleware],  # v220 الفرض الفعلي + v221 حارس العطل
                                      client_max_size=64 * 1024 * 1024)
         health_app.router.add_get("/health", _health_handler)
         register_pwa_routes(health_app)
