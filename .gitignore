@@ -1,4 +1,32 @@
+# أسرار محلية — لا تُرفع أبداً
+.env
+.env.*
+*.secret
+
+# قواعد بيانات محلية ونسخ
+*.db
+*.sqlite
+*.sqlite3
+*.sql.gz
+backups/
+
+# بايثون
 __pycache__/
 *.pyc
-.env
-*.zip
+*.pyo
+venv/
+.venv/
+
+# مخرجات بناء وأدوات
+github-pages-site/
+dist/
+build/
+*.log
+
+# تطبيق أندرويد (يُوزَّع برابط خارجي منفصل)
+*.apk
+*.idsig
+
+# أنظمة
+.DS_Store
+Thumbs.db

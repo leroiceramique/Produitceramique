@@ -1,27 +1,49 @@
-# ═══ Render Blueprint — يُنشئ الخدمتين تلقائياً ═══
-# الطريقة: dashboard.render.com ← New + ← Blueprint ← اختر المستودع ← Apply
-# Render سيسألك عن قيم المتغيرات sync:false ثم ينشئ الخدمتين دفعة واحدة.
+# ═══ Render Blueprint — تطبيق المخزون التجاري (خدمة مستقلة) ═══
+# dashboard.render.com ← New + ← Blueprint ← اختر المستودع ← Apply
+# التطبيق مستقل تماماً: بوت تلغرام + واجهة ويب PWA، وجداول قاعدة البيانات
+# تُزرَع ذاتياً عند الإقلاع الأول (لا ترحيل ولا خطوات يدوية).
 services:
   - type: web
-    name: company-bot
+    name: company-inventory-app
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
+    healthCheckPath: /health
     envVars:
-      - key: BOT_TOKEN
+      # ── أساسية (بدونها لا يقلع التطبيق) ──
+      - key: BOT_TOKEN          # توكن بوت تلغرام لهذه الشركة (من @BotFather)
         sync: false
-      - key: DATABASE_URL
+      - key: DATABASE_URL       # PostgreSQL مستقلة لهذه الشركة حصراً
         sync: false
-      - key: ADMIN_IDS
+      - key: ADMIN_IDS          # آيدي تلغرام لمديري الشركة (فصل بفواصل)
         sync: false
-
-  - type: web
-    name: companies-panel
-    runtime: python
-    plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: python control_panel.py
-    envVars:
-      - key: ADMIN_PASSWORD
+      # ── بوابة لوحة التحكم المركزية (اختيارية — آلية الربط الآمنة) ──
+      - key: INTEGRATION_KEY    # اتركها فارغة: أول دفع من اللوحة يُنشئ المفتاح تلقائياً
+        sync: false
+      # ── حساب المالك الثابت v193 (غيّرها إلزامياً قبل أي نشر حقيقي) ──
+      - key: OWNER_LOGIN        # اسم دخول المالك (افتراضي: owner)
+        sync: false
+      - key: OWNER_PASSWORD     # كلمة مرور المالك — لا تنشر أبداً بالافتراضي ChangeMe-123456
+        sync: false
+      - key: OWNER_TG           # آيدي تلغرام المالك للربط التلقائي (0 = بلا ربط)
+        sync: false
+      - key: OWNER_NAME         # الاسم المعروض لحساب المالك
+        sync: false
+      # ── اختيارية (ميزات متقدمة — انظر جدول المتغيرات في README) ──
+      - key: WEBHOOK_SECRET_TOKEN
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: SUPABASE_BUCKET
+        sync: false
+      - key: BACKUP_CHANNEL_ID
+        sync: false
+      - key: AUTO_BACKUP_HOUR
         sync: false
