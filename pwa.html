@@ -205,10 +205,10 @@ nav.tabs button.on{color:var(--brand);background:var(--brandsoft);font-weight:80
 .view{display:none}.view.on{display:block}
 h2.vt{font-size:17px;margin:4px 0 12px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
-.stat{background:var(--card,#ffffff);border:1px solid var(--line,#e3e5e8);border-radius:14px;padding:12px;
-  text-align:center;box-shadow:var(--shadow,none)}
-.stat b{display:block;font-size:22px;color:var(--brand,#5865f2)}
-.stat span{font-size:11.5px;color:var(--mut,#6d6f78)}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;
+  text-align:center;box-shadow:var(--shadow)}
+.stat b{display:block;font-size:22px;color:var(--brand)}
+.stat span{font-size:11.5px;color:var(--mut)}
 .oilcard{border-radius:14px;padding:14px;color:#fff;margin-bottom:14px;
   background:linear-gradient(135deg,#23a55a,#1a7a42)}
 .oilcard.warn{background:linear-gradient(135deg,#e8a013,#b45309)}
@@ -322,20 +322,20 @@ html[data-theme="dark"] .rk-external{background:rgba(235,69,158,.16);color:#ff85
 .prodchip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60vw}
 /* v41: ملخص الفترة */
 .sumcard{display:flex;gap:8px;margin-bottom:10px}
-.sumcard div{flex:1;background:var(--card,#ffffff);border:1px solid var(--line,#e3e5e8);border-radius:12px;
-  padding:9px 6px;text-align:center;box-shadow:var(--shadow,none)}
+.sumcard div{flex:1;background:var(--card);border:1px solid var(--line);border-radius:12px;
+  padding:9px 6px;text-align:center;box-shadow:var(--shadow)}
 .sumcard b{display:block;font-size:16px}
 .sumcard span{font-size:10.5px;color:var(--mut)}
 /* v68: أزرار أنواع الحركة — عرض حسب اليوم (وليست تنفيذاً) */
 .tgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:10px}
 .tbtn{display:flex;flex-direction:column;align-items:center;gap:3px;padding:11px 4px;
-  background:var(--card,#ffffff);border:1.5px solid var(--line,#e3e5e8);border-radius:13px;
-  font-size:16px;cursor:pointer;line-height:1;color:var(--ink,#2e3338);box-shadow:var(--shadow,none)}
+  background:var(--card);border:1.5px solid var(--line);border-radius:13px;
+  font-size:16px;cursor:pointer;line-height:1;color:var(--ink);box-shadow:var(--shadow)}
 .tbtn span{font-size:11.5px;font-weight:800}
 .tbtn.on{color:#fff;border-color:transparent}
-.tbtn.t-all.on{background:var(--brand,#5865f2)}
-.tbtn.t-add.on{background:var(--ok,#23a55a)}
-.tbtn.t-out.on{background:var(--bad,#d83c3e)}
+.tbtn.t-all.on{background:var(--brand)}
+.tbtn.t-add.on{background:var(--ok)}
+.tbtn.t-out.on{background:var(--bad)}
 /* .tbtn.t-rec.on removed — زر الجرد أُزيل */
 .daypick{display:inline-flex;align-items:center;gap:6px;background:var(--card);
   border:1.5px solid var(--line);border-radius:99px;padding:5px 12px;font-size:12.5px}
@@ -623,15 +623,6 @@ html[data-theme="dark"] #nBadge{border-color:#1e1f22}
            منه أزرار لوحة الإعدادات (الملف الشخصي، الثيمات، التحديثات) -->
       <div class="setback" id="setBackBar">
         <button class="btn mini gray" id="setBackBtn">↩ رجوع</button>
-      </div>
-      <!-- v216: تطبيق الزيت المنفرد — يظهر لمن يملك صلاحية شاشة الزيت -->
-      <div class="card" id="oilAppCard" style="display:none;align-items:center;gap:12px;margin-top:12px">
-        <span style="font-size:26px;line-height:1">🔧</span>
-        <a href="/oil" target="_blank" rel="noopener" style="flex:1;min-width:0;text-decoration:none;color:inherit">
-          <b style="font-size:14px">زيت الرافعة — تطبيق منفرد</b>
-          <div style="font-size:12px;color:#6d6f78;margin-top:2px">شاشة سريعة لقراءة العداد وتغيير الزيت — تُثبَّت بأيقونة مستقلة على الهاتف</div>
-        </a>
-        <span style="color:#6d6f78">‹</span>
       </div>
       <div class="card setprof" id="setProfCard">
         <div class="avwrap">
@@ -1377,8 +1368,6 @@ function applyPerms() {
   $("#segArch").style.display = S.perms.admin ? "" : "none";
   $("#tabMov").style.display = S.perms.movements ? "" : "none";
   $("#tabOil").style.display = S.perms.oil ? "" : "none";
-  var _oilAppCard = document.getElementById("oilAppCard"); /* v216: بطاقة تطبيق الزيت المنفرد */
-  if (_oilAppCard) _oilAppCard.style.display = S.perms.oil ? "flex" : "none";
   $("#tabUsers").style.display = S.perms.users ? "" : "none";
   $("#btnBcast2").style.display = (S.perms.users || S.perms.admin) ? "" : "none";   /* v206 */
 }
@@ -1395,6 +1384,7 @@ function showApp(me) {
   } catch (e120) {}
   $("#login").style.display = "none"; $("#app").style.display = "flex";
   applyPerms();
+  panelUiShow(me);   /* خ9: حالة اللوحة — إيقاف كامل أو تذكير اشتراك (تذكير فقط) */
   /* v178: بطاقة الثيمات الشخصية للجميع — اختيارك يخصّك وحدك */
   const _oc = $("#orgThemeCard"); if (_oc) { _oc.style.display = ""; renderOrgThemeGrid(); }
   switchView("v-home");
@@ -1406,6 +1396,42 @@ function showApp(me) {
    مستخدماً وكان تطبيقه مفتوحاً في الذاكرة ظل يرى فئته القديمة إلى أن
    يُغلق التطبيق كلياً. الآن: مزامنة عند كل عودة للتطبيق + دورياً كل
    دقيقتين — وأي تغيير في الفئة يُطبَّق حياً مع تنبيه واضح. */
+/* ─── خ9: بوابة لوحة الشركات — إيقاف كامل أو تذكير اشتراك ───
+   me.panel يأتي من الخادم: company_status=paused → شاشة إيقاف كاملة
+   فوق كل شيء (زر إعادة المحاولة فقط). الاشتراك expiring/expired →
+   بانر تذكير ذهبي — تذكير فقط بوجوب الدفع اليدوي لمزود الخدمة،
+   لا حواجز دفع ولا بوابات مالية ولا إيقاف تلقائي أبداً. */
+function panelUiShow(me) {
+  try {
+    const _old = document.getElementById("panelGate");
+    if (_old) _old.remove();
+    const p = me && me.panel;
+    if (p && p.company_status === "paused") {
+      const o = document.createElement("div");
+      o.id = "panelGate";
+      o.style.cssText = "position:fixed;inset:0;background:rgba(10,12,20,.94);z-index:99999;display:flex;align-items:center;justify-content:center;padding:20px";
+      o.innerHTML = '<div style="max-width:430px;width:100%;background:#fffdf8;border:1px solid #eadfc8;border-radius:16px;padding:26px 22px;text-align:center">'
+        + '<div style="font-size:46px;line-height:1">⛔</div>'
+        + '<h3 style="margin:12px 0 8px;color:#231a08;font-size:18px">الخدمة موقوفة مؤقتاً</h3>'
+        + '<p style="color:#8a7a5c;font-size:14px;line-height:1.9;margin:0">أوقف مالك خدمة المخزون هذه الخدمة مؤقتاً من لوحة الإدارة.<br>للتجديد أو الاستفسار تواصل مع مزود الخدمة — الدفع يدوي خارج التطبيق.</p>'
+        + '<button onclick="location.reload()" style="margin-top:14px;background:#c99a2e;color:#fff;border:none;border-radius:10px;padding:11px 26px;font-size:14px;cursor:pointer">🔄 إعادة المحاولة</button></div>';
+      document.body.appendChild(o);
+      return;
+    }
+    if (p && p.active && (p.subscription_status === "expiring" || p.subscription_status === "expired")) {
+      const days = (typeof p.days_left === "number") ? p.days_left : null;
+      const msg = (p.subscription_status === "expired")
+        ? "🔔 تذكير: انتهت صلاحية اشتراكك — يرجى تجديد الدفع مع مزود الخدمة (الدفع يدوي خارج التطبيق). التطبيق يعمل، والإيقاف قرار إداري يدوي فقط."
+        : "🔔 تذكير: اشتراكك ينتهي " + (days != null ? "بعد " + days + " يوم" : "قريباً") + " — يرجى تجديد الدفع مع مزود الخدمة قبل انتهاء الصلاحية (الدفع يدوي خارج التطبيق).";
+      const b = document.createElement("div");
+      b.id = "panelGate";
+      b.style.cssText = "position:sticky;top:0;z-index:900;background:#fff7dd;border-bottom:1px solid #eadfc8;color:#7a5c1e;font-size:13px;padding:10px 16px;text-align:center;line-height:1.8";
+      b.textContent = msg;
+      const app = document.getElementById("app");
+      if (app) app.insertBefore(b, app.firstChild);
+    }
+  } catch (e9) {}
+}
 S.permsSync = { t: 0, busy: false };
 function refreshPerms(force) {
   if (!S.user || S.permsSync.busy) return;
@@ -1415,6 +1441,7 @@ function refreshPerms(force) {
   api("/api/me", { noCache: true }).then((me) => {
     S.permsSync.t = Date.now();
     if (!me || !me.user) return;
+    panelUiShow(me);   /* خ9: تحديث حالة اللوحة مع كل مزامنة */
     const prevRole = S.user.role;
     const prevPerms = JSON.stringify(S.perms || {});
     const nextPerms = JSON.stringify(me.perms || {});
@@ -3208,9 +3235,6 @@ function checkAppUpdate(manual) {   /* v45: manual = رسائل صريحة + ت�
     const about = $("#setAbout");
     if (about) about.textContent = "الإصدار " + APP_VER + (v ? " — الخادم " + v : "");
     if (v && v !== APP_VER && v !== S.updDismissed) {
-      /* v213: حوار «تحديث جديد» لم يعد يفتح تلقائياً بطلب المالك —
-         الفحص التلقائي صامت؛ الفحص اليدوي من ⚙️ يفتحه عند وجود نسخة أحدث */
-      if (!manual) return false;
       const dlg = $("#dlgUpd");
       if (dlg && !dlg.open) { try { dlg.showModal(); } catch (e) {} }
       return true;
@@ -3245,111 +3269,6 @@ document.addEventListener("visibilitychange", () => {
 });
 setTimeout(checkAppUpdate, 8000);     /* فحص أول بعد الإقلاع بقليل */
 
-</script>
-
-<script>
-/* ═══ v220: خريطة اللوحة على الواجهة — قفل الاشتراك المنتهي + إخفاء الميزات المطفأة ═══
-   الفرض الحقيقي على الخادم (وسيط v220 في bot.py) — هذه الطبقة تجميلية فقط:
-   تُخفي ما يعرفه الخادم مطفأً وتعرض شريط الاشتراك وحاجز القفل عند الانتهاء. */
-(function(){
-"use strict";
-var FEAT_VIEWS = {
-  inventory_read: "v-inv",
-  movement: "v-mov",
-  orders: "v-ord",
-  readings: "v-oil",
-  workers_mgmt: "v-users"
-};
-var LOCK_ID = "subLockOverlay", BANNER_ID = "subBanner";
-
-function ensureLock(){
-  var o = document.getElementById(LOCK_ID);
-  if (o) return o;
-  o = document.createElement("div");
-  o.id = LOCK_ID;
-  o.style.cssText = "position:fixed;inset:0;z-index:9999;display:none;"
-    + "align-items:center;justify-content:center;background:rgba(244,246,250,.97)";
-  o.innerHTML = '<div style="background:#fff;border:1px solid #e3e6ec;border-radius:18px;'
-    + 'padding:34px 30px;max-width:420px;text-align:center;margin:16px;'
-    + 'box-shadow:0 8px 30px rgba(27,37,89,.10)">'
-    + '<div style="font-size:44px">⏳</div>'
-    + '<h1 style="font-size:19px;margin:10px 0 8px">انتهى اشتراك هذا التطبيق</h1>'
-    + '<p style="font-size:14px;color:#6d7280;line-height:1.9;margin:0">'
-    + 'وصلت إلى نهاية مدة الاشتراك.<br>للتجديد أو إعادة التفعيل تواصل مع مزوّد الخدمة.</p></div>';
-  document.body.appendChild(o);
-  return o;
-}
-function ensureBanner(){
-  var b = document.getElementById(BANNER_ID);
-  if (b) return b;
-  b = document.createElement("div");
-  b.id = BANNER_ID;
-  b.style.cssText = "position:sticky;top:0;z-index:998;padding:8px 12px;"
-    + "font-size:13px;font-weight:800;text-align:center;color:#fff";
-  var app = document.getElementById("app");
-  if (app) app.insertBefore(b, app.firstChild);
-  return b;
-}
-function apply(f, s){
-  // 1) القفل عند انتهاء الاشتراك
-  var lock = null;
-  if (s && s.plan && (s.status === "expired" ||
-      (typeof s.days === "number" && s.days < 0))) {
-    lock = ensureLock();
-    lock.style.display = "flex";
-  } else if ((lock = document.getElementById(LOCK_ID))) {
-    lock.style.display = "none";
-  }
-  // 2) شريط تنبيه «تنتهي قريباً»
-  var bar = null;
-  if (s && s.plan && s.status === "expiring") {
-    bar = ensureBanner();
-    bar.style.background = "#b07d18";
-    bar.textContent = "💳 الاشتراك: " + (s.label || s.plan) + " — " + (s.status_label || "")
-      + (typeof s.days === "number" ? " (" + s.days + " يوم)" : "");
-  } else if ((bar = document.getElementById(BANNER_ID))) {
-    bar.remove();
-  }
-  if (lock && lock.style.display === "flex") return; // القفل يغني عن الإخفاء
-  // 3) إخفاء أقسام الميزات المطفأة
-  Object.keys(FEAT_VIEWS).forEach(function(k){
-    var off = (f[k] === false || f[k] === 0);
-    var view = document.getElementById(FEAT_VIEWS[k]);
-    var tab = document.querySelector('nav.tabs button[data-v="' + FEAT_VIEWS[k] + '"]');
-    if (off) {
-      if (tab) tab.style.display = "none";
-      if (view) {
-        if (view.classList.contains("on")) {
-          var home = document.querySelector('nav.tabs button[data-v="v-home"]');
-          if (home) home.click();
-        }
-        view.style.display = "none";
-      }
-    } else {
-      if (tab) tab.style.display = "";
-      if (view) view.style.display = "";
-    }
-  });
-  var add = document.getElementById("btnAddProd");
-  if (add && f.inventory_write === false) add.style.display = "none";
-  var low = document.getElementById("cardLow");
-  if (low && f.alerts_pulse === false) low.style.display = "none";
-}
-async function sync(){
-  try {
-    var r = await fetch("/api/features", { credentials: "same-origin" });
-    if (r.status === 401) return;           /* زائر غير مسجّل — بلا خريطة */
-    if (!r.ok) return;
-    var d = await r.json();
-    apply(d.features || {}, d.subscription || {});
-  } catch (e) { /* بلا صوت — الواجهة تعمل بلا خريطة */ }
-}
-sync();
-setInterval(sync, 30000);
-document.addEventListener("visibilitychange", function(){
-  if (!document.hidden) sync();
-});
-})();
 </script>
 </body>
 </html>
