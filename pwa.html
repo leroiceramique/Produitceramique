@@ -1384,7 +1384,6 @@ function showApp(me) {
   } catch (e120) {}
   $("#login").style.display = "none"; $("#app").style.display = "flex";
   applyPerms();
-  panelUiShow(me);   /* خ9: حالة اللوحة — إيقاف كامل أو تذكير اشتراك (تذكير فقط) */
   /* v178: بطاقة الثيمات الشخصية للجميع — اختيارك يخصّك وحدك */
   const _oc = $("#orgThemeCard"); if (_oc) { _oc.style.display = ""; renderOrgThemeGrid(); }
   switchView("v-home");
@@ -1396,42 +1395,6 @@ function showApp(me) {
    مستخدماً وكان تطبيقه مفتوحاً في الذاكرة ظل يرى فئته القديمة إلى أن
    يُغلق التطبيق كلياً. الآن: مزامنة عند كل عودة للتطبيق + دورياً كل
    دقيقتين — وأي تغيير في الفئة يُطبَّق حياً مع تنبيه واضح. */
-/* ─── خ9: بوابة لوحة الشركات — إيقاف كامل أو تذكير اشتراك ───
-   me.panel يأتي من الخادم: company_status=paused → شاشة إيقاف كاملة
-   فوق كل شيء (زر إعادة المحاولة فقط). الاشتراك expiring/expired →
-   بانر تذكير ذهبي — تذكير فقط بوجوب الدفع اليدوي لمزود الخدمة،
-   لا حواجز دفع ولا بوابات مالية ولا إيقاف تلقائي أبداً. */
-function panelUiShow(me) {
-  try {
-    const _old = document.getElementById("panelGate");
-    if (_old) _old.remove();
-    const p = me && me.panel;
-    if (p && p.company_status === "paused") {
-      const o = document.createElement("div");
-      o.id = "panelGate";
-      o.style.cssText = "position:fixed;inset:0;background:rgba(10,12,20,.94);z-index:99999;display:flex;align-items:center;justify-content:center;padding:20px";
-      o.innerHTML = '<div style="max-width:430px;width:100%;background:#fffdf8;border:1px solid #eadfc8;border-radius:16px;padding:26px 22px;text-align:center">'
-        + '<div style="font-size:46px;line-height:1">⛔</div>'
-        + '<h3 style="margin:12px 0 8px;color:#231a08;font-size:18px">الخدمة موقوفة مؤقتاً</h3>'
-        + '<p style="color:#8a7a5c;font-size:14px;line-height:1.9;margin:0">أوقف مالك خدمة المخزون هذه الخدمة مؤقتاً من لوحة الإدارة.<br>للتجديد أو الاستفسار تواصل مع مزود الخدمة — الدفع يدوي خارج التطبيق.</p>'
-        + '<button onclick="location.reload()" style="margin-top:14px;background:#c99a2e;color:#fff;border:none;border-radius:10px;padding:11px 26px;font-size:14px;cursor:pointer">🔄 إعادة المحاولة</button></div>';
-      document.body.appendChild(o);
-      return;
-    }
-    if (p && p.active && (p.subscription_status === "expiring" || p.subscription_status === "expired")) {
-      const days = (typeof p.days_left === "number") ? p.days_left : null;
-      const msg = (p.subscription_status === "expired")
-        ? "🔔 تذكير: انتهت صلاحية اشتراكك — يرجى تجديد الدفع مع مزود الخدمة (الدفع يدوي خارج التطبيق). التطبيق يعمل، والإيقاف قرار إداري يدوي فقط."
-        : "🔔 تذكير: اشتراكك ينتهي " + (days != null ? "بعد " + days + " يوم" : "قريباً") + " — يرجى تجديد الدفع مع مزود الخدمة قبل انتهاء الصلاحية (الدفع يدوي خارج التطبيق).";
-      const b = document.createElement("div");
-      b.id = "panelGate";
-      b.style.cssText = "position:sticky;top:0;z-index:900;background:#fff7dd;border-bottom:1px solid #eadfc8;color:#7a5c1e;font-size:13px;padding:10px 16px;text-align:center;line-height:1.8";
-      b.textContent = msg;
-      const app = document.getElementById("app");
-      if (app) app.insertBefore(b, app.firstChild);
-    }
-  } catch (e9) {}
-}
 S.permsSync = { t: 0, busy: false };
 function refreshPerms(force) {
   if (!S.user || S.permsSync.busy) return;
@@ -1441,7 +1404,6 @@ function refreshPerms(force) {
   api("/api/me", { noCache: true }).then((me) => {
     S.permsSync.t = Date.now();
     if (!me || !me.user) return;
-    panelUiShow(me);   /* خ9: تحديث حالة اللوحة مع كل مزامنة */
     const prevRole = S.user.role;
     const prevPerms = JSON.stringify(S.perms || {});
     const nextPerms = JSON.stringify(me.perms || {});
