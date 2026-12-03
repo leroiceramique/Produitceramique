@@ -1746,7 +1746,7 @@ function panelUiShow(me) {
       o.innerHTML = '<div style="max-width:430px;width:100%;background:#fffdf8;border:1px solid #eadfc8;border-radius:16px;padding:26px 22px;text-align:center">'
         + '<div style="font-size:46px;line-height:1">⛔</div>'
         + '<h3 style="margin:12px 0 8px;color:#231a08;font-size:18px">الخدمة موقوفة مؤقتاً</h3>'
-        + '<p style="color:#8a7a5c;font-size:14px;line-height:1.9;margin:0">أوقف مالك خدمة المخزون هذه الخدمة مؤقتاً من لوحة الإدارة.<br>للتجديد أو الاستفسار تواصل مع مزود الخدمة — الدفع يدوي خارج التطبيق.</p>'
+        + '<p style="color:#8a7a5c;font-size:14px;line-height:1.9;margin:0">أوقفت الإدارة هذه الخدمة مؤقتاً.<br>للتجديد أو الاستفسار تواصل مع مزود الخدمة.</p>'
         + '<button onclick="location.reload()" style="margin-top:14px;background:#c99a2e;color:#fff;border:none;border-radius:10px;padding:11px 26px;font-size:14px;cursor:pointer">🔄 إعادة المحاولة</button></div>';
       document.body.appendChild(o);
       return;
@@ -1769,8 +1769,8 @@ function panelUiShow(me) {
         if (expired || (days != null && days <= 3)) {
           const _dfmt = (d) => (d === 1 ? "يوم واحد" : d === 2 ? "يومين" : d + " أيام");
           const msg = expired
-            ? "🔔 تنبيه المدير: انتهى اشتراك الشركة" + (_end ? " بتاريخ " + _end : "") + " — يرجى التجديد مع مزود الخدمة (الدفع يدوي خارج التطبيق). التطبيق يعمل، والإيقاف قرار إداري يدوي فقط."
-            : "🔔 تنبيه المدير: اشتراك الشركة ينتهي " + (days != null ? (days === 0 ? "اليوم" : "بعد " + _dfmt(days)) : "قريباً") + (_end ? " — بتاريخ " + _end : "") + " — يرجى تجديد الدفع مع مزود الخدمة قبل انتهاء الصلاحية (الدفع يدوي خارج التطبيق).";
+            ? "🔔 تنبيه المدير: انتهى اشتراك الشركة" + (_end ? " بتاريخ " + _end : "") + " — يُرجى التجديد مع مزود الخدمة."
+            : "🔔 تنبيه المدير: اشتراك الشركة ينتهي " + (days != null ? (days === 0 ? "اليوم" : "بعد " + _dfmt(days)) : "قريباً") + (_end ? " (بتاريخ " + _end + ")" : "") + " — يُرجى التجديد مع مزود الخدمة.";
           const b = document.createElement("div");
           b.id = "panelGate";
           b.style.cssText = expired
