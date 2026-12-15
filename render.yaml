@@ -50,3 +50,18 @@ services:
         sync: false
       - key: AUTO_BACKUP_HOUR
         sync: false
+
+      # ═══ Le Roi AI (P1) — متغيرات الوكيل: القراءة فقط ═══
+      # LEROI_AI_API_KEY يُضبط قيمته الحقيقية من dashboard.render.com بعد أول نشر
+      - key: LEROI_AI_API_KEY
+        sync: false
+      - key: LEROI_AI_MODEL
+        value: glm-4.5-flash
+      - key: LEROI_AI_ENABLED
+        value: "1"
+      - key: LEROI_AI_BUDGET_USD
+        value: "20"
+      - key: LEROI_AI_DAILY_TOKENS_IN
+        value: "20000"
+      - key: LEROI_AI_DAILY_TOKENS_OUT
+        value: "5000"
