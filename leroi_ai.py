@@ -3234,6 +3234,54 @@ async def _h_capabilities(request):
                   "capabilities": _user_capabilities(user)})
 
 
+# ═══════════════ v242: التحديث الرسمي للتطبيق — /app/version.json + /app/latest.apk ═══════════════
+# التطبيق الأصلي (Le Roi AI APK) يفحص هذا المسار عند كل فتح، وعند وجود نسخة
+# أحدث ينزّل APK عبر مدير التنزيل النظامي ويثبته فوق النسخة الحالية بلا حذف.
+# ضع ملف LeRoi-AI-Assistant-vX.Y.apk بجانب leroi_ai.py (أو اضبط LEROI_APK_PATH)
+# وحدّث app_version.json — ولا شيء آخر مطلوب.
+
+def _app_apk_path():
+    """مسار ملف APK على القرص: متغير البيئة LEROI_APK_PATH أو الملفات الافتراضية بجانب السكربت."""
+    p = os.getenv("LEROI_APK_PATH", "").strip()
+    if p and os.path.isfile(p):
+        return p
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("LeRoi-AI-Assistant-v1.2.apk", "LeRoi-AI-Assistant.apk", "latest.apk"):
+        cand = os.path.join(here, name)
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+async def _h_app_version(request):
+    """GET /app/version.json — بيان نسخة APK: versionCode/versionName/apk/notes.
+    يقرأ app_version.json بجانب السكربت إن وُجد وإلا يعيد القيمة المدمجة."""
+    data = {"versionCode": 3, "versionName": "1.2", "apk": "/app/latest.apk",
+            "notes": "قائمة صلاحيات نظيفة تمر من Play Protect + واجهة مساعد أصيلة "
+                     "بنمط Google Assistant + تحديث عبر مدير تنزيل النظام بلا حذف"}
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "app_version.json"), "r", encoding="utf-8") as f:
+            disk = json.load(f)
+        if isinstance(disk, dict) and disk.get("versionCode"):
+            data.update(disk)
+    except Exception:
+        pass
+    return _json(data)
+
+
+async def _h_app_apk(request):
+    """GET /app/latest.apk — ملف التطبيق للتثبيت فوق النسخة الحالية (نفس التوقيع)."""
+    from aiohttp import web
+    p = _app_apk_path()
+    if not p:
+        return _json({"error": "ملف APK غير مرفوع على الخادم — ضع LeRoi-AI-Assistant-v1.2.apk "
+                               "بجانب leroi_ai.py أو اضبط LEROI_APK_PATH"}, 404)
+    return web.FileResponse(p, headers={
+        "Content-Type": "application/vnd.android.package-archive",
+        "Content-Disposition": "attachment; filename=LeRoi-AI-Assistant.apk"})
+
+
 def register_routes(app):
     """تسجيل مسارات الوكيل على تطبيق aiohttp الحالي (webhook أو polling).
     v236: تبثّ وحدة Companion من هنا أيضاً — bot.py يستدعي هذه الدالة أصلاً،
@@ -3250,7 +3298,9 @@ def register_routes(app):
     app.router.add_get("/api/agent/capabilities", _h_capabilities)  # v240: القدرات الحقيقية
     app.router.add_get("/assistant", _h_assistant)      # v237: المساعد المستقل للنوافذ العائمة
     app.router.add_get("/voice", _h_voice_page)         # v240: بطاقة الصوت للفقاعة
-    _LOG.info("%s routes registered: 8 API + /assistant + /voice + voice=%s + write tools=%s",
+    app.router.add_get("/app/version.json", _h_app_version)  # v242: فحص تحديث APK
+    app.router.add_get("/app/latest.apk", _h_app_apk)        # v242: تنزيل APK للتحديث
+    _LOG.info("%s routes registered: 8 API + /assistant + /voice + /app/* + voice=%s + write tools=%s",
               MARKER, bool(CFG["gemini_key"]), CFG["write_enabled"])
     try:
         _start_probe()                                   # v238: مسبار الصحة
