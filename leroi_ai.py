@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from collections import deque
 
@@ -40,7 +41,7 @@ import aiohttp
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "p2.2"
+AGENT_VERSION = "p2.3"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -57,12 +58,21 @@ CFG = {
     "hist_msgs": 12,
     "search_limit": 10,  # v235: عدد نتائج البحث الافتراضي — 10 بدلاً من 6/5 (متغير LEROI_AI_SEARCH_LIMIT)
     # v236: تعدد المزودين + بوابة الكتابة (بلا مفتاح Gemini يبقى كل شيء كما كان)
-    "provider": "glm",        # الأساسي: glm أو gemini (LEROI_AI_PROVIDER)
+    "provider": "gemini",     # الأساسي: gemini أو groq أو glm (LEROI_AI_PROVIDER — الفارغ يعني الاختيار التلقائي)
     "fallback": True,         # التحول التلقائي للمزود البديل (LEROI_AI_FALLBACK)
     "gemini_key": "",
     "gemini_base": "https://generativelanguage.googleapis.com/v1beta/openai",
     "gemini_model": "gemini-3.8-flash",
     "write_enabled": True,    # أوامر الكتابة عبر المحادثة (LEROI_AI_WRITE_ENABLED)
+    # ═══ v238: استقرار المحركات — جلسة مشتركة + مهلات مقسمة + Groq بديل حقيقي ═══
+    "groq_key": "",           # GROQ_API_KEY — مجاني فعلياً، OpenAI-compatible
+    "groq_base": "https://api.groq.com/openai/v1",
+    "groq_model": "llama-3.3-70b-versatile",
+    "connect_timeout": 8,     # ثوانٍ مهلة المصافحة وحدها (DNS+TLS) — تفصل تعثر الشبكة عن بطء النموذج
+    "attempt_timeout": 30,    # ثوانٍ سقف كل محاولة مزود — بدل 45s يعلق المستخدم
+    "msg_budget": 75,         # ثوانٍ سقف الرسالة كلها (كل المحاولات) قبل التحول للقواعد المحلية
+    "probe": True,            # مسبار صحة TCP كل 60ث يمسح التهدئة عند عودة المزود (LEROI_AI_PROBE)
+    "probe_sec": 60,
 }
 
 # أسعار تقديرية للتكلفة بالدولار لكل مليون توكن (دخل، خرج) — تُستخدم للقياس فقط
@@ -76,6 +86,11 @@ PRICE = {
     # v236: أسعار تقديرية لGemini (دولار لكل مليون توكن) — للقياس في agent_usage فقط
     "gemini-3.8-flash": (0.75, 3.75),
     "gemini-2.5-flash": (0.30, 2.50),
+    # v238: أسعار تقديرية لGroq — ضمن الحصة المجانية فالتكلفة الفعلية صفر
+    "llama-3.3-70b-versatile": (0.59, 0.79),
+    "openai/gpt-oss-120b": (0.15, 0.75),
+    "openai/gpt-oss-20b": (0.10, 0.50),
+    "llama-3.1-8b-instant": (0.05, 0.08),
 }
 
 
@@ -108,14 +123,38 @@ def _read_env():
     CFG["llm_timeout"] = _i("LEROI_AI_LLM_TIMEOUT", 45)
     CFG["search_limit"] = max(1, min(20, _i("LEROI_AI_SEARCH_LIMIT", 10)))
     # v236: تعدد المزودين + بوابة الكتابة
-    prov = _s("LEROI_AI_PROVIDER", "glm").strip().lower()
-    CFG["provider"] = prov if prov in ("glm", "gemini") else "glm"
+    prov = _s("LEROI_AI_PROVIDER", "").strip().lower()
+    # v238: الفارغ = اختيار تلقائي بحسب المفاتيح المتاحة (gemini ثم groq ثم glm)
+    if prov not in ("gemini", "groq", "glm"):
+        prov = ""
+    CFG["provider"] = prov
     CFG["fallback"] = _s("LEROI_AI_FALLBACK", "1") not in ("0", "false", "no")
     CFG["gemini_key"] = _s("GEMINI_API_KEY", "")
     CFG["gemini_base"] = _s("GEMINI_API_BASE",
                             "https://generativelanguage.googleapis.com/v1beta/openai")
     CFG["gemini_model"] = _s("GEMINI_MODEL", "gemini-3.8-flash")
     CFG["write_enabled"] = _s("LEROI_AI_WRITE_ENABLED", "1") not in ("0", "false", "no")
+    # ═══ v238: استقرار المحركات ═══
+    CFG["groq_key"] = _s("GROQ_API_KEY", "")
+    CFG["groq_base"] = _s("GROQ_API_BASE", "https://api.groq.com/openai/v1")
+    CFG["groq_model"] = _s("GROQ_MODEL", "llama-3.3-70b-versatile")
+    CFG["connect_timeout"] = max(2, _i("LEROI_AI_CONNECT_TIMEOUT", 8))
+    CFG["attempt_timeout"] = max(5, _i("LEROI_AI_ATTEMPT_TIMEOUT", 30))
+    CFG["msg_budget"] = max(20, _i("LEROI_AI_MSG_BUDGET", 75))
+    CFG["probe"] = _s("LEROI_AI_PROBE", "1") not in ("0", "false", "no")
+    CFG["probe_sec"] = max(30, _i("LEROI_AI_PROBE_SEC", 60))
+
+
+def _provider_order():
+    """v238: ترتيب السلسلة الافتراضي — المضبوط صراحة أولاً، وإلا بالأولوية:
+    gemini (أثبت استقراره) ← groq (بديل مجاني موثوق) ← glm (إرث اختياري)."""
+    if CFG["provider"]:
+        return [CFG["provider"]]
+    if CFG["gemini_key"]:
+        return ["gemini", "groq", "glm"]
+    if CFG["groq_key"]:
+        return ["groq", "gemini", "glm"]
+    return ["glm"]
 
 
 # ═══════════════ 2) وصول محايد إلى وحدات التطبيق (بلا استيراد دائري) ═══════════════
@@ -791,25 +830,148 @@ _COOLDOWN_SEC = 90
 
 # v237: شفاء ذاتي لاسم النموذج — عند رفض المزود للاسم المضبوط (400/404)
 # تُجرّب مرشحات معروفة، والناجح يُحفظ هنا حتى لا تفشل الرسالة التالية بنفس السبب.
+# v238: سلسلة groq بأسماء متاحة فعلاً في الحصة المجانية (المُفعّل أولأ يُحفظ في _WORKING_MODEL)
 _WORKING_MODEL = {}
 _MODEL_ALTS = {
     "glm": ("glm-5.3-flash", "glm-4.6-flash", "glm-4.5-flash"),
     "gemini": ("gemini-2.5-flash", "gemini-2.0-flash"),
+    "groq": ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.1-8b-instant"),
 }
 _MODEL_ERR_RX = re.compile(r"http-(400|404)")
 
 
+# ═══ v238: مسبار الصحة — يكتشف عودة المزود ويمسح تهدئته دون انتظار رسالة ═══
+_PROBE_STATE = {"ok": {}}          # اسم المزود → آخر نتيجة TCP (True/False/ناقص)
+_PROBE_THREAD = None
+_PROBE_LOCK = threading.Lock()
+
+
+def _probe_hosts():
+    """المضيفون للفحص TCP — من مضيف base المضبوط فعلياً (بلا أي سر في السجل)."""
+    hosts = {}
+    for name in ("gemini", "groq", "glm"):
+        base = {"gemini": CFG.get("gemini_base"), "groq": CFG.get("groq_base"),
+                "glm": CFG.get("base")}.get(name) or ""
+        m = re.match(r"https?://([^/:]+)", base)
+        if m and (CFG.get("gemini_key") if name == "gemini"
+                  else CFG.get("groq_key") if name == "groq" else CFG.get("key")):
+            hosts[name] = m.group(1)
+    return hosts
+
+
+def _probe_once(host):
+    """اتصال TCP واحد (443) بمهلة قصيرة — يكشف DNS/TLS/جدار دون استهلاك حصة النموذج."""
+    import socket
+    try:
+        with socket.create_connection((host, 443), timeout=5.0):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_worker():
+    """حلقة المسبار: كل probe_sec ثانية يفحص كل مزود مضبوط؛
+    العودة → مسح التهدئة فوراً (استعادة تلقائية بعد انقطاع/استيقاظ Render)،
+    فشل 3 مرات متتالية → تهدئة تمنع الرسائل القادمة من إهدار مهلة كاملة عليه."""
+    fails = {}
+    while True:
+        time.sleep(max(30, int(CFG.get("probe_sec") or 60)))
+        try:
+            for name, host in _probe_hosts().items():
+                ok = _probe_once(host)
+                _PROBE_STATE["ok"][name] = ok
+                if ok:
+                    if fails.pop(name, 0) or _COOLDOWN.pop(name, None):
+                        _LOG.info("%s probe: %s reachable → cooldown cleared", MARKER, name)
+                    fails[name] = 0
+                else:
+                    fails[name] = fails.get(name, 0) + 1
+                    if fails[name] == 3 and name not in _COOLDOWN:
+                        _COOLDOWN[name] = time.time() + _COOLDOWN_SEC
+                        _LOG.warning("%s probe: %s unreachable x3 → cooldown", MARKER, name)
+        except Exception as e:
+            _LOG.warning("%s probe cycle failed: %r", MARKER, e)
+
+
+def _start_probe():
+    """يبدأ المسبار مرة واحدة من register_routes (خيط daemon — لا يمس لوب التطبيق)."""
+    global _PROBE_THREAD
+    if not CFG.get("probe"):
+        return False
+    with _PROBE_LOCK:
+        if _PROBE_THREAD and _PROBE_THREAD.is_alive():
+            return False
+        _PROBE_THREAD = threading.Thread(target=_probe_worker, name="leroi-ai-probe", daemon=True)
+        _PROBE_THREAD.start()
+        _LOG.info("%s provider probe started (every %ss)", MARKER, CFG.get("probe_sec"))
+        return True
+
+
+# ═══ v238: جلسة HTTP مشتركة — إعادة استخدام الاتصالات (TCP/TLS) بدل جلسة لكل استدعاء ═══
+# السبب الجذري المحسوب: جلسة جديدة لكل رسالة = مصافحة DNS+TLS كل مرة، وبعد استيقاظ
+# خدمة Render المجانية تتضاعف التأخيرات وتبدو «المحركان Timeout». الجلسة المشتركة
+# مع pool اتصالات + مهلة اتصال قصيرة تعيد الاستخدام وتفشل بسرعة عند تعثر الشبكة.
+_HTTP = {"session": None, "loop": None}
+_HTTP_LOCK = threading.Lock()
+
+
+def _http_limits():
+    return aiohttp.ClientTimeout(total=min(int(CFG.get("attempt_timeout") or 30),
+                                           int(CFG.get("llm_timeout") or 45)),
+                                 sock_connect=int(CFG.get("connect_timeout") or 8),
+                                 connect=int(CFG.get("connect_timeout") or 8))
+
+
+async def _get_session():
+    """جلسة aiohttp واحدة لكل حلقة أحداث — pool محدود، keepalive، وقرار DNS آمن.
+    إذا تغيّرت الحلقة (اختبار/إعادة تشغيل) تُبنى جلسة جديدة والقديمة تُغلق بهدوء.
+    دفاعي مع أي كائن بلا خاصية closed (اختبارات وهمية) — يعامله كغير قابل لإعادة الاستخدام."""
+    loop = asyncio.get_running_loop()
+    s = None
+    with _HTTP_LOCK:
+        s = _HTTP["session"]
+        if s is not None and _HTTP["loop"] is loop and getattr(s, "closed", True) is False:
+            return s
+    if s is not None and getattr(s, "closed", True) is False:
+        try:
+            await s.close()
+        except Exception:
+            pass
+    new = aiohttp.ClientSession(
+        timeout=_http_limits(),
+        connector=aiohttp.TCPConnector(limit=8, ttl_dns_cache=300,
+                                       keepalive_timeout=60))
+    with _HTTP_LOCK:
+        _HTTP["session"] = new
+        _HTTP["loop"] = loop
+        return new
+
+
+async def _close_session():
+    with _HTTP_LOCK:
+        s, _HTTP["session"], _HTTP["loop"] = _HTTP["session"], None, None
+    if s is not None and not s.closed:
+        try:
+            await s.close()
+        except Exception:
+            pass
+
+
 def _providers():
-    """قائمة المزودين الجاهزين بالترتيب: الأساسي ثم البديل (بلا تكرار أو مفتاح فارغ)."""
+    """قائمة المزودين الجاهزين بالترتيب (v238): المضبوط صراحة أولاً وإلا
+    gemini ← groq ← glm بحسب المفاتيح المتاحة — بلا تكرار أو مفتاح فارغ."""
     pool = {
         "glm": {"name": "glm", "key": CFG["key"], "base": CFG["base"], "model": CFG["model"]},
         "gemini": {"name": "gemini", "key": CFG["gemini_key"], "base": CFG["gemini_base"],
                    "model": CFG["gemini_model"]},
+        "groq": {"name": "groq", "key": CFG["groq_key"], "base": CFG["groq_base"],
+                 "model": CFG["groq_model"]},
     }
-    order = [CFG["provider"]]
-    other = "gemini" if CFG["provider"] == "glm" else "glm"
+    order = _provider_order()
     if CFG["fallback"]:
-        order.append(other)
+        for n in ("gemini", "groq", "glm"):
+            if n not in order:
+                order.append(n)
     out = []
     for n in order:
         p = pool.get(n)
@@ -825,25 +987,30 @@ def _cost(model, tin, tout):
 
 async def _llm_once(p, messages, tools, timeout=None):
     """استدعاء واحد لمزود محدد — يعيد (message, usage) أو يرفع LLMError.
-    v236.1: أخطاء النقل (DNS/اتصال/مهلة/جسم غير JSON) كانت تتسرب فوق LLMError
-    فتصل للمعالج العام وتظهر «خلل غير متوقع» للمستخدم — الآن كل فشل نقل يتحول
-    LLMError ويتحول المسار للبديل ثم للقواعد المحلية بلا انقطاع.
-    v237: مهلة خاصة اختيارية — نقطة التشخيص تستخدم 20 ثانية بدل مهلة الرسائل."""
+    v236.1: أخطاء النقل (DNS/اتصال/مهلة/جسم غير JSON) تتحول LLMError — بلا تسريب.
+    v237: مهلة خاصة اختيارية — نقطة التشخيص تستخدم 20 ثانية بدل مهلة الرسائل.
+    v238: جلسة مشتركة (إعادة استخدام اتصالات) + مهلة مقسمة (اتصال 8s / إجمالي 30s)
+    فالتعثر الشبكي يفشل بسرعة ويتحول للبديل بدل تعليق المستخدم 45 ثانية."""
     payload = {"model": p["model"], "messages": messages,
                "temperature": 0.2, "max_tokens": 900, "tool_choice": "auto"}
     if tools:
         payload["tools"] = tools
-    timeout = aiohttp.ClientTimeout(total=max(5, int(timeout or CFG["llm_timeout"])))
+    if timeout:
+        ct = aiohttp.ClientTimeout(total=max(5, int(timeout)),
+                                   connect=int(CFG.get("connect_timeout") or 8))
+    else:
+        ct = _http_limits()
+    s = await _get_session()
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as s:
-            async with s.post(p["base"].rstrip("/") + "/chat/completions",
-                              json=payload,
-                              headers={"Authorization": "Bearer " + p["key"],
-                                       "Content-Type": "application/json"}) as r:
-                if r.status != 200:
-                    body = (await r.text())[:200]
-                    raise LLMError("%s http-%s %s" % (p["name"], r.status, mask_secrets(body)))
-                data = await r.json()
+        async with s.post(p["base"].rstrip("/") + "/chat/completions",
+                          json=payload,
+                          headers={"Authorization": "Bearer " + p["key"],
+                                   "Content-Type": "application/json"},
+                          timeout=ct) as r:
+            if r.status != 200:
+                body = (await r.text())[:200]
+                raise LLMError("%s http-%s %s" % (p["name"], r.status, mask_secrets(body)))
+            data = await r.json()
     except LLMError:
         raise
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
@@ -870,20 +1037,26 @@ async def _llm(messages, tools):
     """يجرّب المزودين بالترتيب: الأساسي ثم البديل عند فشل الأول (خطأ/حصة/مهلة).
     المزود الذي يفشل يدخل تهدئة 90 ثانية حتى لا يُهدر زمن كل رسالة عليه،
     وعند نجاح أحدهم يُسجل اسمه ونموذجه للعرض وفي سجل الاستهلاك.
-    v237: داخل كل مزود تُجرّب سلسلة نماذج (_model_chain) عند رفض الاسم 400/404
-    فقط — أخطاء المفتاح/الحصة/الشبكة تنتقل للمزود البديل مباشرة."""
+    v237: داخل كل مزود تُجرّب سلسلة نماذج (_model_chain) عند رفض الاسم 400/404 فقط.
+    v238: ميزانية الرسالة (msg_budget ث) — تجاوزها يوقف تجربة مزودين جدد فوراً
+    ليعود المستخدم رداً من القواعد المحلية بدل انتظار سلاسل مهلات متتالية."""
     provs = _providers()
     if not provs:
         raise LLMError("no-key")
+    t0 = time.time()
     for p in provs:
         if _COOLDOWN.get(p["name"], 0) > time.time():
             continue
+        if (time.time() - t0) > float(CFG.get("msg_budget") or 75):
+            _LOG.warning("%s msg budget exhausted before %s → failover", MARKER, p["name"])
+            break
         last_err = None
         for m in _model_chain(p["name"], p["model"]):
             try:
                 msg, usage = await _llm_once(dict(p, model=m), messages, tools)
                 _WORKING_MODEL[p["name"]] = m
                 _COOLDOWN.pop(p["name"], None)
+                _PROBE_STATE["ok"][p["name"]] = True
                 _LAST_PROVIDER["name"] = p["name"]
                 _LAST_PROVIDER["model"] = m
                 return msg, usage
@@ -900,8 +1073,9 @@ async def _llm(messages, tools):
         if last_err:
             _COOLDOWN[p["name"]] = time.time() + _COOLDOWN_SEC
             _LOG.warning("%s provider %s failed → failover: %r", MARKER, p["name"], last_err)
-    # كل المزودين في تهدئة — محاولة أخيرة إجبارية بالأساسي بدل الرفض الفوري
-    p = provs[0]
+    # كل المزودين في تهدئة — محاولة أخيرة إجبارية بالأولوية المضبوطة بدل الرفض الفوري
+    order = [q for q in provs if _COOLDOWN.get(q["name"], 0) <= time.time()]
+    p = (order or provs)[0]
     m = _WORKING_MODEL.get(p["name"]) or p["model"]
     try:
         msg, usage = await _llm_once(dict(p, model=m), messages, tools)
@@ -1425,16 +1599,21 @@ async def _h_status(request):
         return err
     tin, tout = await _bot()._pwa_run(_daily_usage, user.get("id") or 0)
     cap_in = int(float(_get_setting("leroi_ai.daily_in", CFG["daily_in"])))
+    has_llm = bool(CFG["key"] or CFG["gemini_key"] or CFG["groq_key"])
     return _json({"ok": True, "phase": PHASE, "version": AGENT_VERSION, "model": CFG["model"],
-                  "engine": "llm" if (CFG["key"] or CFG["gemini_key"]) else "local",
-                  "engine_reason": ("" if (CFG["key"] or CFG["gemini_key"])
-                                    else "لا يوجد مفتاح AI مضبوط على الخادم — أضف LEROI_AI_API_KEY "
-                                         "وGEMINI_API_KEY من dashboard.render.com ثم انشر"),
-                  "key_present": bool(CFG["key"]),
-                  "providers": {"primary": CFG["provider"], "fallback": bool(CFG["fallback"]),
+                  "engine": "llm" if has_llm else "local",
+                  "engine_reason": ("" if has_llm
+                                    else "لا يوجد مفتاح AI مضبوط على الخادم — أضف GEMINI_API_KEY "
+                                         "أو GROQ_API_KEY من dashboard.render.com ثم انشر"),
+                  "key_present": bool(CFG["key"] or CFG["gemini_key"] or CFG["groq_key"]),
+                  "providers": {"primary": (_provider_order()[0] if CFG.get("provider") else "auto"),
+                                "fallback": bool(CFG["fallback"]),
                                 "glm_present": bool(CFG["key"]),
                                 "gemini_present": bool(CFG["gemini_key"]),
-                                "gemini_model": CFG["gemini_model"]},
+                                "gemini_model": CFG["gemini_model"],
+                                "groq_present": bool(CFG["groq_key"]),
+                                "groq_model": CFG["groq_model"]},
+                  "voice": bool(CFG["gemini_key"]),
                   "write_enabled": bool(CFG["write_enabled"]),
                   "tools": sorted(_TOOLS.keys()),
                   "today": {"tokens_in": tin, "tokens_out": tout, "cap_in": cap_in},
@@ -1452,9 +1631,11 @@ async def _h_diag(request):
         return err
     msgs = [{"role": "user", "content": "ping"}]
     pool = (
-        {"name": "glm", "key": CFG["key"], "base": CFG["base"], "model": CFG["model"]},
         {"name": "gemini", "key": CFG["gemini_key"], "base": CFG["gemini_base"],
          "model": CFG["gemini_model"]},
+        {"name": "groq", "key": CFG["groq_key"], "base": CFG["groq_base"],
+         "model": CFG["groq_model"]},
+        {"name": "glm", "key": CFG["key"], "base": CFG["base"], "model": CFG["model"]},
     )
     out = []
     for p in pool:
@@ -1479,7 +1660,114 @@ async def _h_diag(request):
                   "working_models": dict(_WORKING_MODEL),
                   "cooldown_left": {k: max(0, int(v - time.time())) for k, v in _COOLDOWN.items()},
                   "provider_order": [p["name"] for p in _providers()],
+                  "probe": dict(_PROBE_STATE["ok"]),
+                  "voice": {"enabled": bool(CFG["gemini_key"]), "max_b64": _VOICE_MAX_B64},
                   "write_enabled": bool(CFG["write_enabled"])})
+
+
+# ═══ v238: المسار الصوتي الخادمي — إصلاح جذري للميكروفون ═══
+# السبب الجذري الموثق في تقرير v238: WebView الأندرويد لا يطبق Web Speech API أصلاً
+# (زر الميكروفون يُخفى أو يفشل داخل APK)، وفي المتصفح تعتمد خدمة Google لكل جهاز
+# (service-not-allowed / network / لغة غير مدعومة). الحل: تسجيل صوت عادي
+# (getUserMedia+MediaRecorder يعملان في كل متصفح حديث وWebView عند منح الإذن)
+# → إرسال الصوت هنا → Gemini يفهم الصوت مباشرة (يدعم العربية والدارجة) → النص
+# يدخل نفس دورة handle_message (الأدوات والتأكيد والتدقيق كلها كما هي — طبقة واحدة).
+_VOICE_MIMES = ("audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg",
+                "audio/mp3", "audio/wav", "audio/x-wav", "audio/aac")
+_VOICE_MAX_B64 = 8_000_000          # نحو 6MB صوت خالص بعد فك base64
+_VOICE_STT_PROMPT = (
+    "You are a transcription engine. Transcribe the user's voice note verbatim. "
+    "The speech is Arabic, often Algerian Darja (الدارجة الجزائرية), possibly mixed with "
+    "French product/brand names. Write the transcription in Arabic script exactly as spoken, "
+    "keeping numbers and foreign brand names as-is. Output ONLY the transcription text — "
+    "no quotes, no explanations, no extra words. If the audio is silent or unintelligible, "
+    "output exactly: [غير مفهوم]")
+
+
+def _gemini_native_base():
+    """القاعدة الأصلية (غير واجهة OpenAI): من GEMINI_NATIVE_BASE أو اشتقاقها من gemini_base."""
+    v = os.getenv("GEMINI_NATIVE_BASE", "").strip()
+    if v:
+        return v.rstrip("/")
+    return CFG["gemini_base"].rstrip("/").removesuffix("/openai")
+
+
+async def _gemini_audio_text(audio_b64, mime):
+    """استدعاء Gemini أصلي بinline audio — يعيد النص المنطوق أو يرفع LLMError.
+    يستخدم الجلسة المشتركة نفسها مع مهلة مقسمة (اتصال قصير + إجمالي مقيّد)."""
+    if not CFG["gemini_key"]:
+        raise LLMError("no-gemini-key")
+    url = "%s/models/%s:generateContent" % (_gemini_native_base(), CFG["gemini_model"])
+    payload = {"contents": [{"parts": [{"text": _VOICE_STT_PROMPT},
+                                        {"inline_data": {"mime_type": mime, "data": audio_b64}}]}],
+               "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300}}
+    ct = aiohttp.ClientTimeout(total=min(int(CFG.get("attempt_timeout") or 30),
+                                         int(CFG.get("llm_timeout") or 45)) + 10,
+                               connect=int(CFG.get("connect_timeout") or 8))
+    s = await _get_session()
+    try:
+        async with s.post(url, json=payload,
+                          headers={"x-goog-api-key": CFG["gemini_key"],
+                                   "Content-Type": "application/json"},
+                          timeout=ct) as r:
+            if r.status != 200:
+                body = (await r.text())[:200]
+                raise LLMError("gemini-stt http-%s %s" % (r.status, mask_secrets(body)))
+            data = await r.json()
+    except LLMError:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        raise LLMError("gemini-stt net: %s" % type(e).__name__)
+    try:
+        parts = (data["candidates"][0]["content"]["parts"])
+        text = " ".join(str(p.get("text") or "") for p in parts).strip()
+    except (KeyError, IndexError, TypeError):
+        raise LLMError("gemini-stt bad-shape")
+    return text
+
+
+async def _h_voice(request):
+    """POST /api/agent/voice — جسم JSON: {audio_b64, mime, conversation_id?}.
+    يعيد: {ok, transcript, reply, conversation_id, tools, engine, provider, model}.
+    نفس الحماية والصلاحيات والتدقيق الخاصة برسالة نصية تماماً — بلا مسار موازٍ."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request)
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        return _json({"error": "جسم الطلب ليس JSON صالحاً"}, 400)
+    audio_b64 = str(body.get("audio_b64") or "").strip()
+    mime = str(body.get("mime") or "audio/webm").split(";")[0].strip().lower()
+    conv_id = body.get("conversation_id")
+    if not audio_b64:
+        return _json({"error": "لا يوجد صوت في الطلب"}, 400)
+    if len(audio_b64) > _VOICE_MAX_B64:
+        return _json({"error": "التسجيل كبير جداً — تحدث بجملة أقصر"}, 413)
+    if mime not in _VOICE_MIMES:
+        return _json({"error": "صيغة الصوت غير مدعومة"}, 415)
+    try:
+        transcript = await _gemini_audio_text(audio_b64, mime)
+    except LLMError as ex:
+        _LOG.warning("%s voice stt failed: %s", MARKER, ex)
+        return _json({"ok": False, "error": "تعذر تحويل الصوت إلى نص — تحقق من الإنترنت أو استخدم الكتابة"}, 502)
+    transcript = clean_text(transcript, 500)
+    if not transcript or transcript == "[غير مفهوم]":
+        return _json({"ok": False, "error": "لم أستطع فهم الصوت — اقترب من الميكروفون وأعد المحاولة"}, 422)
+    try:
+        out = await handle_message(user, transcript, conv_id)
+        return _json({"ok": True, "transcript": transcript, **out})
+    except AgentError as ex:
+        return _json({"ok": False, "transcript": transcript, "error": str(ex)},
+                     429 if "دقيقة" in str(ex) or "حصة" in str(ex) or "ميزانية" in str(ex) else 400)
+    except Exception as ex:
+        _LOG.warning("%s voice message failed: %s %r", MARKER, type(ex).__name__, ex, exc_info=True)
+        return _json({"ok": False, "transcript": transcript,
+                      "error": "خلل غير متوقع في الوكيل (النوع: %s) — التطبيق الأساسي سليم." % type(ex).__name__},
+                     500)
 
 
 async def _h_message(request):
@@ -1586,6 +1874,8 @@ padding-bottom:calc(8px + env(safe-area-inset-bottom))}
 #send:disabled{opacity:.5}
 #mic{background:#fff;border:1px solid #cbd5e0;border-radius:10px;font-size:16px;padding:8px 10px;cursor:pointer}
 #mic.rec{background:#b3261e;color:#fff;border-color:#b3261e;animation:p 1.1s infinite}
+#seq{background:#fff;border:1px solid #cbd5e0;border-radius:10px;font-size:14px;padding:8px 9px;cursor:pointer}
+#seq.off{opacity:.45}
 @keyframes p{50%{opacity:.55}}
 #login{position:absolute;inset:0;background:var(--bg);display:none;align-items:center;justify-content:center;padding:20px;z-index:5}
 #login .card{background:#fff;border-radius:14px;padding:20px;width:100%;max-width:340px;box-shadow:0 8px 30px rgba(0,0,0,.18)}
@@ -1604,6 +1894,7 @@ padding-bottom:calc(8px + env(safe-area-inset-bottom))}
 </div>
 <div id="msgs"></div>
 <div id="bar">
+<button id="seq" title="الاستماع المتواصل — إعادة الاستماع تلقائياً بعد كل رد">🔁</button>
 <button id="mic" aria-label="تحدث">🎙</button>
 <textarea id="txt" rows="1" placeholder="اكتب أو تحدث…"></textarea>
 <button id="send">إرسال</button>
@@ -1633,7 +1924,7 @@ function add(txt,cls){var w=document.createElement("div");w.className="m "+cls;w
 M.appendChild(w);M.scrollTop=M.scrollHeight;return w}
 function chip(s){var c=document.createElement("span");c.className="t";c.textContent=s;
 M.appendChild(c);M.scrollTop=M.scrollHeight}
-function speak(x){if(!VOICE||!TTSOK)return;try{speechSynthesis.cancel();
+function speak(x){if(!VOICE)return;try{if(window.LeroiTts&&window.LeroiTts.speak){window.LeroiTts.speak(String(x).replace(/[🛠⚙✅🎙🔊]/g,"").slice(0,400));return}}catch(e){}if(!TTSOK)return;try{speechSynthesis.cancel();
 var u=new SpeechSynthesisUtterance(String(x).replace(/[🛠⚙✅🎙🔊]/g,"").slice(0,400));
 var vs=speechSynthesis.getVoices().filter(function(v){return /^ar/i.test(v.lang)});
 if(vs.length)u.voice=vs[0];u.lang=vs.length?vs[0].lang:"ar";speechSynthesis.speak(u)}catch(e){}}
@@ -1646,34 +1937,25 @@ if(r.d.provider)chip("☁ "+r.d.provider+(r.d.model?(" · "+r.d.model):""));
 if(r.d.engine==="local")chip("⚙ القواعد المحلية — الذكاء السحابي غير متصل")}
 else{add((r.d&&r.d.error)||("فشل الطلب ("+r.status+")"),"a e")}})
 .catch(function(){w.remove();add("تعذر الاتصال — تحقق من الشبكة","a e")})
-.finally(function(){BUSY=false;S.disabled=false;T.focus()})}
+.finally(function(){BUSY=false;S.disabled=false;T.focus();try{document.dispatchEvent(new Event("leroi-done"))}catch(e){}})}
 S.addEventListener("click",send);
 T.addEventListener("keydown",function(ev){if(ev.key==="Enter"&&!ev.shiftKey){ev.preventDefault();send()}});
 MUTE.addEventListener("click",function(){VOICE=!VOICE;MUTE.textContent=VOICE?"🔊":"🔇";
 if(!VOICE&&TTSOK)speechSynthesis.cancel()});
-if(!SR){MIC.style.display="none"}
-else{var REC=null,LANGS=["ar-DZ","ar","ar-SA","ar-EG"],LI=0;
-MIC.addEventListener("click",function(){
-if(REC&&REC._on){try{REC.stop()}catch(e){}return}
-try{speechSynthesis.cancel()}catch(e){}
-try{REC=new SR();REC.lang=LANGS[LI];REC.interimResults=false;REC.maxAlternatives=1;REC._on=true;
-MIC.classList.add("rec");
-REC.onresult=function(ev){var t=(ev.results&&ev.results.length)?ev.results[ev.results.length-1][0].transcript:"";
-if(t&&t.trim()){T.value=t.trim();send()}};
-REC.onerror=function(ev){var MSG="فشل التعرف ("+ev.error+") — استخدم الكتابة";
-var MAPS={"not-allowed":"ميكروفون مرفوض — فعّل الإذن من إعدادات المتصفح لهذا الموقع",
-"service-not-allowed":"خدمة التعرف الصوتي غير متاحة هنا — استخدم الكتابة",
-"no-speech":"لم أسمع شيئاً — اقترب من الميكروفون وأعد المحاولة",
-"network":"تعذر الاتصال بخدمة التعرف الصوتي — تحقق من الإنترنت",
-"audio-capture":"لا يوجد ميكروفون بالجهاز","busy":"الميكروفون مشغول — أعد المحاولة",
-"bad-grammar":"إعدادات التعرف غير مدعومة — أعد المحاولة"};
-if(ev.error==="language-not-supported"||ev.error==="language-not-available"){
-if(LI<LANGS.length-1){LI++;MSG="سأجرب لغة أخرى ("+LANGS[LI]+") — اضغط الميكروفون من جديد"}
-else{MSG="لغة التعرف غير مدعومة في هذا المتصفح — استخدم الكتابة"}}
-else{MSG=MAPS[ev.error]||MSG}
-add(MSG,"a e")};
-REC.onend=function(){REC._on=false;MIC.classList.remove("rec")};
-REC.start()}catch(e){add("تعذر بدء الميكروفون ("+((e&&e.name)||"خطأ")+") — استخدم الكتابة","a e")}})}
+/* v238: محرك صوتي مزدوج المسار — محول الواجهة ثم الكود المشترك */
+var SEQBTN=document.getElementById("seq"),SEQ=true;
+SEQBTN.addEventListener("click",function(){SEQ=!SEQ;SEQBTN.classList.toggle("off",!SEQ);
+SEQBTN.title=SEQ?"الاستماع المتواصل مفعّل":"الاستماع المتواصل متوقف"});
+var LRA={mic:MIC,txt:T,root:(window.CERAM_API_ROOT||""),tok:tok,send:send,
+getConv:function(){return CONV},setConv:function(c){CONV=c},seq:function(){return SEQ},stopSeq:stopSeqLocal};
+function stopSeqLocal(){SEQ=false;SEQBTN.classList.add("off")}
+LRA.err=function(m){add(m,"a e")};
+LRA.say=function(m){chip(m)};
+LRA.u=function(t){return add(t,"u")};
+LRA.a=function(t){add(t,"a");speak(t)};
+LRA.meta=function(d){if(d.provider)chip("☁ "+d.provider+(d.model?(" · "+d.model):""));
+if(d.engine==="local")chip("⚙ القواعد المحلية — الذكاء السحابي غير متصل")};
+/*__MIC_ENGINE__*/
 function boot(){if(!tok()){LG.style.display="flex";return}
 LG.style.display="none";req("/api/agent/status").then(function(r){
 if(r.status===403){add("الحساب الحالي غير مصرح له باستخدام Le Roi AI.","a e");return}
@@ -1710,12 +1992,18 @@ def register_routes(app):
     _ensure_seeded()
     app.router.add_get("/api/agent/status", _h_status)
     app.router.add_post("/api/agent/message", _h_message)
+    app.router.add_post("/api/agent/voice", _h_voice)    # v238: صوت ← نص ← نفس الدورة
     app.router.add_get("/api/agent/conversations", _h_conversations)
     app.router.add_get("/api/agent/history/{cid}", _h_history)
     app.router.add_get("/api/agent/usage", _h_usage)
     app.router.add_get("/api/agent/diag", _h_diag)      # v237: تشخيص المزودين للمالك
     app.router.add_get("/assistant", _h_assistant)      # v237: المساعد المستقل للنوافذ العائمة
-    _LOG.info("%s routes registered: 6 API + /assistant + write tools=%s", MARKER, CFG["write_enabled"])
+    _LOG.info("%s routes registered: 7 API + /assistant + voice=%s + write tools=%s",
+              MARKER, bool(CFG["gemini_key"]), CFG["write_enabled"])
+    try:
+        _start_probe()                                   # v238: مسبار الصحة
+    except Exception as _pe:
+        _LOG.warning("%s probe start failed (agent unaffected): %r", MARKER, _pe)
     _attach_companion(app)
 
 
@@ -1779,6 +2067,8 @@ font-family:inherit;direction:rtl}
 #leroiSend:disabled{opacity:.5}
 #leroiMic{background:#fff;border:1px solid #cbd5e0;border-radius:10px;font-size:16px;padding:7px 10px;cursor:pointer}
 #leroiMic.rec{background:#b3261e;color:#fff;border-color:#b3261e;animation:leroiPulse 1.1s infinite}
+#leroiSeq{background:#fff;border:1px solid #cbd5e0;border-radius:10px;font-size:13px;padding:7px 9px;cursor:pointer}
+#leroiSeq.off{opacity:.45}
 @keyframes leroiPulse{50%{opacity:.55}}
 #leroiMute{background:transparent;border:none;color:#e7c76f;font-size:15px;cursor:pointer}
 @media (min-width:640px){#leroiPanel{left:14px;right:auto;width:380px;border-radius:14px;bottom:14px;height:min(72vh,540px)}
@@ -1789,6 +2079,7 @@ font-family:inherit;direction:rtl}
   <div class="leroiHead"><b>Le Roi AI</b><button id="leroiDiag" title="تشخيص مزودي الذكاء">🩺</button><button id="leroiMute" title="الرد الصوتي">🔊</button><button id="leroiClose">✕</button></div>
   <div id="leroiMsgs"></div>
   <div id="leroiBar">
+    <button id="leroiSeq" title="الاستماع المتواصل — إعادة الاستماع تلقائياً بعد كل رد">🔁</button>
     <button id="leroiMic" aria-label="تحدث إلى Le Roi" title="اضغط وتحدث — سأرسل ما قلته">🎙</button>
     <textarea id="leroiTxt" rows="1" placeholder="اكتب أو تحدث… مثال: كم بقي من السلعة كذا؟"></textarea>
     <button id="leroiSend">إرسال</button>
@@ -1846,7 +2137,7 @@ if(r.d.provider){var pc=document.createElement("span");pc.className="leroiT";pc.
 if(r.d.engine==="local"){var c=document.createElement("span");c.className="leroiT";c.textContent="⚙ القواعد المحلية — الذكاء السحابي غير متصل (زر 🩺 للتشخيص)";M.appendChild(c)}}
 else{err((r.d&&r.d.error)||("فشل الطلب ("+r.status+")"))}
 }).catch(function(){w.remove();err("تعذر الاتصال — تحقق من الشبكة")})
-.finally(function(){BUSY=false;S.disabled=false;T.focus()})}
+.finally(function(){BUSY=false;S.disabled=false;T.focus();try{document.dispatchEvent(new Event("leroi-done"))}catch(e){}})}
 S.addEventListener("click",send);
 T.addEventListener("keydown",function(ev){if(ev.key==="Enter"&&!ev.shiftKey){ev.preventDefault();send()}});
 /* ═══ v236: الصوت — ميكروفون (كلام→نص) + رد صوتي (نص→كلام) ═══
@@ -1854,8 +2145,9 @@ T.addEventListener("keydown",function(ev){if(ev.key==="Enter"&&!ev.shiftKey){ev.
 var MIC=document.getElementById("leroiMic"),MUTE=document.getElementById("leroiMute");
 var VOICE=true,TTSOK=("speechSynthesis" in window);
 var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-function ttsCancel(){try{if(TTSOK)speechSynthesis.cancel()}catch(e){}}
-function speak(txt){if(!VOICE||!TTSOK)return;try{ttsCancel();
+function ttsCancel(){try{if(window.LeroiTts&&window.LeroiTts.stop)window.LeroiTts.stop()}catch(e){}
+try{if(TTSOK)speechSynthesis.cancel()}catch(e){}}
+function speak(txt){if(!VOICE)return;try{if(window.LeroiTts&&window.LeroiTts.speak){window.LeroiTts.speak(String(txt).replace(/[🛠⚙✅🎙🔊☁]/g,"").slice(0,500));return}}catch(e){}if(!TTSOK)return;try{ttsCancel();
 var u=new SpeechSynthesisUtterance(String(txt).replace(/[🛠⚙✅🎙🔊☁]/g,"").slice(0,500));
 var vs=speechSynthesis.getVoices().filter(function(v){return /^ar/i.test(v.lang)});
 if(vs.length)u.voice=vs[0];u.lang=vs.length?vs[0].lang:"ar";speechSynthesis.speak(u)}catch(e){}}
@@ -1869,32 +2161,128 @@ if(!r.ok||!r.d||!r.d.ok){err("تعذر التشخيص");return}
 (r.d.providers||[]).forEach(function(p){add((p.ok?"✓ ":"✗ ")+p.provider+" · "+p.model+
 (p.ok?(" — مستجيب ("+p.ms+"ms)"):(" — "+p.error)),"leroiM leroiA")})})
 .catch(function(){w.remove();err("تعذر الاتصال")})});
-if(!SR){MIC.style.display="none"}
-else{var REC=null,LANGS=["ar-DZ","ar","ar-SA","ar-EG"],LI=0;
-MIC.addEventListener("click",function(){
-if(REC&&REC._on){try{REC.stop()}catch(e){}return}
-ttsCancel();
-try{REC=new SR();REC.lang=LANGS[LI];REC.interimResults=false;REC.maxAlternatives=1;REC._on=true;
-MIC.classList.add("rec");
-REC.onresult=function(ev){var t=(ev.results&&ev.results.length)?ev.results[ev.results.length-1][0].transcript:"";
-if(t&&t.trim()){T.value=t.trim();send()}};
-REC.onerror=function(ev){var MSG="فشل التعرف ("+ev.error+") — استخدم الكتابة";
-var MAPS={"not-allowed":"ميكروفون مرفوض — فعّل إذن الميكروفون لهذا الموقع من إعدادات المتصفح ثم أعد المحاولة",
-"service-not-allowed":"خدمة التعرف الصوتي غير متاحة على هذا المتصفح — استخدم الكتابة",
-"no-speech":"لم أسمع شيئاً — اقترب من الميكروفون وأعد المحاولة",
-"network":"تعذر الاتصال بخدمة التعرف الصوتي — تحقق من الإنترنت",
-"audio-capture":"لم يُعثر على ميكروفون بالجهاز","busy":"الميكروفون مشغول — أعد المحاولة",
-"bad-grammar":"إعدادات التعرف غير مدعومة — أعد المحاولة","aborted":""};
-if(ev.error==="language-not-supported"||ev.error==="language-not-available"){
-if(LI<LANGS.length-1){LI++;MSG="سأجرب لغة أخرى ("+LANGS[LI]+") — اضغط الميكروفون من جديد"}
-else{MSG="لغة التعرف غير مدعومة في هذا المتصفح — استخدم الكتابة"}}
-else{MSG=MAPS[ev.error]||MSG}
-if(MSG)err(MSG)};
-REC.onend=function(){REC._on=false;MIC.classList.remove("rec")};
-REC.start()}catch(e){err("تعذر بدء الميكروفون ("+((e&&e.name)||"خطأ")+") — استخدم الكتابة")}})}
+/* v238: محرك صوتي مزدوج المسار — محول اللوحة ثم الكود المشترك */
+var SEQBTN=document.getElementById("leroiSeq"),SEQ=true;
+SEQBTN.addEventListener("click",function(){SEQ=!SEQ;SEQBTN.classList.toggle("off",!SEQ);
+SEQBTN.title=SEQ?"الاستماع المتواصل مفعّل":"الاستماع المتواصل متوقف"});
+function stopSeqLocal(){SEQ=false;SEQBTN.classList.add("off")}
+var LRA={mic:MIC,txt:T,root:(window.CERAM_API_ROOT||""),tok:tok,send:send,
+getConv:function(){return CONV},setConv:function(c){CONV=c},seq:function(){return SEQ},stopSeq:stopSeqLocal};
+LRA.err=err;
+LRA.say=function(m){var c=document.createElement("span");c.className="leroiT";c.textContent=m;M.appendChild(c);M.scrollTop=M.scrollHeight};
+LRA.u=function(t){return add(t,"leroiM leroiU")};
+LRA.a=function(t){add(t,"leroiM leroiA");speak(t)};
+LRA.meta=function(d){if(d.provider){var pc=document.createElement("span");pc.className="leroiT";pc.textContent="☁ "+d.provider+(d.model?(" · "+d.model):"");M.appendChild(pc)}
+if(d.engine==="local"){var c=document.createElement("span");c.className="leroiT";c.textContent="⚙ القواعد المحلية — الذكاء السحابي غير متصل";M.appendChild(c)}M.scrollTop=M.scrollHeight};
+/*__MIC_ENGINE__*/
 if(!tok()){F.style.display="none"}
 })();
 </script>"""
+
+
+# ═══ v238: محرك الميكروفون المشترك — يُحقن في الواجهتين (اللوحة + صفحة المساعد) ═══
+# ثلاثة مسارات بالأولوية: (0) جسر Android الأصلي window.LeroiMic داخل التطبيق الجديد،
+# (1) Web Speech API سريعاً مع تدوير لغات تلقائي بلا نقرة إضافية،
+# (2) تسجيل صوتي حقيقي MediaRecorder → /api/agent/voice → Gemini يفهم الصوت
+# (يعمل في WebView وفي متصفحات لا تخدم خدمة التعرف — إصلاح السبب الجذري الموثق).
+# الاستماع المتواصل: بعد كل رد يُعاد الاستماع تلقائياً (زر 🔁 يوقفه) — بعد انتهاء
+# النطق الصوتي حتى لا يلتقط الميكروفون صوت الرد.
+_MIC_ENGINE_JS = """
+(function(){
+var MIC=LRA.mic,T=LRA.txt;
+var MODE="idle",REC=null,ASTREAM=null,MREC=null,TIMER=null,VBUSY=false;
+var LANGS=["ar-DZ","ar","ar-SA","ar-EG"],LI=0;
+function ttsQuiet(){try{if(window.LeroiTts&&window.LeroiTts.stop)window.LeroiTts.stop()}catch(e){}
+try{if(("speechSynthesis" in window))speechSynthesis.cancel()}catch(e){}}
+function stopAll(){if(TIMER){clearTimeout(TIMER);TIMER=null}
+if(REC&&REC._on){try{REC.stop()}catch(e){}REC=null}
+if(MREC&&MREC.state==="recording"){try{MREC.onstop=null;MREC.stop()}catch(e){}MREC=null}
+if(ASTREAM){try{ASTREAM.getTracks().forEach(function(t){t.stop()})}catch(e){}ASTREAM=null}
+MIC.classList.remove("rec");MODE="idle"}
+/* الاستماع المتواصل: بعد اكتمال الرد + سكون النطق يعود الاستماع إن كان 🔁 مفعلاً */
+document.addEventListener("leroi-done",function(){
+if(!LRA.seq())return;
+setTimeout(function(){try{
+if(("speechSynthesis" in window)&&(speechSynthesis.speaking||speechSynthesis.pending)){
+setTimeout(function(){if(MODE==="idle")start()},700);return}}catch(e){}
+if(MODE==="idle")start()},900)});
+/* ── إرسال صوتي للخادم (المسار العالمي) — الرد يعرض هنا مباشرة، بلا إرسال مزدوج ── */
+function voiceSend(b64,mime){if(VBUSY)return;VBUSY=true;
+var w=LRA.u("🎙 … جارٍ فهم الصوت");
+fetch(LRA.root+"/api/agent/voice",{method:"POST",credentials:"same-origin",
+headers:{"Content-Type":"application/json","X-Session-Token":(LRA.tok()||"")},
+body:JSON.stringify({audio_b64:b64,mime:mime,conversation_id:LRA.getConv()||null})})
+.then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})})
+.then(function(r){w.remove();
+if(r.ok&&r.d&&r.d.ok){LRA.setConv(r.d.conversation_id||LRA.getConv());
+LRA.u("🎙 "+(r.d.transcript||""));LRA.a(r.d.reply||"");LRA.meta(r.d)}
+else{LRA.err((r.d&&r.d.error)||("فشل الطلب ("+r.status+")"))}})
+.catch(function(){w.remove();LRA.err("تعذر الاتصال — تحقق من الشبكة")})
+.finally(function(){VBUSY=false})}
+/* ── المسار 1: التعرف النظامي — لغة غير مدعومة تدور تلقائياً، وفشل الخدمة ينتقل للصوت ── */
+function srStart(){var SRc=window.SpeechRecognition||window.webkitSpeechRecognition;
+if(!SRc)return false;
+try{var r=new SRc();REC=r;r.lang=LANGS[LI];r.interimResults=false;r.maxAlternatives=1;r._on=true;
+MIC.classList.add("rec");MODE="sr";
+r.onresult=function(ev){var t=(ev.results&&ev.results.length)?ev.results[ev.results.length-1][0].transcript:"";
+stopAll();if(t&&t.trim()){T.value=t.trim();LRA.send()}};
+r.onerror=function(ev){var er=ev.error||"";r._on=false;
+if(er==="aborted")return;
+if(er==="no-speech"){stopAll();LRA.say("لم أسمع شيئاً — اضغط الميكروفون وأعد المحاولة");return}
+if(er==="language-not-supported"||er==="language-not-available"){
+if(LI<LANGS.length-1){LI++;LRA.say("أجرب لغة "+LANGS[LI]);stopAll();srStart();return}
+stopAll();audioStart();return}
+stopAll();audioStart()}; /* service-not-allowed / network / غيره → المسار الصوتي فوراً */
+r.onend=function(){r._on=false;if(MODE==="sr"){MIC.classList.remove("rec");MODE="idle"}};
+r.start();return true}catch(e){return false}}
+/* ── المسار 2: تسجيل حقيقي → الخادم ← Gemini يفهم الدارجة (يعمل في WebView أيضاً) ── */
+function audioStart(){if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia||!window.MediaRecorder){
+LRA.err("التعرف الصوتي غير متاح في هذا المتصفح — استخدم الكتابة");return}
+navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){ASTREAM=stream;
+var mts=["audio/webm;codecs=opus","audio/webm","audio/mp4","audio/ogg;codecs=opus"];
+var mt="";for(var i=0;i<mts.length;i++){try{if(MediaRecorder.isTypeSupported(mts[i])){mt=mts[i];break}}catch(e){}}
+var chunks=[];try{MREC=new MediaRecorder(stream,mt?{mimeType:mt}:undefined)}catch(e){MREC=new MediaRecorder(stream)}
+MREC.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data)};
+MREC.onstop=function(){TIMER=null;MIC.classList.remove("rec");MODE="idle";
+try{stream.getTracks().forEach(function(t){t.stop()})}catch(e){}ASTREAM=null;
+var blob=new Blob(chunks,{type:(mt||"audio/webm").split(";")[0]});
+if(!blob.size)return;
+if(blob.size>5500000){LRA.err("التسجيل طويل جداً — تحدث بجملة أقصر ثم أعد الإرسال");return}
+var fr=new FileReader();fr.onload=function(){
+voiceSend(String(fr.result).split(",")[1]||"",(mt||"audio/webm").split(";")[0])};fr.readAsDataURL(blob)};
+MODE="audio";MIC.classList.add("rec");MREC.start();
+TIMER=setTimeout(function(){if(MREC&&MREC.state==="recording"){try{MREC.stop()}catch(e){}}},45000)})
+.catch(function(e){LRA.err("تعذر تشغيل الميكروفون ("+((e&&e.name)||"خطأ")+") — فعّل إذن الميكروفون لهذا الموقع أو استخدم الكتابة")})}
+/* ── المسار 0: جسر Android الأصلي (التعرف النظامي داخل التطبيق الجديد) ── */
+function nativeStart(){var B=window.LeroiMic;
+if(!B||typeof B.start!=="function")return false;
+try{B.start();MIC.classList.add("rec");MODE="native";
+if(!window.leroiMicHooked){window.leroiMicHooked=true;
+window.leroiMicOnResult=function(t){MIC.classList.remove("rec");MODE="idle";
+if(t&&t.trim()){T.value=String(t).trim();LRA.send()}};
+window.leroiMicOnError=function(code){MIC.classList.remove("rec");MODE="idle";
+if(code==="no-match"){LRA.say("لم أسمع شيئاً — اضغط الميكروفون وأعد المحاولة");return}
+audioStart()}}return true}catch(e){return false}}
+function start(){if(MODE!=="idle")return;ttsQuiet();
+if(nativeStart())return;
+if(srStart())return;
+audioStart()}
+MIC.addEventListener("click",function(){
+if(MODE!=="idle"){LRA.stopSeq();stopAll();return}start()});
+})();
+""".strip()
+
+
+def _apply_mic_engine():
+    """حقن المحرك المشترك في الواجهتين — غياب العلامة يعيد النص كما هو (حزام أمان)."""
+    global _ASSISTANT_HTML, _PWA_SNIPPET
+    for name in ("_ASSISTANT_HTML", "_PWA_SNIPPET"):
+        s = globals().get(name)
+        if isinstance(s, str) and "/*__MIC_ENGINE__*/" in s:
+            globals()[name] = s.replace("/*__MIC_ENGINE__*/", _MIC_ENGINE_JS, 1)
+
+
+_apply_mic_engine()
 
 
 def pwa_inject(html):

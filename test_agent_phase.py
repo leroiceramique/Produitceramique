@@ -532,7 +532,7 @@ class TestResilience(Base):
 
     def test_agent_version_bumped(self):
         """الإصدار يظهر في /api/agent/status للتأكد من وصول الرفع إلى Render."""
-        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.2")
+        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.3")
 
 
 # ═══════════════ v237: القواعد المحلية الموسعة — كتابة بتأكيد وتوضيح ═══════════════
@@ -632,6 +632,233 @@ class TestLocalWrites(Base):
             leroi_ai.CFG["write_enabled"] = True
         self.assertIn("معطلة", out["reply"])
         self.assertNotIn(ADMIN["id"], leroi_ai._PENDING)
+
+
+# ═══════════════ v238: استقرار المحركات — سلسلة المزودين والجلسة المشتركة ═══════════════
+class TestEngineStability(Base):
+    def test_provider_auto_order_gemini_first(self):
+        """gemini (أثبت استقراره) أولاً ثم groq البديل المجاني — بلا مفتاح glm."""
+        leroi_ai.CFG.update({"gemini_key": "g", "groq_key": "q", "key": "", "provider": ""})
+        names = [p["name"] for p in leroi_ai._providers()]
+        self.assertEqual(names[0], "gemini")
+        self.assertIn("groq", names)
+        self.assertNotIn("glm", names)
+
+    def test_provider_auto_order_groq_when_no_gemini(self):
+        leroi_ai.CFG.update({"gemini_key": "", "groq_key": "q", "key": "", "provider": ""})
+        self.assertEqual([p["name"] for p in leroi_ai._providers()][0], "groq")
+
+    def test_provider_explicit_override(self):
+        leroi_ai.CFG.update({"gemini_key": "g", "groq_key": "q", "key": "z", "provider": "groq"})
+        self.assertEqual([p["name"] for p in leroi_ai._providers()][0], "groq")
+
+    def test_groq_chain_starts_with_configured_then_verified_alts(self):
+        leroi_ai.CFG["groq_model"] = "llama-3.3-70b-versatile"
+        ch = leroi_ai._model_chain("groq", leroi_ai.CFG["groq_model"])
+        self.assertEqual(ch[0], "llama-3.3-70b-versatile")
+        self.assertIn("openai/gpt-oss-120b", ch)
+        self.assertEqual(len(ch), len(set(ch)), "لا تكرار في السلسلة")
+
+    def test_http_limits_split_timeouts(self):
+        """المهلة مقسمة: اتصال قصير 8s وإجمالي ≤ attempt_timeout — لا تعليق 45s."""
+        lim = leroi_ai._http_limits()
+        self.assertEqual(lim.connect, 8)
+        self.assertEqual(lim.total, min(30, 45))
+
+    def test_shared_session_reused_same_loop(self):
+        async def run():
+            a = await leroi_ai._get_session()
+            b = await leroi_ai._get_session()
+            self.assertIs(a, b, "نفس الحلقة → نفس الجلسة")
+            await leroi_ai._close_session()
+        asyncio.run(run())
+
+    def test_shared_session_rebuilt_other_loop(self):
+        async def first():
+            leroi_ai._HTTP["session"] = await leroi_ai._get_session()
+            return leroi_ai._HTTP["session"]
+        s1 = asyncio.run(first())
+        async def second():
+            s2 = await leroi_ai._get_session()
+            self.assertIsNot(s2, s1, "حلقة أخرى → جلسة جديدة")
+            await leroi_ai._close_session()
+        asyncio.run(second())
+
+    def test_msg_budget_stops_wasting_providers(self):
+        """ميزانية الرسالة: محاولة بطيئة تستهلك الميزانية → البقية تُحذف — رد أسرع."""
+        calls = []
+
+        async def slow_once(p, messages, tools, timeout=None):
+            calls.append(p["name"])
+            await asyncio.sleep(0.05)
+            raise leroi_ai.LLMError("%s net: TimeoutError" % p["name"])
+
+        saved = leroi_ai._llm_once
+        leroi_ai._llm_once = slow_once
+        leroi_ai.CFG.update({"gemini_key": "g", "groq_key": "q", "key": "", "provider": "",
+                             "msg_budget": 0.04, "fallback": True})
+        try:
+            with self.assertRaises(leroi_ai.LLMError):
+                asyncio.run(leroi_ai._llm([{"role": "user", "content": "س"}], None))
+        finally:
+            leroi_ai._llm_once = saved
+            leroi_ai.CFG["msg_budget"] = 75
+            leroi_ai.CFG["fallback"] = True
+        # الميزانية أوقفت groq في الحلقة العادية (سجل: msg budget exhausted before groq)
+        # والثانية = المحاولة الإجبارية الأخيرة على أول مزود سليم من التهدئة
+        self.assertEqual(calls, ["gemini", "groq"],
+                         "groq لم يُجرّب في الحلقة العادية إطلاقاً: %r" % calls)
+
+    def test_probe_once_offline_is_false(self):
+        """مسبار TCP صامت — منفذ مغلق محلياً يعيد False دون أي شبكة خارجية."""
+        self.assertFalse(leroi_ai._probe_once("127.0.0.1"))
+
+    def test_probe_hosts_only_for_present_keys(self):
+        leroi_ai.CFG.update({"gemini_key": "g", "groq_key": "", "key": ""})
+        h = leroi_ai._probe_hosts()
+        self.assertIn("gemini", h)
+        self.assertNotIn("groq", h)
+        self.assertNotIn("glm", h)
+
+
+# ═══════════════ v238: المسار الصوتي /api/agent/voice ═══════════════
+class FakeReq:
+    def __init__(self, user=None, body=None):
+        self._user = user
+        self._body = body if body is not None else {}
+        self.match_info = {}
+
+    async def json(self):
+        return self._body
+
+
+class TestVoicePath(Base):
+    BIG = "A" * (leroi_ai._VOICE_MAX_B64 + 10)
+
+    def _reset(self):
+        leroi_ai.CFG["gemini_key"] = "g"
+        leroi_ai._COOLDOWN.clear()
+
+    def test_voice_requires_agent_permission(self):
+        self._reset()
+        r = asyncio.run(leroi_ai._h_voice(FakeReq(SELLER, {})))
+        self.assertEqual(r.status, 403)
+
+    def test_voice_empty_audio_rejected(self):
+        self._reset()
+        r = asyncio.run(leroi_ai._h_voice(FakeReq(GRANTED, {"audio_b64": ""})))
+        self.assertEqual(r.status, 400)
+
+    def test_voice_too_large_rejected(self):
+        self._reset()
+        r = asyncio.run(leroi_ai._h_voice(FakeReq(GRANTED, {"audio_b64": self.BIG})))
+        self.assertEqual(r.status, 413)
+
+    def test_voice_bad_mime_rejected(self):
+        self._reset()
+        r = asyncio.run(leroi_ai._h_voice(FakeReq(GRANTED, {"audio_b64": "AAAA", "mime": "video/x"})))
+        self.assertEqual(r.status, 415)
+
+    def test_voice_stt_without_gemini_key_returns_502(self):
+        leroi_ai.CFG["gemini_key"] = ""
+        r = asyncio.run(leroi_ai._h_voice(FakeReq(GRANTED, {"audio_b64": "AAAA"})))
+        self.assertEqual(r.status, 502)
+
+    def test_voice_success_returns_transcript_and_reply(self):
+        self._reset()
+        saved_stt = leroi_ai._gemini_audio_text
+        saved_hm = leroi_ai.handle_message
+
+        async def fake_stt(b64, mime):
+            return "أضف 10 علب من chanel beige"
+
+        async def fake_hm(user, text, conv_id=None):
+            return {"reply": "تم — في انتظار تأكيدك", "conversation_id": 7,
+                    "tools": ["agent_stock_move"], "engine": "llm",
+                    "provider": "gemini", "model": "gemini-3.8-flash",
+                    "tokens": {"in": 1, "out": 1}}
+        leroi_ai._gemini_audio_text = fake_stt
+        leroi_ai.handle_message = fake_hm
+        try:
+            r = asyncio.run(leroi_ai._h_voice(FakeReq(
+                GRANTED, {"audio_b64": "AAAA", "mime": "audio/webm;codecs=opus"})))
+        finally:
+            leroi_ai._gemini_audio_text = saved_stt
+            leroi_ai.handle_message = saved_hm
+        self.assertEqual(r.status, 200)
+        import json as _json
+        d = _json.loads(r.body)
+        self.assertEqual(d["transcript"], "أضف 10 علب من chanel beige")
+        self.assertEqual(d["reply"], "تم — في انتظار تأكيدك")
+
+    def test_voice_unintelligible_rejected(self):
+        self._reset()
+        saved = leroi_ai._gemini_audio_text
+
+        async def fake_stt(b64, mime):
+            return "[غير مفهوم]"
+        leroi_ai._gemini_audio_text = fake_stt
+        try:
+            r = asyncio.run(leroi_ai._h_voice(FakeReq(GRANTED, {"audio_b64": "AAAA"})))
+        finally:
+            leroi_ai._gemini_audio_text = saved
+        self.assertEqual(r.status, 422)
+
+    def test_gemini_native_base_derived_from_openai_base(self):
+        leroi_ai.CFG["gemini_base"] = "https://generativelanguage.googleapis.com/v1beta/openai"
+        self.assertEqual(leroi_ai._gemini_native_base(),
+                         "https://generativelanguage.googleapis.com/v1beta")
+
+    def test_gemini_native_base_env_override(self):
+        import os as _os
+        old = _os.environ.get("GEMINI_NATIVE_BASE")
+        try:
+            _os.environ["GEMINI_NATIVE_BASE"] = "https://proxy.example/v1beta"
+            self.assertEqual(leroi_ai._gemini_native_base(), "https://proxy.example/v1beta")
+        finally:
+            if old is None:
+                _os.environ.pop("GEMINI_NATIVE_BASE", None)
+            else:
+                _os.environ["GEMINI_NATIVE_BASE"] = old
+
+    def test_voice_route_registered(self):
+        import aiohttp
+        app = aiohttp.web.Application()
+        leroi_ai._ensure_seeded = lambda: None
+        saved = leroi_ai._start_probe
+        leroi_ai._start_probe = lambda: False
+        try:
+            leroi_ai.register_routes(app)
+        finally:
+            leroi_ai._start_probe = saved
+        paths = {r.resource.canonical for r in app.router.routes()}
+        self.assertIn("/api/agent/voice", paths)
+
+    def test_mic_engine_injected_in_both_uis(self):
+        for ui in (leroi_ai._ASSISTANT_HTML, leroi_ai._PWA_SNIPPET):
+            self.assertIn("api/agent/voice", ui, "المسار الصوتي العالمي في الواجهتين")
+            self.assertIn("MediaRecorder", ui, "تسجيل حقيقي بديل")
+            self.assertIn("window.LeroiMic", ui, "جسر Android الأصلي")
+            self.assertIn("leroi-done", ui, "مزامنة الاستماع المتواصل")
+            self.assertIn("ar-DZ", ui, "الدارجة الجزائرية أول لغة")
+        # السبب الجذري القديم مرفوع: الزر لم يعد يُخفى لغياب Web Speech
+        self.assertNotIn('MIC.style.display="none"', leroi_ai._ASSISTANT_HTML)
+        self.assertNotIn('MIC.style.display="none"', leroi_ai._PWA_SNIPPET)
+
+    def test_voice_path_never_double_sends(self):
+        """رد الصوت يعرض مباشرة في الواجهة — لا إرسال ثان للنص (منع تنفيذ مكرر)."""
+        for ui in (leroi_ai._PWA_SNIPPET, leroi_ai._ASSISTANT_HTML):
+            i0 = ui.find("function voiceSend")
+            i1 = ui.find("function srStart")
+            self.assertGreater(i0, -1)
+            self.assertGreater(i1, i0)
+            body = ui[i0:i1]
+            self.assertIn("api/agent/voice", body, "المسار الصوتي يستدعي نقطة الصوت مباشرة")
+            self.assertNotIn("LRA.send()", body, "voiceSend لا يرسل رسالة ثانية — الرد معروض أصلاً")
+
+
+def _ret(value):
+    return value
 
 
 if __name__ == "__main__":
