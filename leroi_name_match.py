@@ -138,16 +138,21 @@ def _strip_al(tok):
 
 
 # ═══════════════ 3) قاموس دارجة عام (ألوان وتشطيبات — ليس قائمة منتجات) ═══════════════
-_DARJA_HINTS = {
+# v240: المفاتيح تُطبَّع تلقائياً عند التحميل — رموز الكلمات مثل «أبيض» بعد التطبيع
+# تصبح «ابيض» فكان القاموس يتجاهلها بلا هذا الإصلاح (خلل مكتشف باختبار «كارارا ابيض»).
+_DARJA_HINTS_RAW = {
     "بيج": ("beige", "bej"),
     "جري": ("gris", "grey", "gray"),
     "رمادي": ("gris", "grey", "gray"),
     "أبيض": ("blanc", "white", "bianco"),
-    "أسود": ("noir", "black", "nero"),
+    "اسود": ("noir", "black", "nero"),
+    "كحل": ("noir", "black"),
+    "نوار": ("noir", "black"),
     "ذهبي": ("dore", "gold", "or"),
     "فضي": ("argent", "silver", "platine"),
     "أحمر": ("rouge", "red", "rosso"),
     "أزرق": ("bleu", "blue", "azzurro"),
+    "سماوي": ("bleu", "blue", "celeste"),
     "أخضر": ("vert", "green", "verde"),
     "بني": ("marron", "brown", "marrone"),
     "وردي": ("rose", "pink", "rosa"),
@@ -158,7 +163,17 @@ _DARJA_HINTS = {
     "حجر": ("pierre", "stone", "travertino"),
     "خشب": ("bois", "wood", "legno"),
     "ذهب": ("gold", "or"),
+    "صافي": ("polish", "lucido", "gloss"),
+    "توباك": ("topak", "topac", "opaque"),
 }
+
+
+def _norm_hints():
+    """تطبيع مفاتيح القاموس مرة واحدة عند التحميل — فتح بدون فرق همزات/تشكيل."""
+    return {normalize(k): tuple(v) for k, v in _DARJA_HINTS_RAW.items()}
+
+
+_DARJA_HINTS = _norm_hints()
 
 
 def translit_variants(tok, cap=MAX_VARIANTS):
@@ -220,10 +235,13 @@ def translit_variants(tok, cap=MAX_VARIANTS):
 # ═══════════════ 4) التسجيل التقريبي ═══════════════
 # تنظيف العبارة المنطوقة من أفعال الأمر والكميات والوحدات — يبقى اسم السلعة فقط.
 # (الأرقام قبل أول كلمة اسم = كمية، والأرقام بعدها = قياس يُحفظ)
+# v240: أفعال/أدوات دارجة إضافية بلا أي جزء من الاسم + وحدات التغليف (كراتين/باليت)
 _CMD_RX = re.compile(
     r"(?:اضف|أضف|زيد|حط|أحط|ضيف|اخرج|أخرج|اطرح|اسحب|نقص|انقص|احذف|حذف|قلل"
-    r"|كم|بقي|متبقي|رصيد|السلعه|سلعه|منتج|منتجات|ابحث|بحث|عن|هات|اعطني|أعطني|اكد|نفذ)")
-_QTY_RX = re.compile(r"\d+\s*(?:علب\S*|قطع\S*|وحد\S*|حب\S*|كيلو\S*|كغ|لتر|m2)")
+    r"|كم|بقي|متبقي|رصيد|السلعه|سلعه|منتج|منتجات|ابحث|بحث|عن|هات|اعطني|أعطني|اكد|نفذ"
+    r"|بغيت|نحب|عايز|دير|شوف|خويا|بركه|جيب|عطيني|سجل|دخل)")
+_QTY_RX = re.compile(r"\d+\s*(?:علب\S*|قطع\S*|وحد\S*|حب\S*|كيلو\S*|كغ|لتر|m2"
+                     r"|كرتون\S*|كراتين|باليت\S*|باليته|بالت\S*)")
 
 
 def _clean_spoken(s):
@@ -240,12 +258,41 @@ def _clean_spoken(s):
     return " ".join(out)
 
 
+_VOWELS = set("aeiouy")
+
+
+def _skel(tok):
+    """v240: الهيكل الصوتي — الحروف الساكنة فقط بلا حروف العلة وبلا تكرار.
+    «lusido/lucido» و«nour/noir» يلتقيان على نفس الهيكل حتى لو اختلفت العلة.
+    الأرقام تبقى حرفية (القياسات لا تدخل هنا — تُفصل قبل ذلك)."""
+    out, prev = [], ""
+    for ch in str(tok or "").lower():
+        if ch.isdigit():
+            out.append(ch)
+            prev = ch
+            continue
+        if ch in _VOWELS:
+            prev = ""
+            continue
+        if not ("a" <= ch <= "z"):
+            continue
+        if ch != prev:
+            out.append(ch)
+        prev = ch
+    return "".join(out)
+
+
 def _token_score(variants, dbtok):
     """أفضل درجة بين احتمالات النطق وكلمة القاعدة (0..1)."""
     best = 0.0
+    db_sk = _skel(dbtok)
     for v in variants:
         if v == dbtok:
             return 1.0
+        # v240: الهيكل الساكن نفسه = نطق واحد بحرف علة مختلف — ثقة عالية
+        if len(v) >= 4 and db_sk and _skel(v) == db_sk:
+            best = max(best, 0.92)
+            continue
         # بداية مشتركة قوية: chanel/chane، mat/ma — البادئة أقوى من النسبة العامة
         if len(v) >= 4 and (dbtok.startswith(v) or v.startswith(dbtok)):
             best = max(best, 0.9)
