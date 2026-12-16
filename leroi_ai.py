@@ -17,6 +17,7 @@
   • فشل الوكيل لا يوقف البوت ولا الواجهة أبداً: كل نقطة دخول محمية بtry/except.
 النموذج يقترح، والخادم يقرر — بلا SQL حر وبلا أدوات خارج السجل (تعميم v138/v140).
 ════════════════════════════════════════════════════════════════════"""
+import asyncio
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ import aiohttp
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "p2.0"
+AGENT_VERSION = "p2.1"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -805,21 +806,30 @@ def _cost(model, tin, tout):
 
 
 async def _llm_once(p, messages, tools):
-    """استدعاء واحد لمزود محدد — يعيد (message, usage) أو يرفع LLMError."""
+    """استدعاء واحد لمزود محدد — يعيد (message, usage) أو يرفع LLMError.
+    v236.1: أخطاء النقل (DNS/اتصال/مهلة/جسم غير JSON) كانت تتسرب فوق LLMError
+    فتصل للمعالج العام وتظهر «خلل غير متوقع» للمستخدم — الآن كل فشل نقل يتحول
+    LLMError ويتحول المسار للبديل ثم للقواعد المحلية بلا انقطاع."""
     payload = {"model": p["model"], "messages": messages,
                "temperature": 0.2, "max_tokens": 900, "tool_choice": "auto"}
     if tools:
         payload["tools"] = tools
     timeout = aiohttp.ClientTimeout(total=max(5, int(CFG["llm_timeout"])))
-    async with aiohttp.ClientSession(timeout=timeout) as s:
-        async with s.post(p["base"].rstrip("/") + "/chat/completions",
-                          json=payload,
-                          headers={"Authorization": "Bearer " + p["key"],
-                                   "Content-Type": "application/json"}) as r:
-            if r.status != 200:
-                body = (await r.text())[:200]
-                raise LLMError("%s http-%s %s" % (p["name"], r.status, mask_secrets(body)))
-            data = await r.json()
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as s:
+            async with s.post(p["base"].rstrip("/") + "/chat/completions",
+                              json=payload,
+                              headers={"Authorization": "Bearer " + p["key"],
+                                       "Content-Type": "application/json"}) as r:
+                if r.status != 200:
+                    body = (await r.text())[:200]
+                    raise LLMError("%s http-%s %s" % (p["name"], r.status, mask_secrets(body)))
+                data = await r.json()
+    except LLMError:
+        raise
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        # فشل شبكة/مهلة/SSL/جسم غير JSON — سبب قصير مقنع بلا أي سر
+        raise LLMError("%s net: %s" % (p["name"], type(e).__name__))
     try:
         msg = data["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
@@ -846,9 +856,18 @@ async def _llm(messages, tools):
         except LLMError as e:
             _COOLDOWN[p["name"]] = time.time() + _COOLDOWN_SEC
             _LOG.warning("%s provider %s failed → failover: %r", MARKER, p["name"], e)
+        except Exception as e:  # v236.1: تسريب غير متوقع يعامل كفشل مزود — لا خروج من _llm أبداً
+            _COOLDOWN[p["name"]] = time.time() + _COOLDOWN_SEC
+            _LOG.warning("%s provider %s leaked %s → failover", MARKER, p["name"], type(e).__name__)
     # كل المزودين في تهدئة — محاولة أخيرة إجبارية بالأساسي بدل الرفض الفوري
     p = provs[0]
-    msg, usage = await _llm_once(p, messages, tools)
+    try:
+        msg, usage = await _llm_once(p, messages, tools)
+    except LLMError:
+        raise
+    except Exception as e:  # v236.1: حزام أمان — أي تسريب يتحول LLMError ليعود للقواعد المحلية
+        _LOG.warning("%s provider %s leaked %s → LLMError", MARKER, p["name"], type(e).__name__)
+        raise LLMError("%s forced-retry: %s" % (p["name"], type(e).__name__))
     _LAST_PROVIDER["name"] = p["name"]
     _LAST_PROVIDER["model"] = p["model"]
     return msg, usage
@@ -1070,23 +1089,51 @@ def _db_usage_days(days=30):
 
 
 # ═══════════════ 11) المنسق — دورة الرسالة ═══════════════
+async def _run_soft(bot, fn, *args, default=None, reseed=False, **kwargs):
+    """v236.1: تنفيذ عملية قاعدة بيانات للوكيل بلا انفجار — فشل التخزين
+    (جداول ناقصة، تعطل مؤقت للاتصال) يُخفَّض إلى «رد بلا حفظ» بدل خطأ 500 عام.
+    عند أول فشل تُعاد محاولة زرع جداول الوكيل مرة واحدة ثم إعادة العملية."""
+    global _SEED_RETRIED
+    try:
+        return await bot._pwa_run(fn, *args, **kwargs)
+    except Exception as e:
+        if reseed and not _SEED_RETRIED:
+            _SEED_RETRIED = True
+            try:
+                _seed_schema()
+                return await bot._pwa_run(fn, *args, **kwargs)
+            except Exception as e2:
+                _LOG.warning("%s db-soft %s failed after reseed: %s %r",
+                             MARKER, getattr(fn, "__name__", "?"), type(e2).__name__, e2)
+                return default
+        _LOG.warning("%s db-soft %s degraded: %s %r",
+                     MARKER, getattr(fn, "__name__", "?"), type(e).__name__, e)
+        return default
+
+
 async def handle_message(user, text, conv_id=None):
-    """دورة كاملة: تاب → حصص → محادثة → نموذج/قواعد → أدوات → حفظ → رد."""
+    """دورة كاملة: تاب → حصص → محادثة → نموذج/قواعد → أدوات → حفظ → رد.
+    v236.1: أي فشل في طبقة النموذج أو التخزين يُخفَّض حدةً — المستخدم يتلقى
+    رداً دائماً، والحفظ يتوقف مؤقتاً بدل الخطأ العام «خلل غير متوقع»."""
     bot = _bot()
     if not _throttle_ok(user.get("id") or 0):
         raise AgentError("طلبات كثيرة جداً — انتظر دقيقة ثم أعد المحاولة.")
-    ok, why = await bot._pwa_run(_budget_ok, user.get("id") or 0)
+    gate = await _run_soft(bot, _budget_ok, user.get("id") or 0, default=(True, ""))
+    ok, why = gate if isinstance(gate, tuple) and len(gate) == 2 else (True, "")
     if not ok:
         raise AgentError(why)
     text = clean_text(text, 2000)
     if not text:
         raise AgentError("الرسالة فارغة")
-    conv_id = await bot._pwa_run(_db_get_or_create_conv, user.get("id") or 0, conv_id)
-    await bot._pwa_run(_db_add_msg, conv_id, "user", text)
+    uid = user.get("id") or 0
+    conv_id = await _run_soft(bot, _db_get_or_create_conv, uid, conv_id, default=None, reseed=True)
+    if conv_id:
+        await _run_soft(bot, _db_add_msg, conv_id, "user", text)
     used_tools, engine, tin_all, tout_all = [], "llm", 0, 0
     used_model, used_prov = CFG["model"], ""
     msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for h in await bot._pwa_run(_db_history, conv_id, CFG["hist_msgs"]):
+    hist = await _run_soft(bot, _db_history, conv_id, CFG["hist_msgs"], default=[]) if conv_id else []
+    for h in hist or []:
         role = h["role"] if h["role"] in ("user", "assistant", "tool") else "assistant"
         msgs.append({"role": "assistant" if role == "agent" else role,
                      "content": mask_secrets(str(h["content"])[:800])})
@@ -1101,8 +1148,8 @@ async def handle_message(user, text, conv_id=None):
             msg, usage = await _llm(msgs, tool_specs_for_llm())
             used_model = _LAST_PROVIDER.get("model") or CFG["model"]
             used_prov = _LAST_PROVIDER.get("name") or CFG["provider"]
-        except LLMError as e:
-            _LOG.warning("%s llm fallback to rules: %r", MARKER, e)
+        except Exception as e:  # v236.1: أي فشل في طبقة النموذج (LLMError أو تسريب) → قواعد محلية
+            _LOG.warning("%s llm fallback to rules: %s %r", MARKER, type(e).__name__, e)
             engine = "local"
             reply, tools_used = await _local_engine(text, user)
             used_tools.extend(tools_used)
@@ -1133,16 +1180,18 @@ async def handle_message(user, text, conv_id=None):
             used_tools.append(fname)
             msgs.append({"role": "tool", "tool_call_id": call.get("id") or "t",
                          "content": res_s})
-            await bot._pwa_run(_db_add_msg, conv_id, "tool", res_s, tool_name=fname)
+            if conv_id:
+                await _run_soft(bot, _db_add_msg, conv_id, "tool", res_s, tool_name=fname)
     else:
         reply = "توقفت دورة المعالجة بعد عدة خطوات دون رد نهائي — جرّب تبسيط الطلب."
     if not reply:
         reply = "لم أستطع إعداد رد — جرّب إعادة الصياغة."
-    await bot._pwa_run(_db_add_msg, conv_id, "agent", reply)
-    await bot._pwa_run(_db_usage_log, user.get("id") or 0, conv_id, used_model,
-                       "chat" if engine == "llm" else "local", tin_all, tout_all)
-    await bot._pwa_run(_db_touch_conv, conv_id)
-    return {"reply": reply, "conversation_id": conv_id, "tools": used_tools,
+    if conv_id:
+        await _run_soft(bot, _db_add_msg, conv_id, "agent", reply)
+        await _run_soft(bot, _db_usage_log, uid, conv_id, used_model,
+                        "chat" if engine == "llm" else "local", tin_all, tout_all)
+        await _run_soft(bot, _db_touch_conv, conv_id)
+    return {"reply": reply, "conversation_id": conv_id or 0, "tools": used_tools,
             "engine": engine, "provider": used_prov, "model": used_model,
             "tokens": {"in": tin_all, "out": tout_all}}
 
@@ -1214,8 +1263,13 @@ async def _h_message(request):
     except AgentError as ex:
         return _json({"ok": False, "error": str(ex)}, 429 if "دقيقة" in str(ex) or "حصة" in str(ex) or "ميزانية" in str(ex) else 400)
     except Exception as ex:
-        _LOG.warning("%s message failed: %r", MARKER, ex)
-        return _json({"ok": False, "error": "خلل غير متوقع في الوكيل — التطبيق الأساسي سليم"}, 500)
+        # v236.1: مع كل الحمامات أعلاه يصعب الوصول هنا — إن حصل فنُرسل نوع الخطأ
+        # نفسه في الرسالة ليظهر في لقطة شاشة المستخدم ويشخّص فوراً بلا سجلات.
+        _LOG.warning("%s message failed: %s %r", MARKER, type(ex).__name__, ex, exc_info=True)
+        return _json({"ok": False,
+                      "error": "خلل غير متوقع في الوكيل (النوع: %s) — التطبيق الأساسي سليم. "
+                               "أعد المحاولة؛ وإن تكرر أبلغ المطور بنوع الخطأ المكتوب بين قوسين." % type(ex).__name__},
+                     500)
 
 
 async def _h_conversations(request):
@@ -1361,7 +1415,7 @@ function err(txt){var w=add(txt,"leroiM leroiA leroiErr");return w}
 function openP(){P.classList.add("open");
 req("/api/agent/status").then(function(r){
 if(!r.ok){if(r.status===403){err("غير مصرح لك باستخدام Le Roi AI");setTimeout(function(){P.classList.remove("open")},1800)}else{err("الوكيل معطل حالياً")}return}
-add("أهلاً بك. أنا Le Roi AI — اسأل بالكتابة أو بالصوت عن الكميات والنواقص والمعلق والتقارير، واطلب إضافة سلعة أو حركة كمية (سأطلب تأكيدك أولاً).","leroiM leroiA")})
+if(!M.children.length)add("أهلاً بك. أنا Le Roi AI — اسأل بالكتابة أو بالصوت عن الكميات والنواقص والمعلق والتقارير، واطلب إضافة سلعة أو حركة كمية (سأطلب تأكيدك أولاً).","leroiM leroiA")})
 .catch(function(){err("تعذر الاتصال بالوكيل")});T.focus()}
 F.addEventListener("click",function(){P.classList.contains("open")?P.classList.remove("open"):openP()});
 document.getElementById("leroiClose").addEventListener("click",function(){P.classList.remove("open")});
@@ -1456,6 +1510,7 @@ def pwa_inject(html):
 # ═══════════════ 14) التهيئة والزرع المؤجل ═══════════════
 _STARTED = 0.0
 _SEED_DONE = False
+_SEED_RETRIED = False  # v236.1: إعادة زرع واحدة عند أول فشل قاعدة بيانات في handle_message
 
 
 def _ensure_seeded():

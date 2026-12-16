@@ -255,9 +255,11 @@ class TestFlow(Base):
         global Q_FAKE
         Q_FAKE = self._q
         self.saved_run_tool = leroi_ai.run_tool
+        self.saved_llm = leroi_ai._llm
 
     def tearDown(self):
         leroi_ai.run_tool = self.saved_run_tool
+        leroi_ai._llm = self.saved_llm  # v236.1: لا تسريب حالة بين الشعب
 
     def _q(self, sql, args, fetch):
         if "FROM agent_conversations WHERE user_id" in sql:
@@ -391,6 +393,145 @@ class TestWiring(Base):
         masked = leroi_ai.mask_secrets(secret_reply)
         self.assertNotIn("AAHdqTcv", masked)
         self.assertNotIn(le_roi_raw := secret_reply, masked)
+
+
+# ═══════════════ 8) الصمود v236.1 — لا «خلل غير متوقع» مهما فشل ═══════════════
+class TestResilience(Base):
+    """انحدار خلل الإنتاج: أخطاء النقل كانت تتسرب فوق LLMError وتظهر
+    «خلل غير متوقع في الوكيل» — الآن كل فشل يعود رداً محلياً منظماً."""
+
+    def _boom_session(self, exc):
+        import aiohttp
+
+        class BoomSession:
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            def post(self, *a, **k):
+                raise exc
+
+        return aiohttp, BoomSession
+
+    def test_llm_once_wraps_client_error(self):
+        import aiohttp
+        aiohttp, Boom = self._boom_session(aiohttp.ClientError("conn reset"))
+        orig = aiohttp.ClientSession
+        aiohttp.ClientSession = Boom
+        try:
+            with self.assertRaises(leroi_ai.LLMError):
+                asyncio.run(leroi_ai._llm_once(
+                    {"name": "glm", "key": "k", "base": "https://x", "model": "m"}, [], None))
+        finally:
+            aiohttp.ClientSession = orig
+
+    def test_llm_once_wraps_timeout(self):
+        import aiohttp
+        aiohttp, Boom = self._boom_session(asyncio.TimeoutError())
+        orig = aiohttp.ClientSession
+        aiohttp.ClientSession = Boom
+        try:
+            with self.assertRaises(leroi_ai.LLMError):
+                asyncio.run(leroi_ai._llm_once(
+                    {"name": "glm", "key": "k", "base": "https://x", "model": "m"}, [], None))
+        finally:
+            aiohttp.ClientSession = orig
+
+    def test_llm_never_leaks_non_llm_error(self):
+        async def broken_once(p, messages, tools):
+            raise RuntimeError("unexpected leak")
+
+        saved = leroi_ai._llm_once
+        leroi_ai._llm_once = broken_once
+        try:
+            leroi_ai.CFG["key"] = "test-key"
+            with self.assertRaises(leroi_ai.LLMError):
+                asyncio.run(leroi_ai._llm([{"role": "user", "content": "س"}], None))
+        finally:
+            leroi_ai._llm_once = saved
+
+    def test_transport_leak_falls_back_to_local_reply(self):
+        """أخطر سيناريو إنتاج: فشل شبكة غير LLMError → رد محلي بدل 500."""
+        leroi_ai.CFG["key"] = "test-key"
+
+        async def leaking_llm(messages, tools):
+            raise RuntimeError("simulated transport leak")
+
+        async def fake_tool(name, args, user):
+            return {"ok": True, "tool": name, "pending": []}
+
+        saved = (leroi_ai._llm, leroi_ai.run_tool)
+        leroi_ai._llm, leroi_ai.run_tool = leaking_llm, fake_tool
+        try:
+            out = asyncio.run(leroi_ai.handle_message(ADMIN, "الطلبات المعلقة", None))
+        finally:
+            leroi_ai._llm, leroi_ai.run_tool = saved
+        self.assertEqual(out["engine"], "local")
+        self.assertTrue(out["reply"])
+
+    def test_db_failure_degrades_to_reply_without_save(self):
+        """جداول الوكيل ناقصة أو قاعدة بيانات متعطلة → رد صالح وconversation_id=0."""
+        def raiser(sql, args=(), fetch=None):
+            raise RuntimeError("agent_messages missing")
+
+        saved_q, saved_x = leroi_ai._q, leroi_ai._x
+        leroi_ai._q, leroi_ai._x = raiser, raiser
+        try:
+            out = asyncio.run(leroi_ai.handle_message(ADMIN, "مرحبا", None))
+        finally:
+            leroi_ai._q, leroi_ai._x = saved_q, saved_x
+        self.assertTrue(out["reply"])
+        self.assertEqual(out["conversation_id"], 0)
+        self.assertEqual(out["engine"], "local")
+
+    def test_db_failure_still_answers_stock_query(self):
+        """سؤال مخزون مع قاعدة بيانات معطلة → رسالة عربية منظمة لا انهيار."""
+        def raiser(sql, args=(), fetch=None):
+            raise RuntimeError("db down")
+
+        saved_q, saved_x = leroi_ai._q, leroi_ai._x
+        leroi_ai._q, leroi_ai._x = raiser, raiser
+        try:
+            out = asyncio.run(leroi_ai.handle_message(ADMIN, "كم بقي من السلعة سمنت؟", None))
+        finally:
+            leroi_ai._q, leroi_ai._x = saved_q, saved_x
+        self.assertIn("تعذر", out["reply"])
+
+    def test_generic_error_message_is_diagnosable(self):
+        """أي تسريب مستقبلي يرجع بنوع الخطأ بين قوسين ليقرأه المطور من الشاشة."""
+        class FakeReq:
+            _user = ADMIN
+
+            async def json(self):
+                return {"text": "س"}
+
+        saved = leroi_ai.handle_message
+
+        async def boom(user, text, conv_id=None):
+            raise RuntimeError("boom-diag")
+
+        leroi_ai.handle_message = boom
+        try:
+            resp = asyncio.run(leroi_ai._h_message(FakeReq()))
+        finally:
+            leroi_ai.handle_message = saved
+        self.assertEqual(resp.status, 500)
+        body = json.loads(resp.text)
+        self.assertIn("RuntimeError", body["error"])
+        self.assertIn("التطبيق الأساسي سليم", body["error"])
+
+    def test_greeting_added_once_only(self):
+        """منع تكرار الترحيب عند إعادة فتح اللوحة (خلل الشاشة في اللقطة)."""
+        self.assertIn("if(!M.children.length)add(", leroi_ai._PWA_SNIPPET)
+
+    def test_agent_version_bumped(self):
+        """الإصدار يظهر في /api/agent/status للتأكد من وصول الرفع إلى Render."""
+        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.1")
 
 
 if __name__ == "__main__":
