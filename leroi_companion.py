@@ -41,6 +41,10 @@ CFG = {
     "keepalive_sec": 600,
     "self_base": "",              # فارغ = اشتقاق تلقائي (WEBHOOK_URL أو منفذ محلي)
     "monitor_enabled": False,     # المراقبة الاستباقية — المرحلة السابعة
+    "ui": True,                   # v237: حقن زر اقتران الأجهزة في الواجهة —
+                                  # القيمة من البيئة COMPANION_UI_ENABLED افتراضياً «0»
+                                  # (لا يوجد تطبيق Companion لدي المالك — الزر يربكه)،
+                                  # والمسارات والنبض يبقيان يعملان.
     "access_ttl": 900,            # رمز وصول: 15 دقيقة
     "refresh_ttl": 2592000,       # رمز تجديد: 30 يوماً
     "pair_ttl": 900,              # رمز الاقتران: 15 دقيقة، استعمال واحد
@@ -62,6 +66,9 @@ def _read_env():
 
     CFG["enabled"] = _s("COMPANION_ENABLED", "1") not in ("0", "false", "no")
     CFG["exec_enabled"] = _s("COMPANION_EXEC_ENABLED", "0") in ("1", "true", "yes")
+    # v237: واجهة اقتران الأجهزة مطفأة افتراضياً — لا يوجد تطبيق Companion لدى
+    # المالك، وزر «أنشئ رمزاً ثم أضفه» يربكه. الإبقاء على المسارات والنبض.
+    CFG["ui"] = _s("COMPANION_UI_ENABLED", "0") in ("1", "true", "yes")
     CFG["keepalive"] = _s("COMPANION_KEEPALIVE", "1") not in ("0", "false", "no")
     CFG["keepalive_sec"] = max(60, _i("COMPANION_KEEPALIVE_SEC", 600))
     CFG["self_base"] = _s("COMPANION_SELF_BASE", "")
@@ -904,8 +911,8 @@ def register_routes(app):
         start_keepalive()
     except Exception as e:
         _LOG.warning("%s keepalive start deferred: %r", MARK, e)
-    _LOG.info("%s routes registered: 10 (M2) + keepalive=%s exec=%s", MARK,
-              CFG["keepalive"], CFG["exec_enabled"])
+    _LOG.info("%s routes registered: 10 (M2) + keepalive=%s exec=%s ui=%s", MARK,
+              CFG["keepalive"], CFG["exec_enabled"], CFG.get("ui", True))
 
 
 # ═══════════════ 12) حقن لوحة الاقتران في الواجهة (نمط v83/P1) ═══════════════
@@ -983,9 +990,11 @@ CLS.addEventListener("click",function(){OV.classList.remove("open")});
 
 
 def pwa_inject(html):
-    """حقن لوحة الأجهزة مرة واحدة بالضبط — يدعم bytes ونصاً، وأي شذوذ يعيد HTML كما هو."""
+    """حقن لوحة الأجهزة مرة واحدة بالضبط — يدعم bytes ونصاً، وأي شذوذ يعيد HTML كما هو.
+    v237: الحقن معطل افتراضياً (COMPANION_UI_ENABLED=0) — لا يوجد تطبيق Companion
+    لدى المالك فزر الاقتران يربكه؛ المسارات والنبض الذاتي يبقيان يعملان كما هما."""
     try:
-        if not html or not CFG["enabled"]:
+        if not html or not CFG["enabled"] or not CFG.get("ui", True):
             return html
         if isinstance(html, bytes):
             mb, eb = HTML_MARKER.encode("utf-8"), b"</body>"

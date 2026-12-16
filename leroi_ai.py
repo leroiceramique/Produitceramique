@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v236: تعدد مزودين + صوت + كتابة مُقيدة).
+"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v237: تشخيص المزودين + قواعد محلية أوسع + زر احترافي عائم).
 ════════════════════════════════════════════════════════════════════
+نطاق v237 (فوق v236 — أي فشل يعود لسلوك v236):
+  • تشخيص مباشر من الواجهة: /api/agent/diag يجرّب GLM وGemini فعلياً ويعرض
+    السبب الحقيقي للفشل (مفتاح مفقود، 401، حصة…) بلا حاجة لسجلات Render.
+  • شفاء ذاتي للنماذج: عند رفض المزود لاسم النموذج (400/404) تُجرّب بدائل
+    معروفة وتُحفظ الناجحة — الرسالة التالية لا تفشل بنفس السبب.
+  • قواعد محلية أوسع: حركات كمية وإضافة سلعة بتأكيد صريح وذاكرة انتظار،
+    تقرير أيام، وسؤال توضيحي عند «كم بقي» بلا اسم سلعة.
+  • واجهة: زر عائم احترافي (تاج، سحب وإفلات، موضع محفوظ)، ميكروفون بسلسلة
+    لغات (ar-DZ ثم ar ثم ar-SA)، وصفحة مساعد مستقلة /assistant للنوافذ العائمة.
 نطاق v236 (توسعة آمنة فوق المرحلة الأولى — أي فشل يعود للسلوك القديم):
   • تعدد المزودين: GLM (api.z.ai) أساسياً + Gemini بديلاً — فشل الأساسي أو
     بلوغ حصته يحوّل تلقائياً للبديل، وبعدها القواعد المحلية كما كانت.
@@ -31,7 +40,7 @@ import aiohttp
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "p2.1"
+AGENT_VERSION = "p2.2"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -780,6 +789,15 @@ _LAST_PROVIDER = {"name": "", "model": ""}
 _COOLDOWN = {}          # اسم المزود → طابع زمني يتجاهله حتى مضي المهلة
 _COOLDOWN_SEC = 90
 
+# v237: شفاء ذاتي لاسم النموذج — عند رفض المزود للاسم المضبوط (400/404)
+# تُجرّب مرشحات معروفة، والناجح يُحفظ هنا حتى لا تفشل الرسالة التالية بنفس السبب.
+_WORKING_MODEL = {}
+_MODEL_ALTS = {
+    "glm": ("glm-5.3-flash", "glm-4.6-flash", "glm-4.5-flash"),
+    "gemini": ("gemini-2.5-flash", "gemini-2.0-flash"),
+}
+_MODEL_ERR_RX = re.compile(r"http-(400|404)")
+
 
 def _providers():
     """قائمة المزودين الجاهزين بالترتيب: الأساسي ثم البديل (بلا تكرار أو مفتاح فارغ)."""
@@ -805,16 +823,17 @@ def _cost(model, tin, tout):
     return round((tin * pi + tout * po) / 1e6, 4)
 
 
-async def _llm_once(p, messages, tools):
+async def _llm_once(p, messages, tools, timeout=None):
     """استدعاء واحد لمزود محدد — يعيد (message, usage) أو يرفع LLMError.
     v236.1: أخطاء النقل (DNS/اتصال/مهلة/جسم غير JSON) كانت تتسرب فوق LLMError
     فتصل للمعالج العام وتظهر «خلل غير متوقع» للمستخدم — الآن كل فشل نقل يتحول
-    LLMError ويتحول المسار للبديل ثم للقواعد المحلية بلا انقطاع."""
+    LLMError ويتحول المسار للبديل ثم للقواعد المحلية بلا انقطاع.
+    v237: مهلة خاصة اختيارية — نقطة التشخيص تستخدم 20 ثانية بدل مهلة الرسائل."""
     payload = {"model": p["model"], "messages": messages,
                "temperature": 0.2, "max_tokens": 900, "tool_choice": "auto"}
     if tools:
         payload["tools"] = tools
-    timeout = aiohttp.ClientTimeout(total=max(5, int(CFG["llm_timeout"])))
+    timeout = aiohttp.ClientTimeout(total=max(5, int(timeout or CFG["llm_timeout"])))
     try:
         async with aiohttp.ClientSession(timeout=timeout) as s:
             async with s.post(p["base"].rstrip("/") + "/chat/completions",
@@ -837,39 +856,62 @@ async def _llm_once(p, messages, tools):
     return msg, (data.get("usage") or {})
 
 
+def _model_chain(name, configured):
+    """ترتيب نماذج المزود للتجربة: الناجح سابقاً ثم المضبوط ثم المرشحات — بلا تكرار."""
+    seen, out = set(), []
+    for m in (_WORKING_MODEL.get(name), configured) + _MODEL_ALTS.get(name, ()):
+        if m and m not in seen:
+            seen.add(m)
+            out.append(m)
+    return out
+
+
 async def _llm(messages, tools):
     """يجرّب المزودين بالترتيب: الأساسي ثم البديل عند فشل الأول (خطأ/حصة/مهلة).
     المزود الذي يفشل يدخل تهدئة 90 ثانية حتى لا يُهدر زمن كل رسالة عليه،
-    وعند نجاح أحدهم يُسجل اسمه ونموذجه للعرض وفي سجل الاستهلاك."""
+    وعند نجاح أحدهم يُسجل اسمه ونموذجه للعرض وفي سجل الاستهلاك.
+    v237: داخل كل مزود تُجرّب سلسلة نماذج (_model_chain) عند رفض الاسم 400/404
+    فقط — أخطاء المفتاح/الحصة/الشبكة تنتقل للمزود البديل مباشرة."""
     provs = _providers()
     if not provs:
         raise LLMError("no-key")
     for p in provs:
         if _COOLDOWN.get(p["name"], 0) > time.time():
             continue
-        try:
-            msg, usage = await _llm_once(p, messages, tools)
-            _COOLDOWN.pop(p["name"], None)
-            _LAST_PROVIDER["name"] = p["name"]
-            _LAST_PROVIDER["model"] = p["model"]
-            return msg, usage
-        except LLMError as e:
+        last_err = None
+        for m in _model_chain(p["name"], p["model"]):
+            try:
+                msg, usage = await _llm_once(dict(p, model=m), messages, tools)
+                _WORKING_MODEL[p["name"]] = m
+                _COOLDOWN.pop(p["name"], None)
+                _LAST_PROVIDER["name"] = p["name"]
+                _LAST_PROVIDER["model"] = m
+                return msg, usage
+            except LLMError as e:
+                last_err = e
+                if _MODEL_ERR_RX.search(str(e)):
+                    _LOG.warning("%s provider %s rejected model %s → next candidate",
+                                 MARKER, p["name"], m)
+                    continue  # اسم نموذج مرفوض — جرب المرشح التالي
+                break  # مفتاح/حصة/شبكة — تغيير النموذج لا ينفع
+            except Exception as e:  # v236.1: تسريب غير متوقع يعامل كفشل مزود
+                last_err = LLMError("%s leak: %s" % (p["name"], type(e).__name__))
+                break
+        if last_err:
             _COOLDOWN[p["name"]] = time.time() + _COOLDOWN_SEC
-            _LOG.warning("%s provider %s failed → failover: %r", MARKER, p["name"], e)
-        except Exception as e:  # v236.1: تسريب غير متوقع يعامل كفشل مزود — لا خروج من _llm أبداً
-            _COOLDOWN[p["name"]] = time.time() + _COOLDOWN_SEC
-            _LOG.warning("%s provider %s leaked %s → failover", MARKER, p["name"], type(e).__name__)
+            _LOG.warning("%s provider %s failed → failover: %r", MARKER, p["name"], last_err)
     # كل المزودين في تهدئة — محاولة أخيرة إجبارية بالأساسي بدل الرفض الفوري
     p = provs[0]
+    m = _WORKING_MODEL.get(p["name"]) or p["model"]
     try:
-        msg, usage = await _llm_once(p, messages, tools)
+        msg, usage = await _llm_once(dict(p, model=m), messages, tools)
     except LLMError:
         raise
     except Exception as e:  # v236.1: حزام أمان — أي تسريب يتحول LLMError ليعود للقواعد المحلية
         _LOG.warning("%s provider %s leaked %s → LLMError", MARKER, p["name"], type(e).__name__)
         raise LLMError("%s forced-retry: %s" % (p["name"], type(e).__name__))
     _LAST_PROVIDER["name"] = p["name"]
-    _LAST_PROVIDER["model"] = p["model"]
+    _LAST_PROVIDER["model"] = m
     return msg, usage
 
 
@@ -901,6 +943,8 @@ SYSTEM_PROMPT = (
     "الأداة بـ confirm=true. إن أعادت الأداة need_confirm اطرح سؤال التأكيد على المستخدم.\n"
     "- لا تقرر نجاح أي عملية من كلام المستخدم ولا من صوت الأمر: النجاح فقط عندما تعيد الأداة "
     "verified=true — عندها قل «تم التنفيذ والتحقق» مع الرقم الجديد، وإلا فأبلغ بالفشل واقترح بديلاً.\n"
+    "- قاعدة البيانات بلا «فئات» منفصلة: إن طلب المستخدم إضافة سلعة داخل فئة، اعتبر الفئة "
+    "جزءاً من اسم السلعة أو اسأل عن الاسم الدقيق كما يظهر على العلب.\n"
     "- agent_report يولد تقريراً نصياً جاهزاً لعدد أيام.\n"
     "- الطلب الغامض: اسأل سؤال توضيح واحداً قبل التنفيذ. التكرار نفسه للسؤال ممنوع.\n"
     "- عند استدعاء agent_search_products مرر كلمات اسم السلعة المميزة فقط (العلامة واللون والقياس) "
@@ -981,9 +1025,156 @@ _LOCAL_INTENTS = (
 )
 
 
+# ═══════════════ v237: كتابة محلية بذاكرة تأكيد + قواعد أوسع ═══════════════
+# عندما يعمل الوكيل بلا نموذج (بلا مفتاح أو فشل المزودين) تبقى أوامر الكتابة
+# متاحة بأمانٍ كامل: بوابة الأداة نفسها + تأكيد صريح + تحقق بعد الكتابة.
+_PENDING = {}          # user_id → عملية كتابة بانتظار «نعم» أو اسم سلعة مطلوب
+_PENDING_TTL = 300     # ثواني — بعدها تُنسى العملية المعلقة تلقائياً
+
+_RX_YES = re.compile(r"^\s*(نعم|اجل|أجل|اكيد|أكيد|اوك|أوكي|ok|yes|نفذ|أكد|اكد|قبول|وافق)", re.I)
+_RX_NO = re.compile(r"^\s*(لا|لأ|الغاء|إلغاء|الغ|إلغ|الغي|إلغي|لا تنفذ|لا تضف|cancel|no)", re.I)
+_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف)"
+_OUT_VB = r"(?:أخرج|اخرج|اطرح|اسحب|نقص|انقص|احذف|حذف|قلل)"
+_UNITS = r"(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو|كيلوغرام|كغ|لتر|m2|م2)"
+
+
+def _clean_name(s):
+    s = re.sub(r"كمية\s*\d+", " ", str(s or ""))
+    s = re.sub(r"داخل\s+ف[ئى]ة\s+\S+", " ", s)
+    s = re.sub(r"ف[ئى]ة\s+\S+", " ", s)
+    s = re.sub(r"^(?:الى|إلى|من|على)\s+", "", s)
+    return re.sub(r"\s+", " ", s).strip(" ؟؟.،!«»\"'-:")
+
+
+def _parse_move_out(t):
+    """«أخرج 5 من السلعة كذا» → (5، «السلعة كذا») أو None."""
+    m = re.search(_OUT_VB + r"\s*(\d+)\s*(?:" + _UNITS + r")?\s*(?:من\s+السلع[ةه]?|من)?\s*(.+)$", t)
+    if not m:
+        return None
+    qty, name = int(m.group(1)), _clean_name(m.group(2))
+    return (qty, name) if qty > 0 and _name_tokens(name) else None
+
+
+def _parse_move_in(t):
+    """«أضف 50 علبة الى chanel beige 30/90» → (50، «chanel beige 30/90») أو None."""
+    m = re.search(_ADD_VB + r"\s*(\d+)\s*(?:" + _UNITS + r")?\s*(?:الى|إلى|لل|لـ)?\s*(.+)$", t)
+    if not m:
+        return None
+    qty, name = int(m.group(1)), _clean_name(m.group(2))
+    return (qty, name) if qty > 0 and _name_tokens(name) else None
+
+
+def _parse_add_product(t):
+    """«أضف سلعة كذا كمية 20» / «أضف سلعة جديدة داخل فئة motif» → dict أو None.
+    name فارغ = الاسم غائب → يُطلب من المستخدم في رسالة تالية (ذاكرة await_name)."""
+    m = re.search(_ADD_VB + r"\s*(?:سلع[ةه]|منتج)\s*(?:جديد[ةه]?)?\s*(?:اسمها|اسمه|باسم)?\s*(.*)$", t)
+    if not m:
+        return None
+    rest = _clean_name(m.group(1))
+    mq = re.search(r"كمية\s*(\d+)", m.group(1)) or re.search(r"(\d+)\s*(?:" + _UNITS + r")", m.group(1))
+    qty = int(mq.group(1)) if mq else 0
+    mc = re.search(r"ف[ئى]ة\s+(\S+)", t)
+    return {"name": rest, "qty": qty, "cat": mc.group(1) if mc else ""}
+
+
+def _fmt_write_result(res):
+    """عرض نتيجة كتابة — النجاح يُعلن فقط عند verified=true (قاعدة الفئة B)."""
+    if res.get("verified"):
+        return "تم التنفيذ والتحقق ✅\n" + str(res.get("message") or "")
+    if res.get("duplicate"):
+        return str(res.get("error") or "السلعة موجودة مسبقاً — استخدم حركة كمية بدل التكرار")
+    return "لم تُنفَّذ العملية: " + str(res.get("error") or "سبب غير معروف — راجع واجهة التطبيق")
+
+
+async def _local_write_confirm(tool, args, user, label=""):
+    """يطلب التأكيد الصريح قبل أي كتابة محلية ويحفظ العملية بانتظار «نعم»."""
+    res = await _safe_tool(tool, args, user)  # بلا confirm → need_confirm دائماً
+    if not res.get("need_confirm"):
+        return _fmt_write_result(res), [tool]
+    _PENDING[user.get("id") or 0] = {"kind": "confirm", "tool": tool,
+                                     "args": args, "ts": time.time(), "label": label}
+    if tool == "agent_stock_move":
+        return ("تأكيد قبل التنفيذ:\n• السلعة: %s\n• الاتجاه: %s\n• الكمية: %s\n"
+                "اكتب «نعم» للتنفيذ أو «إلغاء» للإلغاء."
+                % (label or args.get("product_id"),
+                   "إضافة" if str(args.get("direction")) == "in" else "إخراج",
+                   args.get("quantity")), [tool])
+    return ("تأكيد قبل التنفيذ:\n• سلعة جديدة: %s\n• الكمية الابتدائية: %s\n"
+            "اكتب «نعم» للتنفيذ أو «إلغاء» للإلغاء."
+            % (args.get("name"), args.get("quantity") or 0), [tool])
+
+
 async def _local_engine(text, user):
-    """محرك قواعد بلا نموذج — يعمل بلا مفتاح وعند فشل المزود (نمط الارتداد v138)."""
-    t = text or ""
+    """محرك قواعد بلا نموذج — يعمل بلا مفتاح وعند فشل المزود (نمط الارتداد v138).
+    v237: حركات كمية وإضافة سلعة بتأكيد صريح، تقرير أيام، وسؤال توضيحي
+    عند «كم بقي» بلا اسم سلعة — الأنواة القرائية الأصلية كما هي."""
+    t = (text or "").strip()
+    uid = user.get("id") or 0
+    # 0) عملية معلقة من الرسالة السابقة (تأكيد كتابة أو طلب اسم سلعة)
+    pend = _PENDING.get(uid)
+    if pend and time.time() - pend.get("ts", 0) > _PENDING_TTL:
+        _PENDING.pop(uid, None)
+        pend = None
+    if pend:
+        if _RX_NO.search(t):
+            _PENDING.pop(uid, None)
+            return "ألغيت العملية — لم يُعدَّل شيء. ✅", []
+        if _RX_YES.search(t):
+            _PENDING.pop(uid, None)
+            res = await _safe_tool(pend["tool"], dict(pend["args"], confirm=True), user)
+            return _fmt_write_result(res), [pend["tool"]]
+        if pend.get("kind") == "await_name":
+            name = clean_text(t, 120)
+            if len(name) >= 2:
+                _PENDING.pop(uid, None)
+                return await _local_write_confirm("agent_add_product",
+                                                  {"name": name, "quantity": 0}, user, name)
+            return "اسم غير واضح — اكتب اسم السلعة كما يظهر على العلب (العلامة واللون والقياس).", []
+        # رسالة أخرى أثناء انتظار نعم/لا → معالجة طبيعية مع إبقاء الانتظار حتى مهلته
+    # 1) تقرير آخر N أيام
+    mrep = re.search(r"تقرير\s*(?:ل?\s*آخر|ل?\s*اخر)?\s*(\d+)?\s*(?:أيام|ايام|يوم)?", t)
+    if "تقرير" in t and mrep:
+        res = await _safe_tool("agent_report", {"days": int(mrep.group(1) or 7)}, user)
+        return (str(res.get("report")) if res.get("ok")
+                else "تعذر جلب التقرير: " + str(res.get("error")), ["agent_report"])
+    # 2-3) كتابة: حركة كمية لسلعة قائمة (إخراج ثم إضافة)
+    mv = _parse_move_out(t)
+    direction = "out"
+    if not mv:
+        mv = _parse_move_in(t)
+        direction = "in"
+    if mv:
+        qty, name = mv
+        res = await _safe_tool("agent_search_products", {"q": name, "limit": 5}, user)
+        if not res.get("ok"):
+            return "تعذر البحث: " + str(res.get("error")), ["agent_search_products"]
+        prods = res.get("products") or []
+        if len(prods) == 1:
+            return await _local_write_confirm(
+                "agent_stock_move",
+                {"product_id": prods[0]["id"], "direction": direction, "quantity": qty,
+                 "reason": ("إضافة" if direction == "in" else "إخراج") + " عبر Le Roi AI"},
+                user, prods[0].get("name") or name)
+        if not prods:
+            return ("لا توجد سلعة باسم «%s» — تأكد من الاسم أو اطلب «أضف سلعة %s كمية %s» "
+                    "لإنشائها." % (name, name, qty)), ["agent_search_products"]
+        listing = "\n".join("• %s (المعرف %s، الكمية %s)" % (p.get("name"), p.get("id"), p.get("quantity"))
+                            for p in prods[:5])
+        return "وجدت عدة سلع بهذا الاسم — اكتب الاسم بالضبط:\n" + listing, ["agent_search_products"]
+    # 4) كتابة: سلعة جديدة
+    ap = _parse_add_product(t)
+    if ap:
+        if not CFG["write_enabled"]:
+            return "عمليات الكتابة معطلة حالياً من إعدادات الخادم (LEROI_AI_WRITE_ENABLED=0).", []
+        if ap["name"]:
+            return await _local_write_confirm("agent_add_product",
+                                              {"name": ap["name"], "quantity": ap["qty"]},
+                                              user, ap["name"])
+        cat = (" — الفئة «%s» عندنا جزء من الاسم" % ap["cat"]) if ap.get("cat") else ""
+        _PENDING[uid] = {"kind": "await_name", "ts": time.time()}
+        return ("ما اسم السلعة الجديدة%s؟ اكتب الاسم كما يظهر على العلب "
+                "(مثال: motif beige 30/90) وسأطلب تأكيدك قبل الإضافة." % cat), []
+    # 5) الأنواة القرائية الأصلية كما هي
     for rx, kind in _LOCAL_INTENTS:
         if rx.search(t):
             if kind == "low":
@@ -1016,11 +1207,13 @@ async def _local_engine(text, user):
                 return ("حالة النظام:\n• قاعدة البيانات: %s\n• عدد السلع: %s\n• عدد الحركات: %s\n"
                         "• آخر عملية مسجلة: %s") % (res.get("database"), c.get("products", "—"),
                                                     c.get("transactions", "—"), c.get("last_audit", "—")), ["agent_system_status"]
+    # 6) البحث عن كمية سلعة
     if re.search(r"كم|بقي|متبقي|رصيد|السلعة|عندنا", t):
         q = _extract_product_name(t)
         if q:
-            res = await _safe_tool("agent_search_products", {"q": q, "limit": int(CFG.get("search_limit", 10))}, user)  # v235: 10 بدلاً من 6
+            res = await _safe_tool("agent_search_products", {"q": q, "limit": int(CFG.get("search_limit", 10))}, user)
             return _fmt_products(res) if res.get("ok") else "تعذر البحث: " + str(res.get("error")), ["agent_search_products"]
+        return "أي سلعة تقصد؟ اكتب اسمها أو علامتها — مثال: «كم بقي من motif beige 30/90؟»", []
     return ("يسعدني خدمتك. أستطيع الآن:\n"
             "• «كم بقي من السلعة كذا؟» — البحث عن سلعة وكميتها\n"
             "• «شنو السلع التي قاربت على النفاد؟»\n"
@@ -1028,6 +1221,7 @@ async def _local_engine(text, user):
             "• «أعطني تقرير آخر 7 أيام» أو «ملخص اليوم»\n"
             "• «آخر الفواتير»\n"
             "• «أضف سلعة كذا كمية 20» / «أخرج 5 من السلعة كذا» (بالتأكيد)\n"
+            "• «أضف 50 علبة الى السلعة كذا» (بالتأكيد)\n"
             "• (للمالك) «ابحث في سجل التدقيق عن كذا»\n"
             "وضّح طلبي وسأنفذه فوراً."), []
 
@@ -1233,6 +1427,9 @@ async def _h_status(request):
     cap_in = int(float(_get_setting("leroi_ai.daily_in", CFG["daily_in"])))
     return _json({"ok": True, "phase": PHASE, "version": AGENT_VERSION, "model": CFG["model"],
                   "engine": "llm" if (CFG["key"] or CFG["gemini_key"]) else "local",
+                  "engine_reason": ("" if (CFG["key"] or CFG["gemini_key"])
+                                    else "لا يوجد مفتاح AI مضبوط على الخادم — أضف LEROI_AI_API_KEY "
+                                         "وGEMINI_API_KEY من dashboard.render.com ثم انشر"),
                   "key_present": bool(CFG["key"]),
                   "providers": {"primary": CFG["provider"], "fallback": bool(CFG["fallback"]),
                                 "glm_present": bool(CFG["key"]),
@@ -1242,6 +1439,47 @@ async def _h_status(request):
                   "tools": sorted(_TOOLS.keys()),
                   "today": {"tokens_in": tin, "tokens_out": tout, "cap_in": cap_in},
                   "budget_usd": float(_get_setting("leroi_ai.budget_usd", CFG["budget_usd"]))})
+
+
+async def _h_diag(request):
+    """v237: تشخيص المزودين للمالك — ping حقيقي لكل مزود مع عرض السبب المقنّع.
+    يجيب فوراً على: هل المفتاح وصل للخادم؟ هل المفتاح صالح؟ ما رد المزود؟"""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request, owner=True)
+    if err:
+        return err
+    msgs = [{"role": "user", "content": "ping"}]
+    pool = (
+        {"name": "glm", "key": CFG["key"], "base": CFG["base"], "model": CFG["model"]},
+        {"name": "gemini", "key": CFG["gemini_key"], "base": CFG["gemini_base"],
+         "model": CFG["gemini_model"]},
+    )
+    out = []
+    for p in pool:
+        entry = {"provider": p["name"], "key_present": bool(p["key"]),
+                 "model": p["model"], "ok": False, "ms": 0, "error": ""}
+        if not p["key"]:
+            entry["error"] = "المفتاح غير مضبوط على الخادم — أضفه من dashboard.render.com ثم انشر"
+            out.append(entry)
+            continue
+        t0 = time.time()
+        try:
+            msg, usage = await _llm_once(p, msgs, None, timeout=20)
+            entry["ok"] = True
+            entry["reply_len"] = len(str(msg.get("content") or ""))
+        except LLMError as ex:
+            entry["error"] = mask_secrets(str(ex))[:220]
+        except Exception as ex:  # حزام أمان — نفس فلسفة _llm
+            entry["error"] = "تسريب %s" % type(ex).__name__
+        entry["ms"] = int((time.time() - t0) * 1000)
+        out.append(entry)
+    return _json({"ok": True, "version": AGENT_VERSION, "providers": out,
+                  "working_models": dict(_WORKING_MODEL),
+                  "cooldown_left": {k: max(0, int(v - time.time())) for k, v in _COOLDOWN.items()},
+                  "provider_order": [p["name"] for p in _providers()],
+                  "write_enabled": bool(CFG["write_enabled"])})
 
 
 async def _h_message(request):
@@ -1315,6 +1553,155 @@ async def _h_usage(request):
                   "engine": "llm" if (CFG["key"] or CFG["gemini_key"]) else "local"})
 
 
+# ═══════════════ v237: صفحة المساعد المستقلة — /assistant ═══════════════
+# نفس جلسة التطبيق (كوكي أو ceram_sess) ونفس مسارات الوكيل المحمية — بلا أي
+# طبقة جديدة. مخصصة لفتحها في نافذة عائمة أو شاشة مقسومة على الهاتف، أو نافذة
+# صغيرة على الحاسوب: هذا أقصى ما تسمح به منصة الويب للفقاعة العائمة النظامية
+# (الفقاعة فوق تطبيقات أخرى تتطلب تطبيق أندرويد أصلياً — خطة لاحقة).
+_ASSISTANT_HTML = """<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Le Roi AI — مساعد عائم</title>
+<style>
+:root{--navy:#0f2c4d;--gold:#e7c76f;--bg:#f4f6f8}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;background:var(--bg);
+color:#1f2a37;height:100vh;height:100dvh;display:flex;flex-direction:column;direction:rtl;position:relative}
+#top{background:linear-gradient(135deg,#0f2c4d,#1c3f66);color:#fff;padding:10px 14px;display:flex;gap:10px;align-items:center;flex:none}
+#top svg{flex:none}
+#top b{flex:1;font-size:15px}
+#top button{background:transparent;border:1px solid rgba(231,199,111,.5);color:var(--gold);border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit}
+#msgs{flex:1;overflow-y:auto;padding:10px}
+.m{max-width:88%;padding:8px 11px;margin:6px 0;border-radius:12px;font-size:14px;white-space:pre-wrap;word-break:break-word}
+.u{background:var(--navy);color:#fff;margin-inline-start:auto}
+.a{background:#fff;border:1px solid #dbe2e8}
+.t{font-size:11px;color:#5b6b7b;background:#eef2f6;border-radius:8px;padding:2px 8px;margin:2px 0;display:inline-block}
+.e{color:#b3261e}
+#bar{display:flex;gap:6px;padding:8px;border-top:1px solid #dbe2e8;background:#fff;flex:none;
+padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+#txt{flex:1;border:1px solid #cbd5e0;border-radius:10px;padding:9px;font-size:15px;font-family:inherit;resize:none}
+#send{background:var(--navy);color:#fff;border:none;border-radius:10px;padding:9px 16px;font-size:14px;cursor:pointer;font-family:inherit}
+#send:disabled{opacity:.5}
+#mic{background:#fff;border:1px solid #cbd5e0;border-radius:10px;font-size:16px;padding:8px 10px;cursor:pointer}
+#mic.rec{background:#b3261e;color:#fff;border-color:#b3261e;animation:p 1.1s infinite}
+@keyframes p{50%{opacity:.55}}
+#login{position:absolute;inset:0;background:var(--bg);display:none;align-items:center;justify-content:center;padding:20px;z-index:5}
+#login .card{background:#fff;border-radius:14px;padding:20px;width:100%;max-width:340px;box-shadow:0 8px 30px rgba(0,0,0,.18)}
+#login h2{margin:0 0 6px;color:var(--navy);font-size:17px;text-align:center}
+#login p{font-size:12.5px;color:#5b6b7b;margin:4px 0 14px;text-align:center;line-height:1.7}
+#login input{width:100%;border:1px solid #cbd5e0;border-radius:10px;padding:10px;font-size:15px;margin:6px 0;font-family:inherit}
+#lin{width:100%;background:var(--navy);color:#fff;border:none;border-radius:10px;padding:11px;font-size:15px;cursor:pointer;font-family:inherit;margin-top:6px}
+.hint{font-size:11.5px;color:#5b6b7b;text-align:center;margin-top:12px;line-height:1.6}
+</style>
+</head>
+<body>
+<div id="top">
+<svg viewBox="0 0 24 24" width="20" height="20" fill="#e7c76f" aria-hidden="true"><path d="M3 18h18v2H3v-2zm1-3 2.2-8.2L11 11l3-7 3 7 4.8-4.2L22 15H4z"/></svg>
+<b>Le Roi AI</b>
+<button id="mute" title="الرد الصوتي">🔊</button>
+</div>
+<div id="msgs"></div>
+<div id="bar">
+<button id="mic" aria-label="تحدث">🎙</button>
+<textarea id="txt" rows="1" placeholder="اكتب أو تحدث…"></textarea>
+<button id="send">إرسال</button>
+</div>
+<div id="login">
+<div class="card">
+<h2>Le Roi AI</h2>
+<p>سجّل دخولك مرة واحدة — الجلسة نفسها المستخدمة في التطبيق.</p>
+<input id="uname" placeholder="اسم الدخول" autocomplete="username">
+<input id="pass" type="password" placeholder="كلمة المرور" autocomplete="current-password">
+<button id="lin">دخول</button>
+<div class="hint">لنافذة عائمة على الهاتف: افتح هذه الصفحة عبر «النوافذ العائمة» أو «شاشة مقسومة» في متصفح هاتفك (Samsung Internet وXiaomi وHuawei تدعمها)، أو أضفها للشاشة الرئيسية من قائمة المتصفح.</div>
+</div>
+</div>
+<script>
+"use strict";
+var M=document.getElementById("msgs"),T=document.getElementById("txt"),S=document.getElementById("send"),
+MIC=document.getElementById("mic"),MUTE=document.getElementById("mute"),LG=document.getElementById("login");
+var CONV=null,BUSY=false,VOICE=true,TTSOK=("speechSynthesis" in window);
+var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+function tok(){try{return localStorage.getItem("ceram_sess")||""}catch(e){return ""}}
+function req(path,opts){opts=opts||{};var h=Object.assign({},opts.headers||{});
+var t=tok();if(t)h["X-Session-Token"]=t;
+return fetch((window.CERAM_API_ROOT||"")+path,Object.assign({credentials:"same-origin"},opts,{headers:h}))
+.then(function(r){return r.json().then(function(d){return{ok:r.ok,status:r.status,d:d}})})}
+function add(txt,cls){var w=document.createElement("div");w.className="m "+cls;w.textContent=txt;
+M.appendChild(w);M.scrollTop=M.scrollHeight;return w}
+function chip(s){var c=document.createElement("span");c.className="t";c.textContent=s;
+M.appendChild(c);M.scrollTop=M.scrollHeight}
+function speak(x){if(!VOICE||!TTSOK)return;try{speechSynthesis.cancel();
+var u=new SpeechSynthesisUtterance(String(x).replace(/[🛠⚙✅🎙🔊]/g,"").slice(0,400));
+var vs=speechSynthesis.getVoices().filter(function(v){return /^ar/i.test(v.lang)});
+if(vs.length)u.voice=vs[0];u.lang=vs.length?vs[0].lang:"ar";speechSynthesis.speak(u)}catch(e){}}
+function send(){if(BUSY)return;var v=(T.value||"").trim();if(!v)return;T.value="";add(v,"u");
+BUSY=true;S.disabled=true;var w=add("… جارٍ التنفيذ","a");
+req("/api/agent/message",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({text:v,conversation_id:CONV})}).then(function(r){w.remove();
+if(r.ok&&r.d&&r.d.ok){CONV=r.d.conversation_id;add(r.d.reply,"a");speak(r.d.reply);
+if(r.d.provider)chip("☁ "+r.d.provider+(r.d.model?(" · "+r.d.model):""));
+if(r.d.engine==="local")chip("⚙ القواعد المحلية — الذكاء السحابي غير متصل")}
+else{add((r.d&&r.d.error)||("فشل الطلب ("+r.status+")"),"a e")}})
+.catch(function(){w.remove();add("تعذر الاتصال — تحقق من الشبكة","a e")})
+.finally(function(){BUSY=false;S.disabled=false;T.focus()})}
+S.addEventListener("click",send);
+T.addEventListener("keydown",function(ev){if(ev.key==="Enter"&&!ev.shiftKey){ev.preventDefault();send()}});
+MUTE.addEventListener("click",function(){VOICE=!VOICE;MUTE.textContent=VOICE?"🔊":"🔇";
+if(!VOICE&&TTSOK)speechSynthesis.cancel()});
+if(!SR){MIC.style.display="none"}
+else{var REC=null,LANGS=["ar-DZ","ar","ar-SA","ar-EG"],LI=0;
+MIC.addEventListener("click",function(){
+if(REC&&REC._on){try{REC.stop()}catch(e){}return}
+try{speechSynthesis.cancel()}catch(e){}
+try{REC=new SR();REC.lang=LANGS[LI];REC.interimResults=false;REC.maxAlternatives=1;REC._on=true;
+MIC.classList.add("rec");
+REC.onresult=function(ev){var t=(ev.results&&ev.results.length)?ev.results[ev.results.length-1][0].transcript:"";
+if(t&&t.trim()){T.value=t.trim();send()}};
+REC.onerror=function(ev){var MSG="فشل التعرف ("+ev.error+") — استخدم الكتابة";
+var MAPS={"not-allowed":"ميكروفون مرفوض — فعّل الإذن من إعدادات المتصفح لهذا الموقع",
+"service-not-allowed":"خدمة التعرف الصوتي غير متاحة هنا — استخدم الكتابة",
+"no-speech":"لم أسمع شيئاً — اقترب من الميكروفون وأعد المحاولة",
+"network":"تعذر الاتصال بخدمة التعرف الصوتي — تحقق من الإنترنت",
+"audio-capture":"لا يوجد ميكروفون بالجهاز","busy":"الميكروفون مشغول — أعد المحاولة",
+"bad-grammar":"إعدادات التعرف غير مدعومة — أعد المحاولة"};
+if(ev.error==="language-not-supported"||ev.error==="language-not-available"){
+if(LI<LANGS.length-1){LI++;MSG="سأجرب لغة أخرى ("+LANGS[LI]+") — اضغط الميكروفون من جديد"}
+else{MSG="لغة التعرف غير مدعومة في هذا المتصفح — استخدم الكتابة"}}
+else{MSG=MAPS[ev.error]||MSG}
+add(MSG,"a e")};
+REC.onend=function(){REC._on=false;MIC.classList.remove("rec")};
+REC.start()}catch(e){add("تعذر بدء الميكروفون ("+((e&&e.name)||"خطأ")+") — استخدم الكتابة","a e")}})}
+function boot(){if(!tok()){LG.style.display="flex";return}
+LG.style.display="none";req("/api/agent/status").then(function(r){
+if(r.status===403){add("الحساب الحالي غير مصرح له باستخدام Le Roi AI.","a e");return}
+if(!r.ok){add("الوكيل معطل حالياً.","a e");return}
+add("أهلاً بك. اسأل عن الكميات والنواقص والمعلق والتقارير، واطلب إضافة سلعة أو حركة كمية (سأطلب تأكيدك أولاً).","a")})
+.catch(function(){add("تعذر الاتصال بالخادم","a e")})}
+document.getElementById("lin").addEventListener("click",function(){
+var u=document.getElementById("uname").value.trim(),p=document.getElementById("pass").value;
+if(!u||!p){add("أكمل الاسم وكلمة المرور","a e");return}
+fetch((window.CERAM_API_ROOT||"")+"/api/login",{method:"POST",credentials:"same-origin",
+headers:{"Content-Type":"application/json"},body:JSON.stringify({username:u,password:p})})
+.then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})})
+.then(function(r){if(r.ok&&r.d&&r.d.ok&&r.d.sess){try{localStorage.setItem("ceram_sess",r.d.sess)}catch(e){}boot()}
+else{add((r.d&&r.d.error)||"فشل الدخول","a e")}})
+.catch(function(){add("تعذر الاتصال","a e")})});
+boot();
+</script>
+</body>
+</html>"""
+
+
+async def _h_assistant(request):
+    """صفحة المساعد المستقلة /assistant — الصفحة نفسها بلا مصادقة (تسجّل الدخول
+    عبر /api/login ثم تستدعي مسارات الوكيل المحمية) — فشلها لا يمس أي شيء."""
+    from aiohttp import web
+    return web.Response(text=_ASSISTANT_HTML, content_type="text/html", charset="utf-8")
+
+
 def register_routes(app):
     """تسجيل مسارات الوكيل على تطبيق aiohttp الحالي (webhook أو polling).
     v236: تبثّ وحدة Companion من هنا أيضاً — bot.py يستدعي هذه الدالة أصلاً،
@@ -1326,7 +1713,9 @@ def register_routes(app):
     app.router.add_get("/api/agent/conversations", _h_conversations)
     app.router.add_get("/api/agent/history/{cid}", _h_history)
     app.router.add_get("/api/agent/usage", _h_usage)
-    _LOG.info("%s routes registered: 5 + write tools=%s", MARKER, CFG["write_enabled"])
+    app.router.add_get("/api/agent/diag", _h_diag)      # v237: تشخيص المزودين للمالك
+    app.router.add_get("/assistant", _h_assistant)      # v237: المساعد المستقل للنوافذ العائمة
+    _LOG.info("%s routes registered: 6 API + /assistant + write tools=%s", MARKER, CFG["write_enabled"])
     _attach_companion(app)
 
 
@@ -1359,8 +1748,18 @@ HTML_MARKER = "<!-- LEROI-AI-P1 -->"
 
 _PWA_SNIPPET = HTML_MARKER + """
 <style>
-#leroiFab{position:fixed;left:14px;bottom:84px;z-index:99990;width:52px;height:52px;border-radius:50%;
-border:none;background:#0f2c4d;color:#e7c76f;font-size:24px;box-shadow:0 4px 14px rgba(0,0,0,.35);cursor:pointer}
+#leroiFab{position:fixed;left:14px;bottom:calc(84px + env(safe-area-inset-bottom,0px));z-index:99990;width:54px;height:54px;border-radius:50%;
+border:none;background:radial-gradient(circle at 30% 25%,#2a5a8f,#0f2c4d 70%);color:#e7c76f;
+box-shadow:0 6px 18px rgba(15,44,77,.45),0 0 0 2px rgba(231,199,111,.55),0 0 0 6px rgba(231,199,111,.14);
+cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none;display:flex;align-items:center;justify-content:center;
+transition:transform .18s ease,box-shadow .18s ease}
+#leroiFab:hover{transform:scale(1.06)}
+#leroiFab:active{transform:scale(.94)}
+#leroiFab.drag{transition:none;transform:scale(1.12);box-shadow:0 10px 26px rgba(15,44,77,.55),0 0 0 2px rgba(231,199,111,.7)}
+#leroiFab svg{width:26px;height:26px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.4))}
+@keyframes leroiGlow{0%,100%{box-shadow:0 6px 18px rgba(15,44,77,.45),0 0 0 2px rgba(231,199,111,.55),0 0 0 6px rgba(231,199,111,.14)}
+50%{box-shadow:0 6px 18px rgba(15,44,77,.45),0 0 0 2px rgba(231,199,111,.8),0 0 0 10px rgba(231,199,111,.10)}}
+#leroiFab.glow{animation:leroiGlow 2.6s infinite}
 #leroiPanel{position:fixed;left:10px;right:10px;bottom:0;max-width:380px;height:min(70vh,520px);z-index:99991;
 display:none;flex-direction:column;background:#fff;border-radius:14px 14px 0 0;box-shadow:0 -6px 24px rgba(0,0,0,.3);
 font-family:inherit;direction:rtl}
@@ -1385,9 +1784,9 @@ font-family:inherit;direction:rtl}
 @media (min-width:640px){#leroiPanel{left:14px;right:auto;width:380px;border-radius:14px;bottom:14px;height:min(72vh,540px)}
 #leroiPanel .leroiHead{border-radius:14px 14px 0 0}}
 </style>
-<button id="leroiFab" aria-label="Le Roi AI">🤖</button>
+<button id="leroiFab" class="glow" aria-label="Le Roi AI"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18v2H3v-2zm1-3 2.2-8.2L11 11l3-7 3 7 4.8-4.2L22 15H4z" fill="#e7c76f"/></svg></button>
 <div id="leroiPanel" role="dialog" aria-label="Le Roi AI">
-  <div class="leroiHead"><b>Le Roi AI</b><button id="leroiMute" title="الرد الصوتي">🔊</button><button id="leroiClose">✕</button></div>
+  <div class="leroiHead"><b>Le Roi AI</b><button id="leroiDiag" title="تشخيص مزودي الذكاء">🩺</button><button id="leroiMute" title="الرد الصوتي">🔊</button><button id="leroiClose">✕</button></div>
   <div id="leroiMsgs"></div>
   <div id="leroiBar">
     <button id="leroiMic" aria-label="تحدث إلى Le Roi" title="اضغط وتحدث — سأرسل ما قلته">🎙</button>
@@ -1415,9 +1814,26 @@ function err(txt){var w=add(txt,"leroiM leroiA leroiErr");return w}
 function openP(){P.classList.add("open");
 req("/api/agent/status").then(function(r){
 if(!r.ok){if(r.status===403){err("غير مصرح لك باستخدام Le Roi AI");setTimeout(function(){P.classList.remove("open")},1800)}else{err("الوكيل معطل حالياً")}return}
-if(!M.children.length)add("أهلاً بك. أنا Le Roi AI — اسأل بالكتابة أو بالصوت عن الكميات والنواقص والمعلق والتقارير، واطلب إضافة سلعة أو حركة كمية (سأطلب تأكيدك أولاً).","leroiM leroiA")})
+if(!M.children.length)add("أهلاً بك. أنا Le Roi AI — اسأل بالكتابة أو بالصوت عن الكميات والنواقص والمعلق والتقارير، واطلب إضافة سلعة أو حركة كمية (سأطلب تأكيدك أولاً).","leroiM leroiA");
+if(r.d&&r.d.engine==="local"){var b=document.createElement("span");b.className="leroiT";
+b.textContent="⚙ القواعد المحلية — الذكاء السحابي غير متصل (زر 🩺 للتشخيص)";M.appendChild(b);
+if(r.d.engine_reason)err(r.d.engine_reason)}})
 .catch(function(){err("تعذر الاتصال بالوكيل")});T.focus()}
-F.addEventListener("click",function(){P.classList.contains("open")?P.classList.remove("open"):openP()});
+/* v237: زر عائم قابل للسحب — الضربة القصيرة تفتح اللوحة، السحب يغيّر الموضع ويُحفظ */
+var DRAG={on:false,moved:false,sx:0,sy:0,ox:0,oy:0};
+function fabApply(l,t){var w=window.innerWidth-60,h=window.innerHeight-60;
+l=Math.min(Math.max(4,l),Math.max(4,w));t=Math.min(Math.max(4,t),Math.max(4,h));
+F.style.left=l+"px";F.style.top=t+"px";F.style.bottom="auto";F.style.right="auto"}
+try{var fp=JSON.parse(localStorage.getItem("leroi_fab_pos")||"null");if(fp)fabApply(fp.l,fp.t)}catch(e){}
+F.addEventListener("pointerdown",function(e){DRAG.on=true;DRAG.moved=false;DRAG.sx=e.clientX;DRAG.sy=e.clientY;
+var r=F.getBoundingClientRect();DRAG.ox=r.left;DRAG.oy=r.top;try{F.setPointerCapture(e.pointerId)}catch(err){}});
+F.addEventListener("pointermove",function(e){if(!DRAG.on)return;
+if(Math.abs(e.clientX-DRAG.sx)>6||Math.abs(e.clientY-DRAG.sy)>6){DRAG.moved=true;F.classList.add("drag");
+fabApply(DRAG.ox+(e.clientX-DRAG.sx),DRAG.oy+(e.clientY-DRAG.sy))}});
+F.addEventListener("pointerup",function(e){if(!DRAG.on)return;DRAG.on=false;F.classList.remove("drag");
+if(DRAG.moved){try{var r=F.getBoundingClientRect();localStorage.setItem("leroi_fab_pos",JSON.stringify({l:r.left,t:r.top}))}catch(err){}}
+else{P.classList.contains("open")?P.classList.remove("open"):openP()}});
+F.addEventListener("pointercancel",function(){DRAG.on=false;F.classList.remove("drag")});
 document.getElementById("leroiClose").addEventListener("click",function(){P.classList.remove("open")});
 function send(){if(BUSY)return;var v=(T.value||"").trim();if(!v)return;T.value="";add(v,"leroiM leroiU");
 BUSY=true;S.disabled=true;var w=add("… جارٍ التنفيذ","leroiM leroiA");
@@ -1427,7 +1843,7 @@ w.remove();
 if(r.ok&&r.d&&r.d.ok){CONV=r.d.conversation_id;add(r.d.reply,"leroiM leroiA",r.d.tools);
 speak(r.d.reply);
 if(r.d.provider){var pc=document.createElement("span");pc.className="leroiT";pc.textContent="☁ "+r.d.provider+(r.d.model?(" · "+r.d.model):"");M.appendChild(pc)}
-if(r.d.engine==="local"){var c=document.createElement("span");c.className="leroiT";c.textContent="⚙ وضع القواعد المحلية";M.appendChild(c)}}
+if(r.d.engine==="local"){var c=document.createElement("span");c.className="leroiT";c.textContent="⚙ القواعد المحلية — الذكاء السحابي غير متصل (زر 🩺 للتشخيص)";M.appendChild(c)}}
 else{err((r.d&&r.d.error)||("فشل الطلب ("+r.status+")"))}
 }).catch(function(){w.remove();err("تعذر الاتصال — تحقق من الشبكة")})
 .finally(function(){BUSY=false;S.disabled=false;T.focus()})}
@@ -1445,25 +1861,37 @@ var vs=speechSynthesis.getVoices().filter(function(v){return /^ar/i.test(v.lang)
 if(vs.length)u.voice=vs[0];u.lang=vs.length?vs[0].lang:"ar";speechSynthesis.speak(u)}catch(e){}}
 if(TTSOK){try{speechSynthesis.getVoices();speechSynthesis.onvoiceschanged=function(){}}catch(e){}}
 MUTE.addEventListener("click",function(){VOICE=!VOICE;MUTE.textContent=VOICE?"🔊":"🔇";if(!VOICE)ttsCancel()});
+var DIAGBTN=document.getElementById("leroiDiag");
+DIAGBTN.addEventListener("click",function(){var w=add("… جارٍ فحص مزودي الذكاء","leroiM leroiA");
+req("/api/agent/diag").then(function(r){w.remove();
+if(r.status===403){err("التشخيص متاح للمالك فقط");return}
+if(!r.ok||!r.d||!r.d.ok){err("تعذر التشخيص");return}
+(r.d.providers||[]).forEach(function(p){add((p.ok?"✓ ":"✗ ")+p.provider+" · "+p.model+
+(p.ok?(" — مستجيب ("+p.ms+"ms)"):(" — "+p.error)),"leroiM leroiA")})})
+.catch(function(){w.remove();err("تعذر الاتصال")})});
 if(!SR){MIC.style.display="none"}
-else{var REC=null;
+else{var REC=null,LANGS=["ar-DZ","ar","ar-SA","ar-EG"],LI=0;
 MIC.addEventListener("click",function(){
 if(REC&&REC._on){try{REC.stop()}catch(e){}return}
 ttsCancel();
-try{REC=new SR();REC.lang="ar-DZ";REC.interimResults=false;REC.maxAlternatives=1;REC._on=true;
+try{REC=new SR();REC.lang=LANGS[LI];REC.interimResults=false;REC.maxAlternatives=1;REC._on=true;
 MIC.classList.add("rec");
 REC.onresult=function(ev){var t=(ev.results&&ev.results.length)?ev.results[ev.results.length-1][0].transcript:"";
 if(t&&t.trim()){T.value=t.trim();send()}};
-REC.onerror=function(ev){
-var MSG={"not-allowed":"ميكروفون مرفوض — فعّل إذن الميكروفون لهذا الموقع من إعدادات المتصفح ثم أعد المحاولة",
+REC.onerror=function(ev){var MSG="فشل التعرف ("+ev.error+") — استخدم الكتابة";
+var MAPS={"not-allowed":"ميكروفون مرفوض — فعّل إذن الميكروفون لهذا الموقع من إعدادات المتصفح ثم أعد المحاولة",
 "service-not-allowed":"خدمة التعرف الصوتي غير متاحة على هذا المتصفح — استخدم الكتابة",
 "no-speech":"لم أسمع شيئاً — اقترب من الميكروفون وأعد المحاولة",
 "network":"تعذر الاتصال بخدمة التعرف الصوتي — تحقق من الإنترنت",
-"audio-capture":"لم يُعثر على ميكروفون بالجهاز","aborted":""}[ev.error]
-||("فشل التعرف الصوتي ("+ev.error+") — استخدم الكتابة");
+"audio-capture":"لم يُعثر على ميكروفون بالجهاز","busy":"الميكروفون مشغول — أعد المحاولة",
+"bad-grammar":"إعدادات التعرف غير مدعومة — أعد المحاولة","aborted":""};
+if(ev.error==="language-not-supported"||ev.error==="language-not-available"){
+if(LI<LANGS.length-1){LI++;MSG="سأجرب لغة أخرى ("+LANGS[LI]+") — اضغط الميكروفون من جديد"}
+else{MSG="لغة التعرف غير مدعومة في هذا المتصفح — استخدم الكتابة"}}
+else{MSG=MAPS[ev.error]||MSG}
 if(MSG)err(MSG)};
 REC.onend=function(){REC._on=false;MIC.classList.remove("rec")};
-REC.start()}catch(e){err("تعذر بدء الميكروفون — استخدم الكتابة")}})}
+REC.start()}catch(e){err("تعذر بدء الميكروفون ("+((e&&e.name)||"خطأ")+") — استخدم الكتابة")}})}
 if(!tok()){F.style.display="none"}
 })();
 </script>"""

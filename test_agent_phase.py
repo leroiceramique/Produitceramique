@@ -67,6 +67,7 @@ class Base(unittest.TestCase):
         leroi_ai.CFG["key"] = ""
         leroi_ai.CFG["msg_per_min"] = 12
         leroi_ai._THROTTLE.clear()
+        leroi_ai._PENDING.clear()
         leroi_ai._SEED_DONE = False
         leroi_ai._SET_CACHE = {"v": 0.0, "d": {}}
 
@@ -356,7 +357,7 @@ class TestWiring(Base):
         leroi_ai.register_routes(app)
         paths = {r.resource.canonical for r in app.router.routes()}
         for want in ("/api/agent/status", "/api/agent/message", "/api/agent/conversations",
-                     "/api/agent/history/{cid}", "/api/agent/usage"):
+                     "/api/agent/history/{cid}", "/api/agent/usage", "/api/agent/diag"):
             self.assertIn(want, paths)
 
     def test_pwa_inject_once(self):
@@ -531,7 +532,106 @@ class TestResilience(Base):
 
     def test_agent_version_bumped(self):
         """الإصدار يظهر في /api/agent/status للتأكد من وصول الرفع إلى Render."""
-        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.1")
+        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.2")
+
+
+# ═══════════════ v237: القواعد المحلية الموسعة — كتابة بتأكيد وتوضيح ═══════════════
+class TestLocalWrites(Base):
+    """بلاغات المالك: «أضف 50 علبة الى chanel beige» و«اضف سلعة جديدة داخل فئة»
+    و«كم بقي» كانت ترجع رسالة القدرات — الآن تُنفَّذ أو تُوضَّح في المحرك المحلي."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved_run_tool = leroi_ai.run_tool
+        self.calls = []
+
+        async def fake_tool(name, args, user):
+            self.calls.append((name, dict(args)))
+            if name == "agent_search_products":
+                return {"ok": True, "products": [{"id": 42, "name": "chanel beige 30/90",
+                                                  "quantity": 100, "location": "المخزن"}],
+                        "count": 1, "query": args.get("q")}
+            if name == "agent_stock_move":
+                if not args.get("confirm"):
+                    return {"ok": False, "need_confirm": True, "tool": name}
+                return {"ok": True, "verified": True, "message": "الكمية الآن: 150"}
+            if name == "agent_add_product":
+                if not args.get("confirm"):
+                    return {"ok": False, "need_confirm": True, "tool": name}
+                return {"ok": True, "verified": True, "message": "أُضيفت"}
+            if name == "agent_report":
+                return {"ok": True, "days": args.get("days", 7), "report": "تقرير آخر %s أيام" % args.get("days", 7)}
+            return {"ok": True, "tool": name}
+
+        leroi_ai.run_tool = fake_tool
+
+    def tearDown(self):
+        leroi_ai.run_tool = self.saved_run_tool
+        super().tearDown()
+
+    def test_add_boxes_to_existing_product_needs_confirm(self):
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أضف 50 علبة الى chanel beige 30/90", None))
+        self.assertIn("تأكيد", out["reply"])
+        self.assertIn("chanel beige 30/90", out["reply"])
+        pend = leroi_ai._PENDING.get(ADMIN["id"])
+        self.assertEqual(pend["tool"], "agent_stock_move")
+        self.assertEqual(pend["args"]["quantity"], 50)
+        self.assertEqual(pend["args"]["direction"], "in")
+
+    def test_confirm_yes_executes_and_verifies(self):
+        leroi_ai._PENDING[ADMIN["id"]] = {"kind": "confirm", "tool": "agent_stock_move",
+                                          "args": {"product_id": 42, "direction": "in",
+                                                   "quantity": 50}, "ts": time.time(), "label": "س"}
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "نعم", None))
+        self.assertIn("تم التنفيذ والتحقق", out["reply"])
+        self.assertNotIn(ADMIN["id"], leroi_ai._PENDING)
+
+    def test_cancel_does_not_execute(self):
+        leroi_ai._PENDING[ADMIN["id"]] = {"kind": "confirm", "tool": "agent_stock_move",
+                                          "args": {"product_id": 42, "direction": "out",
+                                                   "quantity": 5}, "ts": time.time(), "label": "س"}
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "إلغاء", None))
+        self.assertIn("ألغيت", out["reply"])
+        names = [n for n, _ in self.calls]
+        self.assertNotIn("agent_stock_move", names)
+
+    def test_add_product_in_category_asks_name(self):
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "اضف سلعة جديدة داخل فئة motif", None))
+        self.assertIn("اسم السلعة", out["reply"])
+        pend = leroi_ai._PENDING.get(ADMIN["id"])
+        self.assertEqual(pend["kind"], "await_name")
+
+    def test_await_name_then_confirm_flow(self):
+        leroi_ai._PENDING[ADMIN["id"]] = {"kind": "await_name", "ts": time.time()}
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "motif beige 30/90", None))
+        self.assertIn("تأكيد", out["reply"])
+        pend = leroi_ai._PENDING.get(ADMIN["id"])
+        self.assertEqual(pend["args"]["name"], "motif beige 30/90")
+
+    def test_bare_how_much_left_asks_which_product(self):
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "كم بقي", None))
+        self.assertIn("أي سلعة", out["reply"])
+
+    def test_report_days(self):
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أعطني تقرير آخر 7 أيام", None))
+        self.assertIn("تقرير", out["reply"])
+        self.assertIn("agent_report", out["tools"])
+
+    def test_move_out_asks_confirm(self):
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أخرج 5 من السلعة chanel beige", None))
+        self.assertIn("تأكيد", out["reply"])
+        pend = leroi_ai._PENDING.get(ADMIN["id"])
+        self.assertEqual(pend["args"]["direction"], "out")
+        self.assertEqual(pend["args"]["quantity"], 5)
+
+    def test_write_disabled_blocks_local_writes(self):
+        leroi_ai.CFG["write_enabled"] = False
+        try:
+            out = asyncio.run(leroi_ai.handle_message(ADMIN, "أضف سلعة سمنت كمية 10", None))
+        finally:
+            leroi_ai.CFG["write_enabled"] = True
+        self.assertIn("معطلة", out["reply"])
+        self.assertNotIn(ADMIN["id"], leroi_ai._PENDING)
 
 
 if __name__ == "__main__":
