@@ -270,25 +270,27 @@ def test_changelog_version_matches_stamp():
     assert int(m.group(1)) == stamp + 123, "خريطة الإصدار↔الختم انكسرت"
 
 
-def test_app_version_json_matches_staging_apk():
+def test_app_version_json_policy_no_notifications():
+    # v235: السياسة الراهنة بطلب المالك — إشعارات التحديث مطفأة نهائياً
+    # (versionCode=1 أدنى من كل النسخ المثبتة) والترقيع اليدوي متاح.
     p = next((d / "app_version.json" for d in _CANDIDATE_DIRS
               if (d / "app_version.json").exists()), None)
     assert p is not None, "app_version.json مفقود"
     m = json.loads(p.read_text(encoding="utf-8"))
-    assert m.get("ok") is True and int(m.get("versionCode", 0)) >= 900
+    assert m.get("ok") is True
+    code = int(m.get("versionCode", 0))
+    assert code >= 1, "versionCode يجب أن يكون رقماً موجباً على الأقل"
+    if code == 1:
+        assert "إشعار" in str(m.get("notes", "")), \
+            "versionCode=1 بلا شرح الإشعارات في الملاحظات — وضّح السياسة للمالك"
 
 
-def test_staging_apk_present_and_distinct_package():
-    p = next((d / "app_latest.apk" for d in _CANDIDATE_DIRS
-              if (d / "app_latest.apk").exists()), None)
-    assert p is not None, "app_latest.apk مفقود"
-    import zipfile
-    with zipfile.ZipFile(p) as z:
-        manifest = z.read("AndroidManifest.xml")
-    # معرف الحزمة في AXML قد يُخزَّن ASCII أو UTF-16LE — يقبل الاثنين
-    assert (b"inventory.staging" in manifest
-            or "inventory.staging".encode("utf-16-le") in manifest), \
-        "معرف الحزمة المستقل inventory.staging غير موجود في الـManifest"
+def test_apk_not_committed_to_repo():
+    # v235: سياسة المستودع (.gitignore) — حزمة APK توزَّع برابط خارجي منفصل
+    # ولا تُرفع إلى المستودع (ثنائي 1.6MB+ يضخّم الاستنساخ والبنى).
+    for d in _CANDIDATE_DIRS:
+        assert not (d / "app_latest.apk").exists(), \
+            "app_latest.apk مرفوع في المستودع — اتبعه برابط خارجي وفق .gitignore"
 
 
 def test_dead_13_stay_dead():

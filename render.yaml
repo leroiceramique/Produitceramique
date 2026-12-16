@@ -2,15 +2,14 @@
 # dashboard.render.com ← New + ← Blueprint ← اختر المستودع ← Apply
 # التطبيق مستقل تماماً: بوت تلغرام + واجهة ويب PWA، وجداول قاعدة البيانات
 # تُزرَع ذاتياً عند الإقلاع الأول (لا ترحيل ولا خطوات يدوية).
-# v220: أمر البناء يطبّق رقعة الفرض الفعلي (patches/ + apply_v220_patch.py)
-# قبل التشغيل — رقعة idempotent مع فحص py_compile واسترجاع تلقائي؛ أي فشل
-# فيها لا يوقف النشر (يستمر بالنسخة الأصلية).
+# v235: أمر البناء صار نظيفاً — تثبيت المتطلبات فقط (كان يستدعي apply_v220_patch.py
+# ورقعة patches/ غير موجتين في المستودع فتطبع تحذيراً في كل بنية دون فائدة).
 services:
   - type: web
     name: company-inventory-app
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt && (python apply_v220_patch.py || echo "⚠️ v220 patch skipped - deploying unpatched")
+    buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
     healthCheckPath: /health
     envVars:
@@ -52,11 +51,14 @@ services:
         sync: false
 
       # ═══ Le Roi AI (P1) — متغيرات الوكيل: القراءة فقط ═══
-      # LEROI_AI_API_KEY يُضبط قيمته الحقيقية من dashboard.render.com بعد أول نشر
+      # مفتاح AI واحد يكفي: LEROI_AI_API_KEY (مفتاح api.z.ai) يخدم الوكيل في
+      # الواجهة وأجهزة Companion معاً (leroi_companion يقرأ نفس CFG) — لا حاجة
+      # لأي خدمة مفاتيح إضافية لاعتماد GLM-5.3؛ النقطة نفسها api.z.ai/api/paas/v4.
+      # يُضبط قيمته الحقيقية من dashboard.render.com بعد أول نشر.
       - key: LEROI_AI_API_KEY
         sync: false
-      - key: LEROI_AI_MODEL
-        value: glm-4.5-flash
+      - key: LEROI_AI_MODEL           # بلاغ المالك: الاعتماد على GLM-5.3
+        value: glm-5.3                # الاقتصادي الأسرع: glm-5.3-flash (غيّر القيمة هنا أو من dashboard)
       - key: LEROI_AI_ENABLED
         value: "1"
       - key: LEROI_AI_BUDGET_USD
@@ -65,3 +67,5 @@ services:
         value: "20000"
       - key: LEROI_AI_DAILY_TOKENS_OUT
         value: "5000"
+      - key: LEROI_AI_SEARCH_LIMIT    # v235: عدد نتائج بحث السلع — 10 بدلاً من 5/6
+        value: "10"
