@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v240: نافذة صوتية بأسلوب مساعد جوجل + قدرات التطبيق الكاملة).
+"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v241: جسور المايك الأصلي في بطاقة الصوت /voice).
 ════════════════════════════════════════════════════════════════════
+نطاق v241 (فوق v240 — إصلاح واحد جراحي):
+  • بطاقة /voice كانت تعرّف الاستماع عبر جسر التطبيق الأصلي (LeroiMic.start)
+    لكنها لم تكن تُعرّف window.leroiMicOnResult/leroiMicOnError التي يرسل بها
+    التطبيق الأصلي النتيجة — فالاستماع يبدأ والنتيجة تضيع صامتة. أُضيفا الآن
+    بنفس ميثاق /assistant: النتيجة تُرسل فوراً إلى send، والخطأ 6/7 (صمت/
+    بلا مطابقة) يعيد الاستماع تلقائياً بعد 1.2ث، وباقي الأخطاء تُعرض للكرة.
+    المتصفح العادي غير متأثر إطلاقاً (المسار الأصلي SpeechRecognition كما هو).
 نطاق v240 (فوق v239 — أي فشل يعود لسلوك v239):
   • نظام القواعد الذاتية: نص النظام يُبنى ديناميكياً من سجل الأدوات + صلاحيات
     المستخدم الحقيقية لحظة الرسالة (قدراتك الآن) — النموذج يرى ما يستطيعه فقط
@@ -63,7 +70,7 @@ except Exception:  # pragma: no cover
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "v240"
+AGENT_VERSION = "v241"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -3118,6 +3125,16 @@ function showReply(t){REPLY.textContent=t||"";REPLY.scrollTop=REPLY.scrollHeight
 function strip(x){return String(x||"").replace(/[🛠⚙✅🎙🔊⚠️]/g,"").slice(0,420)}
 function ttsDone(){if(RECDONE){var f=RECDONE;RECDONE=null;setTimeout(f,450)}}
 window.leroiTtsOnDone=ttsDone;
+/* v241: جسور المايك الأصلي في التطبيق — نتيجة SpeechRecognizer الأصلي تصل هنا
+   مباشرة (نفس ميثاق صفحة /assistant: leroiMicOnResult/leroiMicOnError) —
+   بلا هذا السطر كان الاستماع في الفقاعة الأصلية يبدأ ونتيجته تضيع. */
+window.leroiMicOnResult=function(t){t=(t||"").trim();if(CLOSED)return;
+if(!t){if(MODE==="listen"){setMode("idle");
+setTimeout(function(){if(MODE==="idle"&&!CLOSED)listen()},700)}return}
+MODE="idle";onHeard(t)};
+window.leroiMicOnError=function(code){code=String(code||"");
+if(MODE==="listen"){setMode("idle",(code==="6"||code==="7")?"لم أسمع بوضوح — حاول مجدداً":"الميكروفون غير متاح الآن");
+if(code==="6"||code==="7")setTimeout(function(){if(MODE==="idle"&&!CLOSED)listen()},1200)}};
 function speak(x,ondone){showReply(x);if(!VOICE){if(ondone)ondone();return}
 RECDONE=ondone||null;
 try{if(window.LeroiTts&&window.LeroiTts.speak){window.LeroiTts.speak(strip(x));
