@@ -125,13 +125,28 @@ class TestArgs(Base):
 
 # ═══════════════ 3) سلامة السجل — قراءة فقط بالضبط ═══════════════
 class TestRegistry(Base):
-    def test_nine_tools(self):
-        self.assertEqual(len(leroi_ai._TOOLS), 9)
-        self.assertEqual(len(set(leroi_ai._TOOLS)), 9)
+    def test_twelve_tools(self):
+        """v236: 9 أدوات قراءة أصيلة + تقرير + أداة كتابة (إضافة سلعة، حركة كمية)."""
+        self.assertEqual(len(leroi_ai._TOOLS), 12)
+        self.assertEqual(len(set(leroi_ai._TOOLS)), 12)
 
-    def test_no_writes_in_any_tool(self):
+    def test_write_tools_flagged_class_b(self):
+        """v236: أدوات الكتابة موسومة B وقراءتها A — بوابة التأكيد والصلاحية."""
+        self.assertEqual(leroi_ai._TOOLS["agent_stock_move"]["cls"], "B")
+        self.assertEqual(leroi_ai._TOOLS["agent_add_product"]["cls"], "B")
+        self.assertEqual(leroi_ai._TOOLS["agent_report"]["cls"], "A")
         for name, meta in leroi_ai._TOOLS.items():
-            src = inspect.getsource(meta["run"])
+            if meta.get("cls", "A") == "B":
+                self.assertTrue(meta.get("write"))
+            else:
+                self.assertNotIn("write", meta)
+
+    def test_no_writes_in_read_tools(self):
+        """v236: أدوات القراءة الأصيلة الـ 10 تبقى بلا أي كتابة — الكتابة في فئة B فقط."""
+        read_names = [n for n, m in leroi_ai._TOOLS.items() if m.get("cls", "A") == "A"]
+        self.assertEqual(len(read_names), 10)
+        for name in read_names:
+            src = inspect.getsource(leroi_ai._TOOLS[name]["run"])
             for bad in ("INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE "):
                 self.assertNotIn(bad, src, "الأداة %s تحوي %s" % (name, bad))
 
@@ -151,10 +166,21 @@ class TestRegistry(Base):
 
     def test_llm_specs_shape(self):
         specs = leroi_ai.tool_specs_for_llm()
-        self.assertEqual(len(specs), 9)
+        self.assertEqual(len(specs), 12)
         s = specs[0]
         self.assertEqual(s["type"], "function")
         self.assertIn("parameters", s["function"])
+
+    def test_write_gate_needs_confirm(self):
+        """v236: أداة كتابة بلا confirm تعيد need_confirm ولا تلمس قاعدة البيانات."""
+        async def _run():
+            out = await leroi_ai.run_tool("agent_stock_move",
+                                          {"product_id": 3, "direction": "in", "quantity": 2},
+                                          {"id": 1, "role": "admin"})
+            return out
+        out = asyncio.run(_run())
+        self.assertTrue(out.get("need_confirm"))
+        self.assertFalse(out.get("ok", True))
 
     def test_unknown_tool_rejected(self):
         with self.assertRaises(le := leroi_ai.AgentError):
@@ -259,7 +285,7 @@ class TestFlow(Base):
 
     def test_unknown_intent_gives_capabilities(self):
         out = asyncio.run(leroi_ai.handle_message(ADMIN, "مرحبا", None))
-        self.assertIn("قراءة فقط", out["reply"])
+        self.assertIn("أستطيع الآن", out["reply"])
 
     def test_llm_tool_cycle(self):
         leroi_ai.CFG["key"] = "test-key"

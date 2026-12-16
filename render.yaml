@@ -4,6 +4,8 @@
 # تُزرَع ذاتياً عند الإقلاع الأول (لا ترحيل ولا خطوات يدوية).
 # v235: أمر البناء صار نظيفاً — تثبيت المتطلبات فقط (كان يستدعي apply_v220_patch.py
 # ورقعة patches/ غير موجتين في المستودع فتطبع تحذيراً في كل بنية دون فائدة).
+# v236: تعدد مزودي AI (GLM أساسي + Gemini بديل تلقائي) + أوامر الكتابة المُقيدة
+# + دمج وحدة Companion في bot.py (النبض الذاتي ضد نوم خدمة Render المجانية).
 services:
   - type: web
     name: company-inventory-app
@@ -69,3 +71,18 @@ services:
         value: "5000"
       - key: LEROI_AI_SEARCH_LIMIT    # v235: عدد نتائج بحث السلع — 10 بدلاً من 5/6
         value: "10"
+
+      # ═══ Le Roi AI v236 — تعدد المزودين + الصوت + الكتابة المُقيدة ═══
+      # GLM أساسياً (LEROI_AI_API_KEY أعلاه) وGemini بديلاً تلقائياً عند فشل
+      # الأساسي أو بلوغ حصته — بلا أي خدمة مفاتيح إضافية: المفتاحان يُضبطان
+      # من dashboard.render.com مباشرة.
+      - key: GEMINI_API_KEY           # مفتاح Gemini من aistudio.google.com
+        sync: false
+      - key: LEROI_AI_PROVIDER        # المزود الأساسي: glm (افتراضي) أو gemini
+        value: "glm"
+      - key: LEROI_AI_FALLBACK        # التحول التلقائي للمزود البديل عند الفشل/الحصة
+        value: "1"
+      - key: GEMINI_MODEL             # نموذج Gemini — غيّره هنا إن تغيرت الأسماء
+        value: "gemini-3.8-flash"
+      - key: LEROI_AI_WRITE_ENABLED   # أوامر الكتابة عبر المحادثة (إضافة سلعة/حركة كمية)
+        value: "1"

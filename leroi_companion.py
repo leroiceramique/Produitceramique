@@ -461,9 +461,12 @@ def _task_finish(task_id, status, result, verify=""):
 
 
 def _classify_tool(name):
-    """فئة الأداة من سجل المرحلة الأولى: كل أدوات القراءة = A. المجهول = None."""
+    """فئة الأداة من سجل الوكيل: A قراءة، B كتابة (v236). المجهول = None."""
     if _HAS_AGENT and name in _leroi_ai._TOOLS:
-        return "A"
+        try:
+            return str(_leroi_ai._TOOLS[name].get("cls") or "A")
+        except Exception:
+            return "A"
     return None
 
 
@@ -475,6 +478,9 @@ async def _execute_action(ctx, tool, args, op_key):
     cls = _classify_tool(tool)
     if cls is None:
         raise CompanionError("عملية غير مسجلة: «%s» — قائمة العمليات عبر /api/companion/status" % tool)
+    if cls == "B" and not CFG["exec_enabled"]:
+        raise CompanionError("عمليات الكتابة من نقطة /execute مغلقة (COMPANION_EXEC_ENABLED=0) — "
+                             "استخدم /chat وستُطبق بوابة التأكيد والصلاحيات نفسها")
     dup = _task_find_by_opkey(op_key) if op_key else None
     if dup:
         # منع التكرار الإلزامي (بند 8 من اختبارات المواصفة)
