@@ -38,10 +38,17 @@ from collections import deque
 
 import aiohttp
 
+# v239: طبقة المطابقة الصوتية لأسماء المنتجات (نطق عربي/دارجة ← اسم أجنبي في القاعدة).
+# استيراد متسامح: إن غاب الملف تعمل النسخة السابقة كاملة بلا أي عطل.
+try:
+    import leroi_name_match as _NMR
+except Exception:  # pragma: no cover
+    _NMR = None
+
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "p2.3"
+AGENT_VERSION = "p2.4"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -415,10 +422,70 @@ def _name_tokens(q):
     return [t for t in toks if t.lower() not in _NAME_STOPWORDS]
 
 
+def _product_aliases():
+    """أسماء مستعارة اختيارية يضبطها المالك في إعدادات التطبيق (app_settings،
+    مفتاح leroi_ai.aliases بصيغة JSON {"اسم منطوق": "اسم أصلي"}).
+    إن غابت أو فسدت — لا شيء يتعطل."""
+    raw = _get_setting("leroi_ai.aliases", "{}")
+    try:
+        d = json.loads(raw if isinstance(raw, str) and raw.strip() else "{}")
+        return {str(k).strip(): str(v).strip() for k, v in d.items()
+                if str(k).strip() and str(v).strip()} if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+_PRODUCT_NAME_CACHE = {"ts": 0.0, "rows": []}
+
+
+def _all_product_names():
+    """أسماء ومعرفات كل السلع (محلية فقط — لا شيء يُرسل لأي نموذج).
+    كاش 20 ثانية: سرعة البحث الصوتي مع بقاء الكميات تُقرأ حية للمرشحين النهائيين."""
+    now = time.time()
+    if now - _PRODUCT_NAME_CACHE["ts"] > 20 or not _PRODUCT_NAME_CACHE["rows"]:
+        rows = _q("SELECT id, name FROM products ORDER BY id LIMIT %s",
+                  (_NMR.MAX_NAMES if _NMR else 5000,), fetch="all") or []
+        _PRODUCT_NAME_CACHE["ts"] = now
+        _PRODUCT_NAME_CACHE["rows"] = rows
+    return _PRODUCT_NAME_CACHE["rows"]
+
+
+def _phonetic_search(q, lim):
+    """المرحلة 4 (v239): مطابقة صوتية/تقريبية محلية للنطق العربي/الدارجي مع
+    الأسماء الأجنبية في القاعدة. تعيد نتائج بأسمائها الأصلية + درجة ثقة،
+    أو [] إن لم يقترب شيء — قاعدة القرار لما بعدها."""
+    if not _NMR:
+        return []
+    try:
+        rows_all = _all_product_names()
+        if not rows_all:
+            return []
+        r = _NMR.resolve(q, [row["name"] for row in rows_all], _product_aliases())
+        if not r.get("matches"):
+            return []
+        score_by_name = {m["name"]: m["score"] for m in r["matches"]}
+        ids = [row["id"] for row in rows_all if row["name"] in score_by_name]
+        if not ids:
+            return []
+        ph = ",".join("%s" for _ in ids)
+        rows = _q("SELECT id, name, quantity, location, minimum_stock FROM products "
+                  "WHERE id IN (" + ph + ") LIMIT %s",
+                  tuple(ids) + (max(lim, len(ids)),), fetch="all") or []
+        for row in rows:
+            row["match_score"] = score_by_name.get(row["name"])
+        rows.sort(key=lambda x: -(x.get("match_score") or 0))
+        return rows[:lim]
+    except Exception as e:
+        _LOG.warning("%s phonetic search failed: %r", MARKER, e)
+        return []
+
+
 def _t_search_products(a, user):
-    """v235: بحث ذكي ثلاثي المراحل — كل الكلمات (AND) ثم أي كلمة (OR) ثم النص الحرفي.
-    كان البحث القديم ILIKE '%النص كاملاً%' يفشل إن اختلفت الكلمات أو ترتيبها
-    فيظهر «غير متوفر» لسلعة موجودة فعلاً — هذا هو إصلاح بلاغ المالك."""
+    """v239: بحث رباعي المراحل — كل الكلمات (AND) ثم أي كلمة (OR) ثم النص الحرفي
+    ثم المطابقة الصوتية المحلية للنطق العربي/الدارجي مع الأسماء الأجنبية.
+    كان البحث الحرفي يفشل مع «شانيل بيج» رغم وجود «chanel beige» في القاعدة —
+    الآن تُجرّب المطابقة الصوتية قبل أي إعلان عن عدم الوجود، وتعيد النتائج
+    بأسمائها الأصلية كما في القاعدة مع درجة الثقة (match_score)."""
     q = str(a.get("q") or "").strip()
     lim = int(a.get("limit") or CFG.get("search_limit", 10))
     base = ("SELECT id, name, quantity, location, minimum_stock FROM products WHERE ")
@@ -437,7 +504,12 @@ def _t_search_products(a, user):
     if not rows:
         rows = _q(base + "name ILIKE %s" + tail,
                   ("%" + q + "%", lim), fetch="all")
-    return {"ok": True, "products": rows or [], "count": len(rows or []), "query": q}
+    match_mode = "literal"
+    if not rows and _NMR is not None:
+        rows = _phonetic_search(q, lim)
+        match_mode = "phonetic"
+    return {"ok": True, "products": rows or [], "count": len(rows or []),
+            "query": q, "match_mode": match_mode}
 
 
 def _t_product_detail(a, user):
@@ -525,7 +597,9 @@ def _t_system_status(a, user):
 # بعد الكتابة (verified) — النجاح يُعلن فقط عند مطابقة القيمة بعد العملية،
 # ثم تسجيل تدقيق دائم عبر run_tool كما في أدوات القراءة.
 def _t_add_product(a, user):
-    """إضافة سلعة جديدة — صلاحية add_product، ومنع التكرار، ثم حركة إضافة إن بدأت بكمية."""
+    """إضافة سلعة جديدة — صلاحية add_product، ومنع التكرار (حرفي + صوتي v239:
+    «شانيل بيج» المنطوقة لا تُنشئ نسخة ثانية من «chanel beige» الموجودة)،
+    ثم حركة إضافة إن بدأت بكمية. الاسم الأصلي يبقى كما هو ولا يُغيّر أبداً."""
     name = a["name"]
     qty = max(0, int(a.get("quantity") or 0))
     loc = clean_text(a.get("location") or "", 120)
@@ -535,10 +609,26 @@ def _t_add_product(a, user):
     except (TypeError, ValueError):
         price = 0.0
     dup = _q("SELECT id, name, quantity FROM products WHERE name = %s LIMIT 1", (name,), fetch="one")
+    dup_kind = "exact"
+    if not dup and _NMR is not None:
+        # v239: تكرار صوتي — اسم منطوق عربي يقابل سلعة أجنبية موجودة
+        try:
+            rows = _q("SELECT id, name, quantity FROM products ORDER BY id LIMIT 2000",
+                      fetch="all") or []
+            best = _NMR.best_matches(name, [r["name"] for r in rows],
+                                     _product_aliases(), limit=1)
+            if best and best[0][1] >= 0.90:
+                dup = _q("SELECT id, name, quantity FROM products WHERE name = %s LIMIT 1",
+                         (best[0][0],), fetch="one")
+                dup_kind = "phonetic"
+        except Exception as e:
+            _LOG.warning("%s fuzzy duplicate check failed: %r", MARKER, e)
     if dup:
+        note = (" — الاسم المنطوق يقابلها مطابقة صوتية" if dup_kind == "phonetic" else "")
         return {"ok": False, "duplicate": True, "product_id": dup["id"],
-                "error": "السلعة موجودة مسبقاً (المعرّف %s، الكمية %s) — استخدم حركة كمية بدل التكرار"
-                         % (dup["id"], dup["quantity"])}
+                "error": "السلعة موجودة مسبقاً باسمها الأصلي «%s» (المعرّف %s، الكمية %s)%s "
+                         "— استخدم حركة كمية بدل التكرار"
+                         % (dup["name"], dup["id"], dup["quantity"], note)}
     _x("INSERT INTO products (name, quantity, location, minimum_stock, selling_price) "
        "VALUES (%s, %s, %s, %s, %s)", (name, qty, loc, minst, price))
     row = _q("SELECT id, name, quantity, location, minimum_stock, selling_price FROM products "
@@ -631,7 +721,8 @@ def _t_report(a, user):
 # مخططات المدخلات: نوع + إلزامية + حدود — التحقق صارم قبل أي تنفيذ
 _TOOLS = {
     "agent_search_products": {
-        "ar": "البحث في السلع بالاسم وإظهار الكميات",
+        "ar": "البحث في السلع بالاسم وإظهار الكميات — يدعم تلقائياً النطق العربي/الدارجي "
+              "لأسماء أجنبية (مطابقة صوتية تعيد الأسماء الأصلية)",
         "perm": "search", "owner": False,
         "schema": {"q": (str, True, 1, 80), "limit": (int, False, 1, 20)},  # v235: سقف 20 مع افتراضي 10
         "run": _t_search_products,
@@ -814,7 +905,86 @@ async def run_tool(name, args, user):
                            "%s %s" % (name, json.dumps(clean, ensure_ascii=False))[:300])
     except Exception:
         pass
-    return json.loads(json.dumps(result, default=str))
+    result = json.loads(json.dumps(result, default=str))
+    # ── v239: مساعد تهجئة Gemini عند فشل البحث الحرفي والمحلي معاً مع اسم عربي ──
+    if name == "agent_search_products" and not result.get("products"):
+        result = await _search_with_spelling_assist(clean, result, user)
+    return result
+
+
+_ASSIST_BREAKER = {"until": 0.0}   # قاطع دائرة: فشل متكرر → تهدئة 5 دقائق
+
+
+async def _llm_spelling_variants(q):
+    """Gemini كمساعد تهجئة فقط (v239): يُعطى الاسم المنطوق وحده ويعيد احتمالات
+    كتابته اللاتينية كما على العلب. لا يرى المنتجات ولا قاعدة البيانات ولا يرى
+    أي نتيجة ولا ينفذ أي شيء — نصوصه تُستخدم كاستعلامات بحث محلية فقط،
+    والمطابقة النهائية دائماً ضد سلع موجودة فعلاً في القاعدة.
+    أي فشل (شبكة/مفتاح/جسم غريب) يعيد [] بلا أي تأثير على البحث المحلي،
+    وبمهلة قصيرة 15 ثانية + قاطع دائرة حتى لا يُبطئ البحث المحلي أبداً."""
+    if not CFG["gemini_key"] or time.time() < _ASSIST_BREAKER["until"]:
+        return []
+    prompt = (
+        "You are a spelling assistant for a ceramics warehouse in Algeria. "
+        "The user SPOKE a foreign product name in Arabic / Algerian Darja accent. "
+        "Return the most likely Latin-script spellings of that SAME product name "
+        "as printed on packaging (brand, color, finish, size kept as-is). "
+        "Respond ONLY with a JSON array of up to 6 short strings, most likely first. "
+        "No explanations, no product catalog, nothing else.\n"
+        "Spoken name: %s" % str(q or "")[:80])
+    msgs = [{"role": "system", "content": "Output ONLY a JSON array of strings."},
+            {"role": "user", "content": prompt}]
+    try:
+        msg, _u = await asyncio.wait_for(_llm(msgs, None), timeout=15)
+        _ASSIST_BREAKER["until"] = 0.0
+    except Exception as e:
+        _ASSIST_BREAKER["until"] = time.time() + 300
+        _LOG.warning("%s spelling-assist unreachable → cooldown: %r", MARKER, e)
+        return []
+    try:
+        raw = str((msg or {}).get("content") or "")
+        m = re.search(r"\[[^\[\]]*\]", raw, re.S)
+        if not m:
+            return []
+        arr = json.loads(m.group(0))
+        if not isinstance(arr, list):
+            return []
+        out = []
+        for x in arr:
+            v = str(x).strip()[:60]
+            if v and v not in out:
+                out.append(v)
+        return out[:6]
+    except Exception as e:
+        _LOG.warning("%s spelling-assist bad shape: %r", MARKER, e)
+        return []
+
+
+async def _search_with_spelling_assist(clean_args, result, user):
+    """فشل البحث الحرفي والمحلي الصوتي معاً + اسم عربي → احتمالات تهجئة من Gemini
+    ثم بحث محلي بها. مفتاح إيقاف: leroi_ai.spelling_assist = 0.
+    أي فشل يعيد النتيجة الأصلية (فارغة) — البحث المحلي لا يتوقف أبداً بسببه."""
+    q = str((clean_args or {}).get("q") or "").strip()
+    if not q or not _NMR or not _NMR.has_arabic(q) or not CFG["gemini_key"]:
+        return result
+    if str(_get_setting("leroi_ai.spelling_assist", "1")).strip() in ("0", "false"):
+        return result
+    try:
+        variants = await _llm_spelling_variants(q)
+    except Exception:
+        return result
+    for v in variants:
+        if not v or v.strip().lower() == q.lower():
+            continue
+        try:
+            res2 = _t_search_products(dict(clean_args or {}, q=v), user)
+        except Exception:
+            continue
+        if res2.get("products"):
+            res2["assist"] = "gemini-spelling"
+            res2["original_query"] = q
+            return res2
+    return result
 
 
 # ═══════════════ 8) استدعاء النموذج — تعدد المزودين مع تحول تلقائي (v236) ═══════════════
@@ -1117,6 +1287,13 @@ SYSTEM_PROMPT = (
     "الأداة بـ confirm=true. إن أعادت الأداة need_confirm اطرح سؤال التأكيد على المستخدم.\n"
     "- لا تقرر نجاح أي عملية من كلام المستخدم ولا من صوت الأمر: النجاح فقط عندما تعيد الأداة "
     "verified=true — عندها قل «تم التنفيذ والتحقق» مع الرقم الجديد، وإلا فأبلغ بالفشل واقترح بديلاً.\n"
+    "- أسماء السلع في القاعدة مكتوبة بأسمائها الأجنبية اللاتينية، بينما المستخدم قد ينطقها "
+    "بالعربية أو الدارجة (مثل: شانيل بيج مقابل chanel beige): أداة agent_search_products "
+    "تجرب المطابقة الصوتية والتقريبية تلقائياً وتعيد الأسماء الأصلية كما في القاعدة مع "
+    "درجة ثقة match_score. لا تخترع سلعة ولا تعيد صياغة الأسماء بنفسك ولا تنفذ على سلعة "
+    "لم تعدها الأداة. إن أعادت الأداة عدة سلع اعرض قائمتها الأصلية مرقّمة واطلب اختيار "
+    "واحدة؛ وإن جاءت فارغة فاطلب توضيح الاسم أو اكتبه كما على العلبة بدل الإعلان أنه "
+    "غير موجود.\n"
     "- قاعدة البيانات بلا «فئات» منفصلة: إن طلب المستخدم إضافة سلعة داخل فئة، اعتبر الفئة "
     "جزءاً من اسم السلعة أو اسأل عن الاسم الدقيق كما يظهر على العلب.\n"
     "- agent_report يولد تقريراً نصياً جاهزاً لعدد أيام.\n"
@@ -1139,9 +1316,14 @@ def _fmt_rows(rows, cols, empty="لا توجد نتائج"):
 
 
 def _fmt_products(res):
-    return _fmt_rows(res.get("products"), [("السلعة", "name"), ("الكمية", "quantity"),
-                                           ("الموقع", "location")],
-                     "لا توجد سلعة بهذا الاسم — جرّب اسم أبسط (العلامة أو اللون فقط)")
+    # v239: بعد المطابقة الصوتية، الفراغ يعني أن كل المحاولات فشلت — توضيح لا رفض قاطع
+    empty = ("لم أجد سلعة قريبة من هذا الاسم بعد البحث الحرفي والصوتي معاً — قلّه مرة أخرى "
+             "أو اكتبه كما على العلبة (العلامة واللون والقياس)")
+    out = _fmt_rows(res.get("products"), [("السلعة", "name"), ("الكمية", "quantity"),
+                                          ("الموقع", "location")], empty)
+    if res.get("match_mode") == "phonetic" and res.get("products"):
+        out = "(مطابقة صوتية — تحقق من القائمة)\n" + out
+    return out
 
 
 def _fmt_low(res):
@@ -1293,6 +1475,25 @@ async def _local_engine(text, user):
         if _RX_NO.search(t):
             _PENDING.pop(uid, None)
             return "ألغيت العملية — لم يُعدَّل شيء. ✅", []
+        # v239: اختيار من عدة سلع مطابقة صوتياً — برقم السلعة من القائمة المعروضة
+        if pend.get("kind") == "await_pick":
+            mnum = re.search(r"\d+", t)
+            if not mnum:
+                listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
+                                    % (i + 1, c.get("name"), c.get("id"), c.get("quantity"))
+                                    for i, c in enumerate(pend["choices"]))
+                return "اكتب رقم السلعة من القائمة:\n" + listing, []
+            idx = int(mnum.group())
+            if 1 <= idx <= len(pend["choices"]):
+                ch = pend["choices"][idx - 1]
+                _PENDING.pop(uid, None)
+                return await _local_write_confirm(
+                    "agent_stock_move",
+                    {"product_id": ch["id"], "direction": pend["direction"],
+                     "quantity": pend["qty"],
+                     "reason": ("إضافة" if pend["direction"] == "in" else "إخراج") + " عبر Le Roi AI"},
+                    user, ch.get("name") or "")
+            return "الرقم خارج القائمة — اكتب رقماً من 1 إلى %s أو «إلغاء»." % len(pend["choices"]), []
         if _RX_YES.search(t):
             _PENDING.pop(uid, None)
             res = await _safe_tool(pend["tool"], dict(pend["args"], confirm=True), user)
@@ -1324,17 +1525,27 @@ async def _local_engine(text, user):
             return "تعذر البحث: " + str(res.get("error")), ["agent_search_products"]
         prods = res.get("products") or []
         if len(prods) == 1:
+            # v239: الاسم المعروض هو الاسم الأصلي في القاعدة دائماً (وليس النطق)
             return await _local_write_confirm(
                 "agent_stock_move",
                 {"product_id": prods[0]["id"], "direction": direction, "quantity": qty,
                  "reason": ("إضافة" if direction == "in" else "إخراج") + " عبر Le Roi AI"},
                 user, prods[0].get("name") or name)
         if not prods:
-            return ("لا توجد سلعة باسم «%s» — تأكد من الاسم أو اطلب «أضف سلعة %s كمية %s» "
-                    "لإنشائها." % (name, name, qty)), ["agent_search_products"]
-        listing = "\n".join("• %s (المعرف %s، الكمية %s)" % (p.get("name"), p.get("id"), p.get("quantity"))
-                            for p in prods[:5])
-        return "وجدت عدة سلع بهذا الاسم — اكتب الاسم بالضبط:\n" + listing, ["agent_search_products"]
+            # v239: بلا ادعاء «غير موجود» قاطعاً — توضيح مع باب الإضافة الصريحة فقط
+            return ("لم أتعرف على سلعة قريبة من «%s». قل الاسم مرة أخرى أو اكتبه كما هو "
+                    "على العلبة (العلامة واللون والقياس)، أو اطلب إضافته سلعة جديدة "
+                    "صراحةً: «أضف سلعة %s كمية %s»." % (name, name, qty)), ["agent_search_products"]
+        # عدة مرشحين — أسماء أصلية مرقّمة ليختار المستخدم (لا تخمين أبداً)
+        note = (" (مطابقة صوتية — ثقة %s%%)" % int(round((prods[0].get("match_score") or 0) * 100))
+                if res.get("match_mode") == "phonetic" else "")
+        listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
+                            % (i + 1, p.get("name"), p.get("id"), p.get("quantity"))
+                            for i, p in enumerate(prods[:5]))
+        _PENDING[uid] = {"kind": "await_pick", "choices": prods[:5], "qty": qty,
+                         "direction": direction, "ts": time.time()}
+        return "وجدت عدة سلع%s تناسب «%s» — بأي نعمل؟ اكتب الرقم (أو «إلغاء»):\n%s" \
+               % (note, name, listing), ["agent_search_products"]
     # 4) كتابة: سلعة جديدة
     ap = _parse_add_product(t)
     if ap:
@@ -1679,9 +1890,12 @@ _VOICE_STT_PROMPT = (
     "You are a transcription engine. Transcribe the user's voice note verbatim. "
     "The speech is Arabic, often Algerian Darja (الدارجة الجزائرية), possibly mixed with "
     "French product/brand names. Write the transcription in Arabic script exactly as spoken, "
-    "keeping numbers and foreign brand names as-is. Output ONLY the transcription text — "
-    "no quotes, no explanations, no extra words. If the audio is silent or unintelligible, "
-    "output exactly: [غير مفهوم]")
+    "keeping numbers and foreign brand names as-is. When the speaker pronounces a foreign "
+    "product or brand name (even with an Arabic accent), transcribe it with its most likely "
+    "Latin spelling as printed on packaging (brand, color, finish), and keep the rest of the "
+    "sentence in Arabic script. Quantities are numbers in digits. Output ONLY the transcription "
+    "text — no quotes, no explanations, no extra words. If the audio is silent or "
+    "unintelligible, output exactly: [غير مفهوم]")
 
 
 def _gemini_native_base():

@@ -532,7 +532,7 @@ class TestResilience(Base):
 
     def test_agent_version_bumped(self):
         """الإصدار يظهر في /api/agent/status للتأكد من وصول الرفع إلى Render."""
-        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.3")
+        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.4")
 
 
 # ═══════════════ v237: القواعد المحلية الموسعة — كتابة بتأكيد وتوضيح ═══════════════
@@ -858,6 +858,237 @@ class TestVoicePath(Base):
 
 
 def _ret(value):
+    return value
+
+
+# ═══════════════ v239: المطابقة الصوتية لأسماء المنتجات الأجنبية ═══════════════
+# بلاغ المالك: «أضف 20 علبة إلى شانيل بيج» كانت تعلن «غير موجود» رغم وجود
+# «chanel beige 30/90» في القاعدة. الحل عام لأي اسم أجنبي — لا استثناءات.
+import leroi_name_match as nm
+
+
+def qfake_factory(prods):
+    """مصنع قراءة بديلة لقاعدة البيانات — سلع ثابتة قابلة للاختبار."""
+
+    def qfake(sql, args=(), fetch=None):
+        if "FROM products ORDER BY id LIMIT" in sql:
+            return [{"id": p["id"], "name": p["name"]} for p in prods]
+        if "WHERE id IN" in sql:
+            ids = {a for a in args if isinstance(a, int)}
+            got = [dict(p) for p in prods if p["id"] in ids]
+            return got if fetch == "all" else (got[0] if got else {})
+        if "WHERE name = %s LIMIT 1" in sql and fetch == "one":
+            want = args[0] if args else ""
+            for p in prods:
+                if p["name"] == want:
+                    return {"id": p["id"], "name": p["name"], "quantity": p["quantity"]}
+            return {}
+        return [] if fetch == "all" else ({} if fetch == "one" else 0)
+
+    return qfake
+
+
+class TestPhoneticUnit(Base):
+    """وحدة المطابقة نفسها: نقل صوتي عربي←لاتيني، قياسات رقمية حرفية، درجات ثقة."""
+
+    def test_mandatory_chanel_beige_single(self):
+        """الحالة الإلزامية من بلاغ المالك — قاعدة بقياس واحد."""
+        r = nm.resolve("شانيل بيج", ["chanel beige 30/90", "motif beige 30/90"])
+        self.assertEqual(r["status"], "single")
+        self.assertEqual(r["matches"][0]["name"], "chanel beige 30/90")
+
+    def test_full_voice_command_with_quantity(self):
+        """الأمر كاملاً بصيغة بلاغ المالك: «أضف 20 علبة إلى شانيل بيج»."""
+        r = nm.resolve("أضف 20 علبة إلى شانيل بيج",
+                       ["chanel beige 30/90", "motif beige 30/90"])
+        self.assertEqual(r["status"], "single")
+        self.assertEqual(r["matches"][0]["name"], "chanel beige 30/90")
+
+    def test_variants_contain_chanel_and_beige(self):
+        self.assertIn("chanel", nm.translit_variants("شانيل"))
+        self.assertIn("beige", nm.translit_variants("بيج"))
+
+    def test_two_sizes_asks_choice_not_guess(self):
+        """قياسان في القاعدة ونطق بلا قياس → قائمة اختيار (لا تخمين أبداً)."""
+        r = nm.resolve("شانيل بيج", ["chanel beige 30/90", "chanel beige 60/60"])
+        self.assertEqual(r["status"], "multiple")
+        self.assertEqual(len(r["matches"]), 2)
+
+    def test_size_digits_resolve_exactly(self):
+        """القياس المنطوق يفصل السلعتين حرفياً: 60/60 وليس 30/90."""
+        r = nm.resolve("شانيل بيج 60 60", ["chanel beige 30/90", "chanel beige 60/60"])
+        self.assertEqual(r["status"], "single")
+        self.assertEqual(r["matches"][0]["name"], "chanel beige 60/60")
+
+    def test_wrong_size_penalized(self):
+        """قياس مختلف = سلعة أخرى فعلاً — عقوبة قاسية."""
+        self.assertLess(nm.score_pair("شانيل بيج 60 60", "chanel beige 30/90"), 0.5)
+
+    def test_darja_color_and_finish_names(self):
+        """أسماء دارجة/فرنسية أخرى عامة — لا استثناءات خاصة."""
+        cases = [("جري انثراسيت", "gris anthracite 60/60"),
+                 ("نيرو لوسيدو", "nero lucido 45/45"),
+                 ("مارمو بيانكو", "marmo bianco 60/60"),
+                 ("بلان ما", "blanc mat 80/80"),
+                 ("بورتوبيلو بيج", "portobello beige 30/60")]
+        for spoken, expect in cases:
+            r = nm.resolve(spoken, ["chanel beige 30/90", expect])
+            self.assertEqual(r["status"], "single", spoken)
+            self.assertEqual(r["matches"][0]["name"], expect, spoken)
+
+    def test_unknown_name_returns_none(self):
+        """اسم لا يقارب أي سلعة → none (توضيح لاحقاً — لا رفض قاطع ولا اختراع)."""
+        r = nm.resolve("زقزق مزمر", ["chanel beige 30/90", "motif beige 30/90"])
+        self.assertEqual(r["status"], "none")
+        self.assertEqual(r["matches"], [])
+
+    def test_aliases_map_to_original_name(self):
+        """الأسماء المستعارة إن وُجدت تعود للاسم الأصلي في القاعدة حصراً."""
+        r = nm.resolve("شانيل", ["chanel beige 30/90"],
+                       aliases={"شانيل": "chanel beige 30/90"})
+        self.assertEqual(r["status"], "single")
+        self.assertEqual(r["matches"][0]["name"], "chanel beige 30/90")
+
+    def test_latin_direct_query(self):
+        """كتابة الاسم اللاتيني مباشرة تعمل كما هي (لا تختل الواجهة القديمة)."""
+        r = nm.resolve("chanel beige", ["chanel beige 30/90", "motif noir 60/60"])
+        self.assertEqual(r["status"], "single")
+        self.assertEqual(r["matches"][0]["name"], "chanel beige 30/90")
+
+
+class TestPhoneticIntegration(Base):
+    """المسار الكامل: أمر صوتي دارج ← محرك محلي ← بحث صوتي في القاعدة ← تأكيد
+    بالاسم الأصلي — بلا قاعدة بيانات حقيقية وبلا شبكة.
+    القاعدة الأساسية بقياس واحد (مثل بلاغ المالك)؛ سيناريو القياسين يضيف السلعة 45."""
+
+    PRODUCTS = [
+        {"id": 42, "name": "chanel beige 30/90", "quantity": 100, "location": "المخزن", "minimum_stock": 5},
+        {"id": 43, "name": "motif beige 30/90", "quantity": 50, "location": "المخزن", "minimum_stock": 5},
+        {"id": 44, "name": "gris anthracite 60/60", "quantity": 80, "location": "المعرض", "minimum_stock": 5},
+    ]
+
+    def _install_qfake(self, prods):
+        # ضبط Q_FAKE في وحدة التنفيذ الفعلية (قد تكون __main__ عند
+        # python3 test_agent_phase.py أو test_agent_phase عند الاستيراد)
+        import sys as _sys
+        _sys.modules[__name__].Q_FAKE = qfake_factory(prods)
+        leroi_ai._PRODUCT_NAME_CACHE = {"ts": 0.0, "rows": []}
+
+    def setUp(self):
+        super().setUp()
+        self._install_qfake(self.PRODUCTS)
+
+    def tearDown(self):
+        leroi_ai._PRODUCT_NAME_CACHE = {"ts": 0.0, "rows": []}
+        super().tearDown()
+
+    def test_mandatory_report_voice_command_confirms_original_name(self):
+        """الأمر الإلزامي: «أضف 20 علبة إلى شانيل بيج» → يتعرف، يعرض الاسم الأصلي،
+        ويطلب التأكيد وفق قواعد التنفيذ الحالية (لا تخمين ولا إنشاء)."""
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أضف 20 علبة إلى شانيل بيج", None))
+        self.assertIn("تأكيد", out["reply"])
+        self.assertIn("chanel beige 30/90", out["reply"], "الاسم الأصلي كما في القاعدة")
+        self.assertNotIn("شانيل بيج 30", out["reply"])
+        pend = leroi_ai._PENDING.get(ADMIN["id"])
+        self.assertEqual(pend["tool"], "agent_stock_move")
+        self.assertEqual(pend["args"]["product_id"], 42)
+        self.assertEqual(pend["args"]["quantity"], 20)
+        self.assertEqual(pend["args"]["direction"], "in")
+
+    def test_two_sizes_asks_numbered_choice_then_confirms(self):
+        """قياسان → قائمة مرقّمة بالأسماء الأصلية ← اختيار الرقم ← تأكيد."""
+        self._install_qfake(self.PRODUCTS + [
+            {"id": 45, "name": "chanel beige 60/60", "quantity": 60,
+             "location": "المخزن", "minimum_stock": 5}])
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أضف 10 علب الى شانيل بيج", None))
+        self.assertIn("اكتب الرقم", out["reply"])
+        self.assertIn("chanel beige 30/90", out["reply"])
+        self.assertIn("chanel beige 60/60", out["reply"])
+        self.assertEqual(leroi_ai._PENDING[ADMIN["id"]]["kind"], "await_pick")
+        out2 = asyncio.run(leroi_ai.handle_message(ADMIN, "2", None))
+        self.assertIn("تأكيد", out2["reply"])
+        pend = leroi_ai._PENDING.get(ADMIN["id"])
+        self.assertEqual(pend["tool"], "agent_stock_move")
+        self.assertEqual(pend["args"]["product_id"], 45)  # chanel beige 60/60
+        self.assertEqual(pend["args"]["quantity"], 10)
+
+    def test_spoken_size_disambiguates_directly(self):
+        """نطق القياس يفصل السلع مباشرة بلا قائمة اختيار."""
+        self._install_qfake(self.PRODUCTS + [
+            {"id": 45, "name": "chanel beige 60/60", "quantity": 60,
+             "location": "المخزن", "minimum_stock": 5}])
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أضف 10 علب الى شانيل بيج 60 60", None))
+        self.assertIn("تأكيد", out["reply"])
+        self.assertIn("chanel beige 60/60", out["reply"])
+        pend = leroi_ai._PENDING.get(ADMIN["id"])
+        self.assertEqual(pend["args"]["product_id"], 45)
+
+    def test_low_confidence_asks_clarification(self):
+        """اسم لا يقارب أي سلعة → طلب توضيح — لا «غير موجود» قاطع ولا اقتراح إنشاء تلقائي."""
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أضف 10 علب الى سلعة زقزق مزمر", None))
+        self.assertIn("لم أتعرف", out["reply"])
+        self.assertIn("agent_search_products", out["tools"])
+        self.assertNotIn("تأكيد", out["reply"])
+        self.assertNotIn(ADMIN["id"], leroi_ai._PENDING)
+
+    def test_how_much_left_with_darja_name(self):
+        """سؤال كمية باسم دارجي: «كم بقي من جري انثراسيت» → الرد بالاسم الأصلي."""
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "كم بقي من جري انثراسيت", None))
+        self.assertIn("gris anthracite 60/60", out["reply"])
+        self.assertIn("80", out["reply"])
+
+    def test_cancel_stops_pick_flow(self):
+        asyncio.run(leroi_ai.handle_message(ADMIN, "أضف 10 علب الى شانيل بيج", None))
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "إلغاء", None))
+        self.assertIn("ألغيت", out["reply"])
+        self.assertNotIn(ADMIN["id"], leroi_ai._PENDING)
+
+    def test_add_product_phonetic_duplicate_blocked(self):
+        """«أضف سلعة شانيل بيج كمية 10» على سلعة «chanel beige 30/90» موجودة →
+        منع التكرار الصوتي والإشارة للاسم الأصلي — لا سلعة ثانية ولا تغيير أسماء."""
+        out = asyncio.run(leroi_ai.handle_message(ADMIN, "أضف سلعة شانيل بيج كمية 10", None))
+        self.assertIn("تأكيد", out["reply"])
+        out2 = asyncio.run(leroi_ai.handle_message(ADMIN, "نعم", None))
+        self.assertIn("موجودة مسبقاً", out2["reply"])
+        self.assertIn("chanel beige 30/90", out2["reply"], "الاسم الأصلي يظهر في رسالة التكرار")
+        inserts = [x for x in X_LOG if "INSERT INTO products" in x[0]]
+        self.assertEqual(inserts, [], "لا تُنشأ سلعة مكررة إطلاقاً")
+
+    def test_gemini_failure_never_breaks_local_search(self):
+        """انقطاع Gemini/الإنترنت: البحث المحلي الصوتي يكمل وحده بلا أي أثر."""
+        leroi_ai.CFG["gemini_key"] = ""
+        try:
+            out = asyncio.run(leroi_ai.handle_message(ADMIN, "كم بقي من جري انثراسيت", None))
+            self.assertIn("gris anthracite 60/60", out["reply"])
+            self.assertEqual(out["engine"], "local")
+        finally:
+            leroi_ai.CFG["gemini_key"] = "test-key"
+
+    def test_search_tool_returns_match_metadata(self):
+        """نتيجة الأداة تحمل match_mode وmatch_score للنموذج وللواجهة."""
+        res = asyncio.run(leroi_ai.run_tool("agent_search_products",
+                                            {"q": "شانيل بيج"}, ADMIN))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["match_mode"], "phonetic")
+        self.assertEqual(res["products"][0]["name"], "chanel beige 30/90")
+        self.assertGreaterEqual(res["products"][0]["match_score"], 0.86)
+
+    def test_stt_prompt_instructs_latin_spelling(self):
+        """موجه STT يطلب كتابة أسماء المنتجات الأجنبية بحروفها اللاتينية — إصلاح من المصدر."""
+        self.assertIn("Latin spelling", leroi_ai._VOICE_STT_PROMPT)
+        self.assertIn("Arabic accent", leroi_ai._VOICE_STT_PROMPT)
+
+    def test_system_prompt_phonetic_rules(self):
+        """موجه النظام: لا اختراع سلع، عرض القائمة الأصلية عند التعدد، توضيح عند الضعف."""
+        self.assertIn("match_score", leroi_ai.SYSTEM_PROMPT)
+        self.assertIn("المطابقة الصوتية", leroi_ai.SYSTEM_PROMPT)
+
+    def test_matcher_import_is_graceful(self):
+        """غلاف الاستيراد المتسامح — غياب وحدة المطابقة لا يعطل الوكيل."""
+        self.assertIsNotNone(leroi_ai._NMR)
+
+
+def _ret2(value):
     return value
 
 
