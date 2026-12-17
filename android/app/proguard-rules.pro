@@ -1,1 +1,1 @@
-# القواعد فارغة: minifyEnabled false — لا تشويش ولا إزالة كود
+# minifyEnabled false — لا تشويش؛ القواعد فارغة عمداً

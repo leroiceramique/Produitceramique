@@ -1,6 +1,5 @@
 <resources>
     <color name="primary">#172540</color>
+    <color name="primary_dark">#0F1A2E</color>
     <color name="accent">#C9A227</color>
-    <color name="ic_launcher_background">#172540</color>
-    <color name="danger">#B00020</color>
 </resources>

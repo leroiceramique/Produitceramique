@@ -1,14 +1,22 @@
 <resources>
     <string name="app_name">Le Roi AI</string>
-    <string name="tagline">مسجل المخزون الصوتي — Le Roi de la Céramique</string>
-    <string name="server_url_hint">عنوان الخادم (مثال: https://xxx.onrender.com)</string>
-    <string name="username_hint">اسم المستخدم</string>
-    <string name="password_hint">كلمة السر</string>
-    <string name="btn_connect">دخول</string>
-    <string name="fill_all">املأ الحقول الثلاثة أولا</string>
-    <string name="connecting">جارٍ الاتصال…</string>
-    <string name="conn_ok">تم الدخول بنجاح</string>
-    <string name="conn_fail">فشل الدخول</string>
-    <string name="session_expired">انتهت الجلسة — سجّل الدخول من جديد</string>
-    <string name="allow_overlay">امنح إذن «العرض فوق التطبيقات» لهذا التطبيق لتعمل الفقاعة العائمة</string>
+    <string name="login_subtitle">سجّل الدخول للاتصال بنظام المخزون</string>
+    <string name="hint_url">عنوان الخادم (مثال: https://xxx.onrender.com)</string>
+    <string name="hint_user">اسم المستخدم</string>
+    <string name="hint_pass">كلمة المرور</string>
+    <string name="btn_connect">اتصال</string>
+    <string name="login_failed">فشل الاتصال، تحقق من العنوان والبيانات</string>
+    <string name="session_expired">انتهت الجلسة، سجّل الدخول من جديد</string>
+    <string name="channel_bubble">الفقاعة الصوتية</string>
+    <string name="notif_bubble">انقر على الفقاعة وتحدّث — اضغط مطوّلاً للحركات المكررة</string>
+    <string name="listening">أستمع إليك…</string>
+    <string name="thinking">لحظة، أعالج طلبك…</string>
+    <string name="recognizer_error">لم أفهم الكلام، حاول مرة أخرى</string>
+    <string name="mic_needed">امنح إذن الميكروفون من شاشة التطبيق أولاً</string>
+    <string name="server_fail">تعذر الاتصال بالخادم</string>
+    <string name="duplicate_query">اعرض لي الحركات المكررة المحتملة</string>
+    <string name="overlay_title">إذن النافذة العائمة</string>
+    <string name="overlay_msg">لعرض فقاعة Le Roi فوق كل الشاشات، امنح التطبيق إذن «العرض فوق التطبيقات الأخرى»</string>
+    <string name="overlay_open">فتح الإعدادات</string>
+    <string name="update_downloading">تحديث جديد 2.0 — جارٍ التنزيل…</string>
 </resources>
