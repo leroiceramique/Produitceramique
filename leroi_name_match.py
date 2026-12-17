@@ -142,6 +142,7 @@ def _strip_al(tok):
 # تصبح «ابيض» فكان القاموس يتجاهلها بلا هذا الإصلاح (خلل مكتشف باختبار «كارارا ابيض»).
 _DARJA_HINTS_RAW = {
     "بيج": ("beige", "bej"),
+    "بيح": ("beige", "bej"),  # النطق الدارجي الشائع للون beige بح بدل ج
     "جري": ("gris", "grey", "gray"),
     "رمادي": ("gris", "grey", "gray"),
     "أبيض": ("blanc", "white", "bianco"),
@@ -165,6 +166,27 @@ _DARJA_HINTS_RAW = {
     "ذهب": ("gold", "or"),
     "صافي": ("polish", "lucido", "gloss"),
     "توباك": ("topak", "topac", "opaque"),
+    # v244: مستعارات فرنسية عامة في لهجة السيراميك الجزائرية — كلمات لغة
+    # وليست قائمة منتجات: المنطوق «موزيف» هو الكتابة «motif» و«بلانتي»
+    # هي «plante» وهكذا لأي سلعة وأي علامة (بلا استثناءات خاصة).
+    "موزيف": ("motif",),
+    "موتيف": ("motif",),
+    "بلانتي": ("plante", "plant"),
+    "باركيه": ("parquet",),
+    "باركي": ("parquet",),
+    "بيار": ("pierre",),
+    "ديكور": ("decor", "dekor"),
+    "سيرام": ("ceram", "ceramic"),
+    "شانيل": ("chanel",),
+    "شابل": ("chanel",),
+    "ماربر": ("marbre", "marble"),
+    "مارون": ("marron", "brown"),
+    "بلانش": ("blanche", "blanc"),
+    "لوسيدو": ("lucido", "gloss"),
+    "باليت": ("palette", "palet"),
+    "باليتي": ("palette",),
+    "نقش": ("motif", "dekor"),
+    "زخرفة": ("motif", "dekor"),
 }
 
 
@@ -306,6 +328,36 @@ def _token_score(variants, dbtok):
         if r > best:
             best = r
     return best
+
+
+def best_latin_name(s):
+    """v244: أفضل كتابة لاتينية لاسم منطوق — لاتيني يبقى حرفياً كما نُطق،
+    وعربي يُنقل إلى أقرب كتابة لاتينية محلية (القاموس الدارجي أولاً ثم
+    النقل الصوتي الافتراضي). القياسات والأرقام تبقى كما هي.
+    هذه الكتابة تُستخدم فقط عند إنشاء سلعة جديدة فعلاً — إن وُجدت السلعة
+    مسبقاً فلا يُنشأ شيء وإلا بقي الاسم الأصلي كما هو في القاعدة."""
+    out = []
+    for raw in str(s or "").split():
+        tok = raw.strip("،,.؛:()[]«»\"'-؟?!")
+        if not tok:
+            continue
+        nt = normalize(tok)
+        if not nt or nt in _FILLERS:
+            continue
+        if re.match(r"^(?:علب\S*|قطع\S*|وحد\S*|كرتون\S*|كراتين|باليت\S*|حب\S*)$", nt):
+            continue
+        # لاتيني/أرقام تبقى حرفياً كما نُطقت — بلا مساس بحالة الأحرف
+        if not has_arabic(tok):
+            out.append(tok)
+            continue
+        # القاموس الدارجي أولاً — «شانيل/شابل» ← chanel و«بيج/بيح» ← beige و«موزيف» ← motif
+        h = _DARJA_HINTS.get(nt)
+        if h:
+            out.append(h[0])
+            continue
+        vs = translit_variants(tok)
+        out.append(vs[0] if vs else tok)
+    return " ".join(out).strip()
 
 
 def score_pair(spoken, db_name):
