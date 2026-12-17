@@ -1,3 +1,13 @@
 <resources>
     <string name="app_name">Le Roi AI</string>
+    <string name="app_title">Le Roi — مستشار المخزون</string>
+    <string name="app_subtitle">تحدّث بالصوت: صندوق، قطعة، palette، إدخال وإخراج</string>
+    <string name="hint_url">عنوان السيرفر (مثل: https://…onrender.com)</string>
+    <string name="hint_user">اسم المستخدم</string>
+    <string name="hint_pass">كلمة المرور</string>
+    <string name="btn_connect">دخول</string>
+    <string name="btn_bubble">تشغيل الفقاعة الصوتية العائمة</string>
+    <string name="err_no_server">أدخل عنوان السيرفر</string>
+    <string name="err_no_user">أدخل اسم المستخدم وكلمة المرور</string>
+    <string name="logging_in">جارٍ الاتصال…</string>
 </resources>

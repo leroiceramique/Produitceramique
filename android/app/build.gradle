@@ -4,7 +4,8 @@ plugins {
 }
 
 def ksFile = rootProject.file("keystore/leroi.keystore")
-def ksPass = System.getenv("KS_PASS")?.takeIf { it.isNotBlank() } ?: "leroi2024pass"
+def ksPassEnv = System.getenv("KS_PASS")
+def ksPass = (ksPassEnv != null && ksPassEnv.trim()) ? ksPassEnv.trim() : "leroi2024pass"
 
 android {
     namespace 'com.leroi.ceramique'
@@ -37,6 +38,11 @@ android {
                 signingConfig signingConfigs.leroi
             }
         }
+        debug {
+            if (ksFile.exists()) {
+                signingConfig signingConfigs.leroi
+            }
+        }
     }
 
     buildFeatures {
@@ -55,4 +61,5 @@ android {
 dependencies {
     implementation 'androidx.core:core-ktx:1.12.0'
     implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'com.google.android.material:material:1.11.0'
 }
