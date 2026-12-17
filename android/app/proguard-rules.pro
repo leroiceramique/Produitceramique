@@ -1,1 +1,2 @@
-# minifyEnabled false — لا تشويش؛ القواعد فارغة عمداً
+# Le Roi AI — minifyEnabled false
+-keep class com.leroi.ceramique.** { *; }

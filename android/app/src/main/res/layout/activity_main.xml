@@ -3,95 +3,6 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
-    <!-- شاشة الدخول: عنوان الخادم + اسم المستخدم + كلمة المرور — بلا اقتران ولا SSO -->
-    <ScrollView
-        android:id="@+id/loginScreen"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="@color/primary"
-        android:fillViewport="true">
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:gravity="center"
-            android:padding="24dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/app_name"
-                android:textColor="@color/accent"
-                android:textSize="28sp"
-                android:textStyle="bold"
-                android:layout_marginBottom="8dp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/login_subtitle"
-                android:textColor="#B0B8C4"
-                android:textSize="14sp"
-                android:layout_marginBottom="32dp" />
-
-            <EditText
-                android:id="@+id/urlInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="@string/hint_url"
-                android:inputType="textUri"
-                android:maxLines="1"
-                android:textColor="#FFFFFF"
-                android:textColorHint="#8A93A0"
-                android:backgroundTint="@color/accent"
-                android:layout_marginBottom="16dp" />
-
-            <EditText
-                android:id="@+id/userInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="@string/hint_user"
-                android:inputType="text"
-                android:maxLines="1"
-                android:textColor="#FFFFFF"
-                android:textColorHint="#8A93A0"
-                android:backgroundTint="@color/accent"
-                android:layout_marginBottom="16dp" />
-
-            <EditText
-                android:id="@+id/passInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="@string/hint_pass"
-                android:inputType="textPassword"
-                android:maxLines="1"
-                android:textColor="#FFFFFF"
-                android:textColorHint="#8A93A0"
-                android:backgroundTint="@color/accent"
-                android:layout_marginBottom="8dp" />
-
-            <Button
-                android:id="@+id/btnConnect"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/btn_connect"
-                android:backgroundTint="@color/accent"
-                android:textColor="#172540"
-                android:layout_marginTop="8dp" />
-
-            <TextView
-                android:id="@+id/loginStatus"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center"
-                android:textColor="#FFB4AB"
-                android:textSize="13sp"
-                android:layout_marginTop="16dp"
-                android:visibility="gone" />
-        </LinearLayout>
-    </ScrollView>
-
     <WebView
         android:id="@+id/web"
         android:layout_width="match_parent"
@@ -104,4 +15,89 @@
         android:layout_height="wrap_content"
         android:layout_gravity="center"
         android:visibility="gone" />
+
+    <ScrollView
+        android:id="@+id/loginPanel"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/primary"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:padding="24dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="40dp"
+                android:text="Le Roi AI"
+                android:textColor="@color/accent"
+                android:textSize="34sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="مخزن السيراميك — إدارة صوتية كاملة بدون كتابة"
+                android:textColor="#DDDDDD"
+                android:textSize="14sp" />
+
+            <EditText
+                android:id="@+id/urlInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="36dp"
+                android:backgroundTint="@color/accent"
+                android:hint="عنوان الخادم (مثال: https://xxx.onrender.com)"
+                android:inputType="textUri"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#88FFFFFF" />
+
+            <EditText
+                android:id="@+id/userInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:backgroundTint="@color/accent"
+                android:hint="اسم المستخدم"
+                android:inputType="text"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#88FFFFFF" />
+
+            <EditText
+                android:id="@+id/passInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:backgroundTint="@color/accent"
+                android:hint="كلمة المرور"
+                android:inputType="textPassword"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#88FFFFFF" />
+
+            <Button
+                android:id="@+id/btnConnect"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="28dp"
+                android:backgroundTint="@color/accent"
+                android:text="دخول"
+                android:textColor="#172540"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/loginStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:gravity="center"
+                android:textColor="#FFB4A6"
+                android:textSize="13sp" />
+        </LinearLayout>
+    </ScrollView>
 </FrameLayout>

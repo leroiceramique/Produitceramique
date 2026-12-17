@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- مجلد تنزيل APK التحديث عبر DownloadManager ثم فتحه عبر FileProvider -->
     <external-files-path name="update_apk" path="Download/" />
 </paths>
