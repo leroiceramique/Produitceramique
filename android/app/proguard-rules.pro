@@ -1,5 +1,4 @@
-# Le Roi Ceramique — التصغير معطّل (minifyEnabled false)
-# قواعد احتياطية إن مُكِّن التصغير مستقبلاً
+# Le Roi Ceramique — release build runs with minifyEnabled false.
+# Rules below are kept for future enablement.
 -keep class com.leroi.ceramique.** { *; }
--keepattributes JavascriptInterface
--dontwarn android.webkit.**
+-dontwarn org.jetbrains.annotations.**
