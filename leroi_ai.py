@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v241: جسور المايك الأصلي في بطاقة الصوت /voice).
+"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v243: القواعد العامة الموسعة + الإبلاغ عن الأخطاء).
 ════════════════════════════════════════════════════════════════════
-نطاق v241 (فوق v240 — إصلاح واحد جراحي):
-  • بطاقة /voice كانت تعرّف الاستماع عبر جسر التطبيق الأصلي (LeroiMic.start)
-    لكنها لم تكن تُعرّف window.leroiMicOnResult/leroiMicOnError التي يرسل بها
-    التطبيق الأصلي النتيجة — فالاستماع يبدأ والنتيجة تضيع صامتة. أُضيفا الآن
-    بنفس ميثاق /assistant: النتيجة تُرسل فوراً إلى send، والخطأ 6/7 (صمت/
-    بلا مطابقة) يعيد الاستماع تلقائياً بعد 1.2ث، وباقي الأخطاء تُعرض للكرة.
-    المتصفح العادي غير متأثر إطلاقاً (المسار الأصلي SpeechRecognition كما هو).
+نطاق v243 (فوق v242 — أربعة إضافات جراحية فوق آخر نسخة):
+  • القواعد العامة الموسعة: الفقاعة تسمع كل خطوة في إدارة المخزون ونظام الحركة
+    حتى بلا نموذج ذكاء اصطناعي — تراجع (وألغِ الحركة برقم)، حذف ناعم واسترجاع،
+    تعديل السعر/الاسم/الموقع/حد التنبيه، الجرد، قرارات الطلبات المعلقة الثلاثة
+    (إسقاط/موافقة/رفض/توريد وصل أو اكتمل)، فحص التعارضات، قائمة العمال، فاتورة
+    بيع صوتية بتجهيز عامل، سجل الحركة بفلاتره وملخصه، وآخر عملية — كلها بنطق
+    دارجي وفصحى، بنفس بوابات الصلاحيات والتأكيد الصريح وعرض الأسماء الأصلية
+    عند تعدد المرشحين، وأمر «مساعدة» يعرض القائمة كاملة.
+  • أمر كتابة جديد صريح برقم أثناء انتظار تأكيد قديم ينفَّذ فوراً بدل أن يبتلعه «نعم».
+  • POST /api/bug_report: زر الإبلاغ عن الأخطاء في التطبيق يكتب في جدول
+    agent_bug_reports مع تشخيص الجهاز — محدد 6 تقارير/ساعة لكل IP، والجلسة
+    إن وُجدت تُسجل مع صاحبها.
+  • رسالة تأكيد عامة لكل أدوات الكتابة الموسعة (كانت تعرض «سلعة جديدة» لأي أداة).
+نطاق v242: تحديث APK الرسمي — /app/version.json + /app/latest.apk (تثبيت فوق الحالية بلا حذف).
+نطاق v241: جسور المايك الأصلي في بطاقة الصوت /voice.
 نطاق v240 (فوق v239 — أي فشل يعود لسلوك v239):
   • نظام القواعد الذاتية: نص النظام يُبنى ديناميكياً من سجل الأدوات + صلاحيات
     المستخدم الحقيقية لحظة الرسالة (قدراتك الآن) — النموذج يرى ما يستطيعه فقط
@@ -70,7 +78,7 @@ except Exception:  # pragma: no cover
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "v241"
+AGENT_VERSION = "v243"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -300,6 +308,17 @@ _SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_agent_conversations_user ON agent_conversations (user_id, last_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_agent_messages_conv ON agent_messages (conversation_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_usage_day ON agent_usage (user_id, created_at)",
+    # v243: الإبلاغ عن الأخطاء من التطبيق — تقرير المستخدم + تشخيص الجهاز معاً
+    """CREATE TABLE IF NOT EXISTS agent_bug_reports (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER,
+    user_name VARCHAR(120) DEFAULT '',
+    text TEXT NOT NULL,
+    diag TEXT NOT NULL DEFAULT '',
+    app_version VARCHAR(20) DEFAULT '',
+    ip VARCHAR(60) DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+    "CREATE INDEX IF NOT EXISTS idx_agent_bugs_day ON agent_bug_reports (created_at DESC)",
 ]
 
 
@@ -2159,7 +2178,7 @@ _PENDING_TTL = 300     # ثواني — بعدها تُنسى العملية ا�
 
 _RX_YES = re.compile(r"^\s*(نعم|اجل|أجل|اكيد|أكيد|اوك|أوكي|ok|yes|نفذ|أكد|اكد|قبول|وافق)", re.I)
 _RX_NO = re.compile(r"^\s*(لا|لأ|الغاء|إلغاء|الغ|إلغ|الغي|إلغي|لا تنفذ|لا تضف|cancel|no)", re.I)
-_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف)"
+_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف|أرجع|ارجع|رجّع|رجع|أعد|اعد)"
 _OUT_VB = r"(?:أخرج|اخرج|اطرح|اسحب|نقص|انقص|احذف|حذف|قلل)"
 _UNITS = r"(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو|كيلوغرام|كغ|لتر|m2|م2)"
 
@@ -2227,9 +2246,447 @@ async def _local_write_confirm(tool, args, user, label=""):
                 % (label or args.get("product_id"),
                    "إضافة" if str(args.get("direction")) == "in" else "إخراج",
                    args.get("quantity"), ask), [tool])
-    return ("تأكيد قبل التنفيذ:\n• سلعة جديدة: %s\n• الكمية الابتدائية: %s\n"
-            "%s"
-            % (args.get("name"), args.get("quantity") or 0, ask), [tool])
+    if tool == "agent_add_product":
+        return ("تأكيد قبل التنفيذ:\n• سلعة جديدة: %s\n• الكمية الابتدائية: %s\n"
+                "%s"
+                % (args.get("name"), args.get("quantity") or 0, ask), [tool])
+    # v243: رسالة تأكيد عامة لكل أدوات الكتابة الموسعة (تعديل/حذف/جرد/طلبات/فواتير)
+    return ("تأكيد قبل التنفيذ:\n• %s\n%s" % (label or tool, ask), [tool])
+
+
+# ═══════════════ v243: القواعد العامة الموسعة — كل خطوة في المخزون ونظام الحركة ═══════════════
+# الفقاعة تسمع كل خطوة في إدارة المخزون ونظام الحركة حتى بلا نموذج ذكاء اصطناعي:
+# نفس بوابات الأدوات والصلاحيات والتأكيد الصريح، لكن بنطق محلي كامل (فصحى + دارجي).
+# كل مساعد يعيد (رد, أدوات) أو None ليكمل المسار الطبيعي — ولا تخمين أبداً:
+# تعدد المرشحين يُعرض بأسمائهم الأصلية مرقّماً، وأي كتابة تمر على «نعم».
+
+_RX_HELP = re.compile(r"مساعدة|ماذا تستطيع|شنو تعرف|اش تعرف|أوامرك|قائمة الأوامر|الاوامر|ساعدني|كيف أستخدمك|تعرف تشتغل", re.I)
+_RX_UNDO_ID = re.compile(r"^\s*(?:ألغِ|الغ|الغي|ألغي)\s+(?:الحركة|العملية)\s*(?:رقم)?\s*(\d+)", re.I)
+_RX_UNDO = re.compile(
+    r"^\s*(?:تراجع|تراجعني|undo)\b|^\s*(?:ألغِ|الغ|الغي|ألغي|رجّع|رجع|أرجع|ارجع)\s+"
+    r"(?:آخر|اخر|ال)?\s*(?:عملية|حركة)", re.I)
+_RX_ARCH = re.compile(
+    r"^\s*(?:احذف|حذف|أرشف|ارشف|أشل|اشل|أزل|ازل)\s+(?:السلع[ةه]|المنتج|سلع[ةه]|منتج)?\s*(.+)$")
+_RX_RESTORE = re.compile(
+    r"^\s*(?:استرجع|استعد|أعِد|اعد|أرجع|ارجع|رجّع|رجع)\s+(?:السلع[ةه]|المنتج|سلع[ةه]|منتج)?\s*(.+)$")
+_RX_PRODID = re.compile(r"^(?:رقم\s*)?(\d+)$")
+_RX_EDPRICE = re.compile(
+    r"^\s*(?:عدّل|عدل|غيّر|غير|صحح|بدل)\s+(?:سعر|السعر)\s+(?:السلع[ةه]|المنتج|سلع[ةه]|منتج)?\s*"
+    r"(.+?)\s*(?:الى|إلى|=>|=)\s*(\d+(?:[.,]\d+)?)\s*(?:دج|دينار|د\.ج)?\s*$")
+_RX_EDNAME = re.compile(
+    r"^\s*(?:عدّل|عدل|غيّر|غير|بدل)\s+(?:اسم|الاسم)\s+(?:السلع[ةه]|المنتج|سلع[ةه]|منتج)?\s*"
+    r"(.+?)\s*(?:الى|إلى)\s+(.+)$")
+_RX_EDOTHER = re.compile(
+    r"^\s*(?:عدّل|عدل|غيّر|غير|صحح|بدل)\s+(?:موقع|الموقع|حد|الحد)\s*(?:التنبيه)?\s+"
+    r"(?:السلع[ةه]|المنتج|سلع[ةه]|منتج)?\s*(.+?)\s*(?:الى|إلى)\s+(.+)$")
+_RX_RECON = re.compile(r"جرد|الكمية الفعلية|الكمية المعدودة|ضبط الكمية|تصحيح المخزون", re.I)
+_RX_DISMISS = re.compile(
+    r"^\s*(?:أسقط|اسقط|إسقاط|ألغِ|الغ|إلغاء|ألغي)\s+(?:ال)?(?:طلب|الطلب)\s*(?:المعلق)?\s*(?:رقم)?\s*(\d+)", re.I)
+_RX_DECIDE = re.compile(
+    r"^\s*(?:وافق|اقبل|أقبل|قبول|ارفض|رفض|أرفض)\s+(?:على\s+)?(?:ال)?(?:طلب\s*)?(?:السحب|سحب)?\s*(?:رقم)?\s*(\d+)", re.I)
+_RX_SUPPLY = re.compile(
+    r"(?:طلب\s*التوريد|التوريد)\s*(?:رقم)?\s*(\d+)\s*(?:قد\s*)?(وصل|وصلت|استلم|استلام|اكتمل|اكمل|تم)", re.I)
+_RX_CONFLICTS = re.compile(
+    r"تعارض|مزدوج|أخطاء\s*المخزون|اخطاء\s*المخزون|فحص الأخطاء|خطأ في البيانات", re.I)
+_RX_WORKERS = re.compile(r"العمال|قائمة العمال|من العمال|العاملين|مصروفات العمال", re.I)
+_RX_INVOICE = re.compile(
+    r"^\s*فاتورة\s*(?:بيع)?\s*لل(?:زبون|عميل|حساب)\s+(.+?)(?::|،)\s*(.+?)(?:\s+بتجهيز\s+(.+))?\s*$")
+_RX_LASTMOVE = re.compile(r"آخر\s*(?:عملية|حركة)|اخر\s*(?:عملية|حركة)|شنو آخر|شنو اخر", re.I)
+_RX_STOPW = re.compile(r"^(?:اليوم|أمس|امس|الان|الآن|حالا|دغيا|الكل|كل شيء)$")
+
+
+async def _rule_resolve(raw_name, user):
+    """اسم منطوق/مكتوب ← سلعة واحدة: معرف مباشر أو بحث صوتي — يعيد
+    (سلعة, None, أدوات) أو (None, رد توضيح, أدوات). لا تخمين أبداً."""
+    raw_name = _clean_name(raw_name)
+    if not raw_name:
+        return None, "ما اسم السلعة؟ اذكرها كما على العلبة أو برقمها من لوحة المخزون.", []
+    mid = _RX_PRODID.match(raw_name)
+    if mid:
+        res = await _safe_tool("agent_product_detail", {"product_id": int(mid.group(1))}, user)
+        if res.get("ok") and res.get("product"):
+            return res["product"], None, ["agent_product_detail"]
+        return None, str(res.get("error") or ("لا توجد سلعة بالمعرف %s" % mid.group(1))), ["agent_product_detail"]
+    res = await _safe_tool("agent_search_products", {"q": raw_name, "limit": 5}, user)
+    if not res.get("ok"):
+        return None, ("تعذر البحث: " + str(res.get("error"))), ["agent_search_products"]
+    prods = res.get("products") or []
+    if len(prods) == 1:
+        return prods[0], None, ["agent_search_products"]
+    if not prods:
+        return None, ("لم أتعرف على سلعة قريبة من «%s» — قل الاسم كما على العلبة، أو برقم "
+                      "السلعة من لوحة المخزون (مثال: «عدّل سعر السلعة 7 إلى 1450»)." % raw_name), \
+            ["agent_search_products"]
+    listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
+                        % (i + 1, p.get("name"), p.get("id"), p.get("quantity"))
+                        for i, p in enumerate(prods[:5]))
+    return None, ("وجدت عدة سلع تناسب «%s» — أعد الطلب باسم السلعة كاملاً أو برقمها:\n%s"
+                  % (raw_name, listing)), ["agent_search_products"]
+
+
+async def _rule_help():
+    """قائمة القواعد العامة الكاملة — كل ما تسمعه الفقاعة وتنفذه بلا نموذج."""
+    return ("أسمع وأنفّذ كل خطوة في إدارة المخزون ونظام الحركة — قل فقط:\n"
+            "🔍 البحث والاستعلام\n"
+            "• «كم بقي من كذا؟» / «شنو السلع الناقصة؟»\n"
+            "• «سجل الحركة» / «حركات السلعة كذا» / «الإخراجات آخر 3 أيام»\n"
+            "• «ملخص حركة المخزون» / «آخر عملية» / «شنو الطلبات المعلقة؟»\n"
+            "• «التعارضات» / «فحص أخطاء المخزون»\n"
+            "✍️ الكتابة (بالتأكيد — قل: نعم)\n"
+            "• «أضف 20 علبة إلى كذا» / «أخرج 5 من كذا» / «رجّع 10 من كذا»\n"
+            "• «أضف سلعة كذا كمية 20» (سلعة جديدة)\n"
+            "• «غيّر سعر كذا إلى 1450» / «غيّر اسم كذا إلى كذا» / «غيّر موقع كذا إلى B2»\n"
+            "• «جرد السلعة كذا الكمية الفعلية 34»\n"
+            "• «فاتورة للزبون يوسف: 10 كراتين من كذا بتجهيز أحمد»\n"
+            "🗑️ الحذف والاسترجاع والتراجع\n"
+            "• «احذف السلعة كذا» (حذف ناعم قابل للاسترجاع) / «استرجع السلعة كذا»\n"
+            "• «تراجع» — إلغاء آخر حركة كأنها لم تُسجَّل / «ألغِ الحركة رقم 341»\n"
+            "📋 الطلبات المعلقة\n"
+            "• «وافق على طلب السحب رقم 9» / «ارفض الطلب 9» / «أسقط الطلب المعلق 4»\n"
+            "• «طلب التوريد 6 وصل من المورد» / «طلب التوريد 6 اكتمل»\n"
+            "• «من العمال المتاحون؟»\n"
+            "وضّح طلبي بجملة واحدة وسأطلب تأكيدك قبل أي تعديل."), []
+
+
+async def _rule_undo(t, user):
+    """التراجع: «تراجع» يلغي آخر حركة للحساب، أو «ألغِ الحركة رقم 341» بمعرف صريح —
+    إلغاء نظيف تام (ردّ الكمية وحذف القيد) عبر بوابة agent_undo_movement."""
+    mid = _RX_UNDO_ID.search(t)
+    if mid:
+        mid = int(mid.group(1))
+        reply, tools = await _local_write_confirm(
+            "agent_undo_movement", {"movement_id": mid}, user,
+            "إلغاء الحركة رقم %s تاماً — ردّ الكمية وحذف القيد كأنها لم تُسجَّل" % mid)
+        return reply, tools
+    if not _RX_UNDO.search(t):
+        return None
+    reply, tools = await _local_write_confirm(
+        "agent_undo_movement", {}, user,
+        "إلغاء آخر حركة لحسابك تاماً — ردّ الكمية وحذف القيد كأنها لم تُسجَّل")
+    return reply, tools
+
+
+async def _rule_archive(t, user):
+    """الحذف الناعم والاسترجاع — وفق الصلاحيات: «احذف السلعة كذا» تخفيها والسجل
+    محفوظ، و«استرجع السلعة كذا» يعيدها. «احذف 5 من كذا» حركة إخراج وليست حذفاً."""
+    m = _RX_RESTORE.search(t)
+    if m:
+        raw = (m.group(1) or "").strip()
+        if re.match(r"^\d+\s*\S", raw) or _RX_STOPW.match(raw):
+            return None  # «أرجع 5 من كذا» حركة إضافة — وليست استرجاع سلعة
+        prod, err, tools = await _rule_resolve(raw, user)
+        if err:
+            return err, tools
+        reply, t2 = await _local_write_confirm(
+            "agent_product_archive", {"product_id": prod["id"], "archived": False}, user,
+            "استعادة السلعة «%s» إلى قوائم المخزون" % prod.get("name"))
+        return reply, t2
+    m = _RX_ARCH.search(t)
+    if m:
+        raw = (m.group(1) or "").strip()
+        if re.match(r"^\d+\s*\S", raw) or _RX_STOPW.match(raw):
+            return None  # «احذف 5 من كذا» حركة إخراج — وليست حذف سلعة
+        prod, err, tools = await _rule_resolve(raw, user)
+        if err:
+            return err, tools
+        reply, t2 = await _local_write_confirm(
+            "agent_product_archive", {"product_id": prod["id"], "archived": True}, user,
+            "حذف ناعم للسلعة «%s» — تُخفى من القوائم وسجل حركتها محفوظ ويمكن استرجاعها"
+            % prod.get("name"))
+        return reply, t2
+    return None
+
+
+async def _rule_edit(t, user):
+    """تعديل المنتجات: «غيّر سعر كذا إلى 1450» / «غيّر اسم كذا إلى كذا» /
+    «غيّر موقع كذا إلى B2» / «غيّر حد كذا إلى 5» — ببوابة agent_product_edit."""
+    m = _RX_EDPRICE.search(t)
+    if m:
+        price = m.group(2).replace(",", ".")
+        prod, err, tools = await _rule_resolve(m.group(1), user)
+        if err:
+            return err, tools
+        reply, t2 = await _local_write_confirm(
+            "agent_product_edit",
+            {"product_id": prod["id"], "name": prod.get("name") or "", "price": price},
+            user, "تعديل سعر «%s» إلى %s دج" % (prod.get("name"), price))
+        return reply, t2
+    m = _RX_EDNAME.search(t)
+    if m:
+        newname = _clean_name(m.group(2))
+        if len(newname) < 2:
+            return ("الاسم الجديد قصير جداً — اكتبه كما يظهر على العلبة "
+                    "(العلامة واللون والقياس).", [])
+        prod, err, tools = await _rule_resolve(m.group(1), user)
+        if err:
+            return err, tools
+        reply, t2 = await _local_write_confirm(
+            "agent_product_edit",
+            {"product_id": prod["id"], "name": newname},
+            user, "تعديل اسم «%s» إلى «%s»" % (prod.get("name"), newname))
+        return reply, t2
+    m = _RX_EDOTHER.search(t)
+    if m:
+        is_loc = bool(re.search(r"موقع", m.group(0)))
+        val = (m.group(2) or "").strip()
+        prod, err, tools = await _rule_resolve(m.group(1), user)
+        if err:
+            return err, tools
+        if is_loc:
+            args = {"product_id": prod["id"], "name": prod.get("name") or "", "location": val}
+            label = "تعديل موقع «%s» إلى %s" % (prod.get("name"), val)
+        else:
+            if not re.match(r"^\d+$", val):
+                return ("حد التنبيه يكون رقماً — مثال: «غيّر حد السلعة كذا إلى 5».", [])
+            args = {"product_id": prod["id"], "name": prod.get("name") or "",
+                    "minimum_stock": int(val)}
+            label = "تعديل حد التنبيه «%s» إلى %s" % (prod.get("name"), val)
+        reply, t2 = await _local_write_confirm("agent_product_edit", args, user, label)
+        return reply, t2
+    return None
+
+
+async def _rule_reconcile(t, user):
+    """الجرد: «جرد السلعة كذا الكمية الفعلية 34» / «الكمية المعدودة 34 من كذا» —
+    ضبط الكمية على القيمة المعدودة فعلياً مع حركة تسوية موثقة."""
+    if not _RX_RECON.search(t):
+        return None
+    m1 = re.search(r"جرد\s+(?:ال)?(?:سلع[ةه]\s*)?(.+?)\s*"
+                   r"(?:الكمية الفعلية|الكمية المعدودة|الفعلية|المعدودة|الكمية)\s*(?:هي|=|:)?\s*(\d+)", t)
+    m2 = re.search(r"(?:الكمية الفعلية|الكمية المعدودة|المعدودة|الفعلية)\s*(?:هي|=|:)?\s*(\d+)"
+                   r"\s*(?:من|ل|لل)\s*(?:ال)?(?:سلع[ةه]\s*)?(.+)", t)
+    if m1:
+        name, qty = m1.group(1), m1.group(2)
+    elif m2:
+        qty, name = m2.group(1), m2.group(2)
+    else:
+        return ("الجرد يحتاج السلعة والكمية الفعلية المعدودة — مثال: "
+                "«جرد السلعة كذا الكمية الفعلية 34».", [])
+    prod, err, tools = await _rule_resolve(name, user)
+    if err:
+        return err, tools
+    reply, t2 = await _local_write_confirm(
+        "agent_stock_reconcile",
+        {"product_id": prod["id"], "actual_quantity": int(qty)},
+        user, "جرد «%s»: ضبط الكمية على %s (الحالية %s)"
+              % (prod.get("name"), qty, prod.get("quantity")))
+    return reply, t2
+
+
+async def _rule_pending_ops(t, user):
+    """قرارات الطلبات المعلقة برقم صريح: «أسقط الطلب المعلق 4» / «وافق على طلب
+    السحب رقم 9» / «ارفض الطلب 9» / «طلب التوريد 6 وصل» / «طلب التوريد 6 اكتمل»."""
+    m = _RX_DISMISS.search(t)
+    if m:
+        pid = int(m.group(1))
+        reply, tools = await _local_write_confirm(
+            "agent_pending_dismiss", {"id": pid}, user,
+            "إسقاط الطلب المعلق رقم %s — علامة إلغاء بلا مسح السجل" % pid)
+        return reply, tools
+    m = _RX_DECIDE.search(t)
+    if m:
+        rid = int(m.group(1))
+        dec = "reject" if re.search(r"ارفض|رفض|أرفض", t) else "approve"
+        reply, tools = await _local_write_confirm(
+            "agent_extraction_decide", {"request_id": rid, "decision": dec}, user,
+            "%s طلب السحب المعلق رقم %s — %s"
+            % ("رفض" if dec == "reject" else "الموافقة على", rid,
+               "لن تُخصم الكمية" if dec == "reject" else "ستُخصم بعد فحص الكفاية"))
+        return reply, tools
+    m = _RX_SUPPLY.search(t)
+    if m:
+        oid = int(m.group(1))
+        act = "complete" if re.search(r"اكتمل|اكمل|تم", m.group(2) or "") else "receive"
+        reply, tools = await _local_write_confirm(
+            "agent_supply_advance", {"order_id": oid, "action": act}, user,
+            "طلب التوريد رقم %s — %s" % (oid, "اكتمال الطلب" if act == "complete"
+                                         else "استلام الكمية من المورد"))
+        return reply, tools
+    return None
+
+
+def _fmt_conflicts(res):
+    dups = res.get("duplicates") or []
+    neg = res.get("negative_stock") or []
+    lines = []
+    if dups:
+        lines.append("⚠️ حركات مزدوجة محتملة (%s):" % res.get("duplicate_count"))
+        for d in dups:
+            lines.append("• %s — %s %s وحدة بواسطة: %s"
+                         % (d.get("product"), d.get("type"), d.get("quantity"),
+                            "، ".join(d.get("by") or [])))
+    else:
+        lines.append("✅ لا توجد حركات مزدوجة محتملة في آخر 7 أيام")
+    if neg:
+        lines.append("⚠️ سلع بالكمية السالبة: " + "، ".join(
+            "%s (%s)" % (n.get("name"), n.get("quantity")) for n in neg[:5]))
+    lines.append("• سلع على حد النفاد: %s" % res.get("low_stock_count"))
+    pd = res.get("pending_deficit") or {}
+    lines.append("• طلبات عجز معلقة: %s (مجموع %s وحدة)" % (pd.get("orders"), pd.get("qty")))
+    return "فحص التعارضات والأخطاء في البيانات:\n" + "\n".join(lines)
+
+
+async def _rule_conflicts(t, user):
+    """اكتشاف التعارضات: «التعارضات» / «فحص أخطاء المخزون» — حركات مزدوجة محتملة،
+    كميات سالبة، نواقص، ومجموع عجز المعلق — قراءة فقط."""
+    if not _RX_CONFLICTS.search(t):
+        return None
+    res = await _safe_tool("agent_conflicts", {}, user)
+    if not res.get("ok"):
+        return str(res.get("error") or "تعذر فحص التعارضات"), ["agent_conflicts"]
+    return _fmt_conflicts(res), ["agent_conflicts"]
+
+
+async def _rule_workers(t, user):
+    """«من العمال المتاحون؟» / «مصروفات العمال» — قائمة العاملين لتجهيز الفواتير."""
+    if not _RX_WORKERS.search(t):
+        return None
+    res = await _safe_tool("agent_workers_list", {}, user)
+    if not res.get("ok"):
+        return str(res.get("error") or "تعذر جلب قائمة العمال"), ["agent_workers_list"]
+    rows = res.get("workers") or []
+    if not rows:
+        return "لا يوجد عاملون متاحون حالياً.", ["agent_workers_list"]
+    listing = "\n".join("• %s — %s (المعرف %s)" % (w.get("name"), w.get("role"), w.get("id"))
+                        for w in rows)
+    return "العاملون المتاحون لتجهيز الفواتير:\n%s" % listing, ["agent_workers_list"]
+
+
+async def _rule_invoice(t, user):
+    """تسجيل البيع بفاتورة صوتية (سلعة واحدة في الأمر): «فاتورة للزبون يوسف:
+    10 كراتين من كذا بتجهيز أحمد» — السعر من القاعدة وحركة إخراج لكل عنصر."""
+    m = _RX_INVOICE.search(t)
+    if not m:
+        return None
+    customer = (m.group(1) or "").strip()
+    items_txt = (m.group(2) or "").strip()
+    wname = (m.group(3) or "").strip()
+    mi = re.match(r"^\s*(\d+)\s*(?:كراتين|كرتون|علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات)?"
+                  r"\s*(?:من\s+)?(.+?)\s*$", items_txt)
+    if not mi or not customer:
+        return ("صيغة الفاتورة الصوتية: «فاتورة للزبون يوسف: 10 كراتين من اسم السلعة "
+                "بتجهيز أحمد» — سلعة واحدة في كل أمر (متعددة العناصر من واجهة التطبيق).", [])
+    qty, pname = int(mi.group(1)), _clean_name(mi.group(2))
+    if qty <= 0 or not pname:
+        return ("لم أفهم العنصر — مثال: «فاتورة للزبون يوسف: 10 كراتين من chanel beige "
+                "بتجهيز أحمد».", [])
+    prod, err, tools = await _rule_resolve(pname, user)
+    if err:
+        return err, tools
+    wres = await _safe_tool("agent_workers_list", {}, user)
+    workers = (wres.get("workers") or []) if wres.get("ok") else []
+    worker_id, worker_name = None, ""
+    if wname:
+        for w in workers:
+            wn = str(w.get("name") or "")
+            if wn and (wn in wname or wname in wn):
+                worker_id, worker_name = int(w.get("id")), wn
+                break
+    if not worker_id:
+        listing = "\n".join("• %s (المعرف %s)" % (w.get("name"), w.get("id"))
+                            for w in workers[:10]) or "لا يوجد عاملون متاحون"
+        return ("حدد العامل المسؤول بالتجهيز — أعد الأمر مع «بتجهيز + اسم العامل» من:\n%s"
+                % listing, ["agent_workers_list"])
+    items = json.dumps([{"product_id": int(prod["id"]), "qty": qty}], ensure_ascii=False)
+    reply, t2 = await _local_write_confirm(
+        "agent_invoice_create",
+        {"customer": customer, "items": items, "worker_id": worker_id}, user,
+        "فاتورة للزبون «%s»: %s × «%s» بتجهيز %s — السعر من القاعدة، الكمية تُخصم فوراً"
+        % (customer, qty, prod.get("name"), worker_name))
+    return reply, t2
+
+
+async def _rule_movements(t, user):
+    """سجل الحركة: «سجل الحركة» / «حركات السلعة كذا» / «الإخراجات آخر 3 أيام» /
+    «ملخص حركة المخزون» — بفلاتر النوع والمدة كما في واجهة الحركة."""
+    mdays = re.search(r"(?:آخر|اخر|خلال)\s*(\d+)\s*(?:أيام|ايام|يوم)", t)
+    days = 7
+    if mdays:
+        days = max(1, int(mdays.group(1)))
+    elif re.search(r"الأسبوع|الاسبوع", t):
+        days = 7
+    elif re.search(r"الشهر", t):
+        days = 30
+    elif re.search(r"أمس|امس", t):
+        days = 1
+    msum = re.search(r"ملخص\s*(?:حركة|الحركة|الحركات)", t)
+    if msum:
+        res = await _safe_tool("agent_movements_summary", {"days": days}, user)
+        if not res.get("ok"):
+            return "تعذر جلب الملخص: " + str(res.get("error")), ["agent_movements_summary"]
+        lines = []
+        for r in (res.get("summary") or []):
+            lbl = {"add": "إضافات", "remove": "إخراجات", "reconcile": "جرد/تصحيح"}.get(
+                str(r.get("type")), str(r.get("type")))
+            lines.append("• %s: %s عملية — %s وحدة" % (lbl, r.get("ops"), r.get("qty")))
+        return ("ملخص حركة المخزون آخر %s يوم:\n%s\nللتفصيل قل: «سجل الحركة»."
+                % (days, "\n".join(lines) or "لا توجد حركات")), ["agent_movements_summary"]
+    mtype = "remove" if re.search(r"الإخراج|الاخراج|إخراجات|اخراجات|السحب|سحب", t) else (
+        "add" if re.search(r"الإضاف|الاضاف|إضافة|اضافة|الدخول", t) else "")
+    mname = re.search(r"حركات?\s+(?:السلع[ةه]\s+)?(.+?)(?:\s+آخر|\s+اخر|\s+خلال|\s+هذا|\s+أمس|\s+امس|$)", t)
+    q = _clean_name(mname.group(1)) if mname else ""
+    if q and _RX_STOPW.match(q):
+        q = ""
+    strong = bool(re.search(r"سجل\s*الحركة|سجل الحركات|الحركات|الإخراجات|الاخراجات|"
+                            r"الإضافات|الاضافات", t)) or bool(q)
+    if not strong:
+        return None  # «حركة اليوم» و«ملخص اليوم» لمسار إحصاء اليوم الأصلي
+    args = {"days": days, "limit": 15}
+    if q:
+        args["q"] = q
+    if mtype:
+        args["type"] = mtype
+    res = await _safe_tool("agent_movements_search", args, user)
+    if not res.get("ok"):
+        return "تعذر جلب سجل الحركة: " + str(res.get("error")), ["agent_movements_search"]
+    rows = res.get("movements") or []
+    head = "سجل الحركة%s آخر %s يوم" % ((" للسلعة «%s»" % q) if q else "", days)
+    if not rows:
+        return head + " — لا توجد حركات مطابقة ✅", ["agent_movements_search"]
+    lines = []
+    for r in rows[:12]:
+        lbl = "إضافة" if str(r.get("type")) == "add" else "إخراج"
+        lines.append("• %s — %s %s %s (%s)" % (
+            str(r.get("date"))[:16].replace("T", " "), lbl, r.get("quantity"),
+            r.get("product_name"), r.get("user_name") or "—"))
+    stxt = " | ".join(
+        "%s %s وحدة" % ({"add": "إضافات", "remove": "إخراجات"}.get(
+            str(s.get("type")), str(s.get("type"))), s.get("qty"))
+        for s in (res.get("summary") or []))
+    return head + " (%s حركة):\n%s\nالمجموع: %s" % (len(rows), "\n".join(lines), stxt or "—"), \
+        ["agent_movements_search"]
+
+
+async def _rule_last_move(t, user):
+    """«آخر عملية» / «آخر حركة» — آخر حركة للحساب الحالي، ومباشرة بعدها «تراجع»."""
+    if not _RX_LASTMOVE.search(t):
+        return None
+    mtype = "remove" if re.search(r"إخراج|اخراج|سحب", t) else "add"
+    res = await _safe_tool("agent_last_movement", {"type": mtype}, user)
+    if not res.get("ok"):
+        return str(res.get("error") or "تعذر جلب آخر حركة"), ["agent_last_movement"]
+    row = res.get("last")
+    if not row:
+        return str(res.get("message") or "لا توجد حركة سابقة لحسابك"), ["agent_last_movement"]
+    lbl = "إخراج" if mtype == "remove" else "إضافة"
+    return ("آخر عملية (%s):\n• %s — %s %s وحدة\nللتراجع قل: «تراجع»."
+            % (lbl, str(row.get("date"))[:16].replace("T", " "),
+               row.get("quantity"), row.get("product_name")), ["agent_last_movement"])
+
+
+async def _rules_expanded(t, user):
+    """سلسلة القواعد الموسعة بالترتيب — أول مساعد يطابق يرد."""
+    for fn in (_rule_undo, _rule_archive, _rule_edit, _rule_reconcile,
+               _rule_pending_ops, _rule_conflicts, _rule_workers,
+               _rule_invoice, _rule_movements, _rule_last_move):
+        try:
+            out = await fn(t, user)
+        except Exception as e:
+            _LOG.warning("%s rule %s failed: %r", MARKER, fn.__name__, e)
+            out = None
+        if out is not None:
+            return out
+    return None
 
 
 async def _pending_intercept(text, user):
@@ -2248,6 +2705,13 @@ async def _pending_intercept(text, user):
         _PENDING.pop(uid, None)
         return {"reply": "ألغيت العملية — لم يُعدّل شيء. ✅",
                 "tools": [pend.get("tool") or ""]}
+    # v243: أمر كتابة جديد صريح برقم (إلغاء حركة برقم / قرار طلب معلق) يقدَم
+    # على كل حالات الانتظار — إلغاء الانتظار وتنفيذ الأمر الأحدث فوراً
+    if _RX_UNDO_ID.search(t) or _RX_DISMISS.search(t) or _RX_DECIDE.search(t) or _RX_SUPPLY.search(t):
+        _PENDING.pop(uid, None)
+        out = await _rules_expanded(t, user)
+        if out is not None:
+            return {"reply": out[0], "tools": [x for x in out[1] if x]}
     if pend.get("kind") == "await_pick":
         mnum = re.search(r"\d+", t)
         if not mnum:
@@ -2296,6 +2760,13 @@ async def _local_engine(text, user):
         if _RX_NO.search(t):
             _PENDING.pop(uid, None)
             return "ألغيت العملية — لم يُعدَّل شيء. ✅", []
+        # v243: أمر كتابة جديد صريح برقم (إلغاء حركة برقم / قرار طلب معلق) يقدَم
+        # على كل حالات الانتظار — إلغاء الانتظار وتنفيذ الأمر الأحدث فوراً
+        if _RX_UNDO_ID.search(t) or _RX_DISMISS.search(t) or _RX_DECIDE.search(t) or _RX_SUPPLY.search(t):
+            _PENDING.pop(uid, None)
+            out = await _rules_expanded(t, user)
+            if out is not None:
+                return out
         # v239: اختيار من عدة سلع مطابقة صوتياً — برقم السلعة من القائمة المعروضة
         if pend.get("kind") == "await_pick":
             mnum = re.search(r"\d+", t)
@@ -2333,6 +2804,13 @@ async def _local_engine(text, user):
         res = await _safe_tool("agent_report", {"days": int(mrep.group(1) or 7)}, user)
         return (str(res.get("report")) if res.get("ok")
                 else "تعذر جلب التقرير: " + str(res.get("error")), ["agent_report"])
+    # 1.5) v243: القواعد العامة الموسعة — كل خطوة في إدارة المخزون ونظام الحركة
+    # (تراجع/حذف واسترجاع/تعديل/جرد/قرارات المعلق/تعارضات/عمال/فواتير/سجل الحركة)
+    if _RX_HELP.search(t):
+        return await _rule_help()
+    out = await _rules_expanded(t, user)
+    if out is not None:
+        return out
     # 2-3) كتابة: حركة كمية لسلعة قائمة (إخراج ثم إضافة)
     mv = _parse_move_out(t)
     direction = "out"
@@ -2420,16 +2898,7 @@ async def _local_engine(text, user):
             res = await _safe_tool("agent_search_products", {"q": q, "limit": int(CFG.get("search_limit", 10))}, user)
             return _fmt_products(res) if res.get("ok") else "تعذر البحث: " + str(res.get("error")), ["agent_search_products"]
         return "أي سلعة تقصد؟ اكتب اسمها أو علامتها — مثال: «كم بقي من motif beige 30/90؟»", []
-    return ("يسعدني خدمتك. أستطيع الآن:\n"
-            "• «كم بقي من السلعة كذا؟» — البحث عن سلعة وكميتها\n"
-            "• «شنو السلع التي قاربت على النفاد؟»\n"
-            "• «ما الطلبات المعلقة؟»\n"
-            "• «أعطني تقرير آخر 7 أيام» أو «ملخص اليوم»\n"
-            "• «آخر الفواتير»\n"
-            "• «أضف سلعة كذا كمية 20» / «أخرج 5 من السلعة كذا» (بالتأكيد)\n"
-            "• «أضف 50 علبة الى السلعة كذا» (بالتأكيد)\n"
-            "• (للمالك) «ابحث في سجل التدقيق عن كذا»\n"
-            "وضّح طلبي وسأنفذه فوراً."), []
+    return await _rule_help()
 
 
 # ═══════════════ 10) قاعدة البيانات — المحادثات والاستهلاك ═══════════════
@@ -3253,6 +3722,48 @@ def _app_apk_path():
     return None
 
 
+_BUG_BUCKETS = {}   # v243: محدد معدل الإبلاغ عن الأخطاء لكل IP (6/ساعة)
+
+
+async def _h_bug_report(request):
+    """v243: POST /api/bug_report — الإبلاغ عن خطأ من زر الإعدادات في التطبيق
+    مباشرة إلى قاعدة البيانات (جدول agent_bug_reports) مع تشخيص الجهاز المرفق.
+    مفتوح بلا جلسة (فقدان الجلسة لا يمنع الإبلاغ) لكن بمحدد معدل صارم لكل IP
+    (6 تقارير/ساعة) وبنص مقصوص — والجلسة إن وُجدت تُسجل مع صاحبها."""
+    from aiohttp import web
+    ip = request.remote or ""
+    now = time.time()
+    bucket = _BUG_BUCKETS.setdefault(ip, [])
+    while bucket and now - bucket[0] > 3600:
+        bucket.pop(0)
+    if len(bucket) >= 6:
+        return _json({"ok": False, "error": "عدد كبير من التقارير — أعد المحاولة بعد ساعة"}, 429)
+    try:
+        body = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "جسم الطلب ليس JSON"}, 400)
+    text = clean_text(str(body.get("text") or ""), 4000)
+    diag = clean_text(str(body.get("diag") or ""), 2500)
+    appver = clean_text(str(body.get("app_version") or ""), 20)
+    if len(text) < 3:
+        return _json({"ok": False, "error": "اوصف المشكلة بجملة على الأقل"}, 400)
+    user = None
+    try:
+        user, _err = await _auth(request)
+    except Exception:
+        user = None
+    uid = (user or {}).get("id")
+    uname = str((user or {}).get("first_name") or (user or {}).get("username") or "")[:120]
+    row = _x("INSERT INTO agent_bug_reports (user_id, user_name, text, diag, app_version, ip) "
+             "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+             (uid, uname, text, diag, appver, ip), fetch="one")
+    bucket.append(now)
+    _LOG.warning("%s bug report #%s from %s (user=%s): %s", MARKER,
+                 (row or {}).get("id"), ip, uid or "anonymous", text[:120])
+    return _json({"ok": True, "id": (row or {}).get("id"),
+                  "message": "وصل التقرير إلى قاعدة البيانات — شكراً لك"})
+
+
 async def _h_app_version(request):
     """GET /app/version.json — بيان نسخة APK: versionCode/versionName/apk/notes.
     يقرأ app_version.json بجانب السكربت إن وُجد وإلا يعيد القيمة المدمجة."""
@@ -3300,6 +3811,7 @@ def register_routes(app):
     app.router.add_get("/voice", _h_voice_page)         # v240: بطاقة الصوت للفقاعة
     app.router.add_get("/app/version.json", _h_app_version)  # v242: فحص تحديث APK
     app.router.add_get("/app/latest.apk", _h_app_apk)        # v242: تنزيل APK للتحديث
+    app.router.add_post("/api/bug_report", _h_bug_report)    # v243: الإبلاغ عن الأخطاء من التطبيق
     _LOG.info("%s routes registered: 8 API + /assistant + /voice + /app/* + voice=%s + write tools=%s",
               MARKER, bool(CFG["gemini_key"]), CFG["write_enabled"])
     try:
