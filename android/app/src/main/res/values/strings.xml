@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Le Roi AI</string>
+    <string name="tagline">مسجل المخزون الصوتي — Le Roi de la Céramique</string>
+    <string name="server_url_hint">عنوان الخادم (مثال: https://xxx.onrender.com)</string>
+    <string name="username_hint">اسم المستخدم</string>
+    <string name="password_hint">كلمة السر</string>
+    <string name="btn_connect">دخول</string>
+    <string name="fill_all">املأ الحقول الثلاثة أولا</string>
+    <string name="connecting">جارٍ الاتصال…</string>
+    <string name="conn_ok">تم الدخول بنجاح</string>
+    <string name="conn_fail">فشل الدخول</string>
+    <string name="session_expired">انتهت الجلسة — سجّل الدخول من جديد</string>
+    <string name="allow_overlay">امنح إذن «العرض فوق التطبيقات» لهذا التطبيق لتعمل الفقاعة العائمة</string>
+</resources>

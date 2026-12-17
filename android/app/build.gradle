@@ -1,0 +1,56 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+// مفتاح التوقيع: يولّده سير العمل تلقائياً في أول بناء (android/keystore/leroi.keystore)
+// ويثبت في المستودع حتى تبقى توقيعات كل التحديثات القادمة واحدة فتثبت فوق بعضها.
+def ksFile = rootProject.file("keystore/leroi.keystore")
+def ksPass = System.getenv("KS_PASS") ?: "leroi2024pass"
+
+android {
+    namespace 'com.leroi.ceramique'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.leroi.ceramique"
+        minSdk 26
+        targetSdk 34
+        versionCode 7
+        versionName "2.0"
+    }
+
+    signingConfigs {
+        if (ksFile.exists()) {
+            leroi {
+                storeFile ksFile
+                storePassword ksPass
+                keyAlias 'leroi'
+                keyPassword ksPass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (ksFile.exists()) {
+                signingConfig signingConfigs.leroi
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+}
