@@ -1,23 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Le Roi AI</string>
-    <string name="login_subtitle">مخزون السيراميك — كل شيء بالصوت</string>
-    <string name="hint_server">عنوان الخادم مثل https://leroi.onrender.com</string>
-    <string name="hint_username">اسم المستخدم</string>
-    <string name="hint_password">كلمة المرور</string>
-    <string name="connect">اتصال</string>
-    <string name="connecting">جارٍ الاتصال…</string>
-    <string name="login_ok">تم الاتصال بنجاح</string>
-    <string name="login_fail">فشل الاتصال — تحقق من العنوان واسم المستخدم وكلمة المرور</string>
-    <string name="notif_channel">خدمة الفقاعة الصوتية</string>
-    <string name="notif_title">Le Roi AI يعمل</string>
-    <string name="notif_text">انقر على الفقاعة وتحدث — ضغطة طويلة لعرض الحركات المكررة المحتملة</string>
-    <string name="toast_bubble_on">الفقاعة الصوتية جاهزة — انقر عليها وتحدث</string>
-    <string name="listening">أستمع إليك…</string>
-    <string name="didnt_hear">لم أسمع شيئًا — انقر وحاول مرة أخرى</string>
-    <string name="err_mic">تعذّر تشغيل الميكروفون — امنح إذن الميكروفون للتطبيق</string>
-    <string name="err_no_overlay">امنح إذن الظهور فوق التطبيقات ثم أعد فتح التطبيق</string>
-    <string name="err_network">تعذّر الوصول إلى الخادم</string>
-    <string name="session_expired">انتهت الجلسة — أعد المحاولة</string>
-    <string name="update_available">يوجد تحديث جديد للتطبيق — جارٍ التنزيل…</string>
 </resources>

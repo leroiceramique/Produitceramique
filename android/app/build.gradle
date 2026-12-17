@@ -3,11 +3,8 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-// ==== التوقيع: يولّد GitHub Actions ملف android/keystore/leroi.keystore في أول بناء ويُرجعه للمستودع ====
 def ksFile = rootProject.file("keystore/leroi.keystore")
-def ksPassEnv = System.getenv("KS_PASS")
-def ksPass = (ksPassEnv != null && !ksPassEnv.isEmpty()) ? ksPassEnv : "leroi2024pass"
-def ksAlias = "leroi"
+def ksPass = System.getenv("KS_PASS") ?: "leroi2024pass"
 
 android {
     namespace 'com.leroi.ceramique'
@@ -21,27 +18,23 @@ android {
         versionName "2.0"
     }
 
-    if (ksFile.exists()) {
-        signingConfigs {
-            leroi {
-                storeFile ksFile
-                storePassword ksPass
-                keyAlias ksAlias
-                keyPassword ksPass
-            }
+    signingConfigs {
+        leroi {
+            storeFile ksFile
+            storePassword ksPass
+            keyAlias 'leroi'
+            keyPassword ksPass
         }
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            checkReleaseBuilds false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            if (ksFile.exists()) {
-                signingConfig signingConfigs.leroi
-            }
-        }
-        debug {
             if (ksFile.exists()) {
                 signingConfig signingConfigs.leroi
             }
