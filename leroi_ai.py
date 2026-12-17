@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v244: السلع الجديدة بالاسم الأجنبي وداخل فئتها).
+"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v245: الفقاعة الصوتية الكاملة — palette والفئات والحذف).
 ════════════════════════════════════════════════════════════════════
 نطاق v244 (فوق v243 — جراحي فوق آخر نسخة):
   • «أضف سلعة جديدة motif chanel beige 30/90» تُسجَّل «chanel beige 30/90» داخل
@@ -89,7 +89,7 @@ except Exception:  # pragma: no cover
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "v244"
+AGENT_VERSION = "v245"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -876,9 +876,19 @@ def _t_stock_move(a, user):
         return {"ok": False, "error": "لا تملك صلاحية إضافة كمية (add_qty)"}
     if direction == "out" and not (is_admin or "remove" in perms):
         return {"ok": False, "error": "لا تملك صلاحية إخراج كمية (remove)"}
-    before = _q("SELECT id, name, quantity FROM products WHERE id = %s", (pid,), fetch="one")
+    before = _q("SELECT id, name, quantity, palette_boxes FROM products WHERE id = %s", (pid,), fetch="one")
     if not before:
         return {"ok": False, "error": "لا توجد سلعة بهذا المعرف"}
+    # v245: وحدة الـ palette — «أضف 2 palette إلى كذا» تتحول إلى علب بمعامل السلعة المسجل
+    _pu = int(a.get("palette_units") or 0)
+    if _pu > 0:
+        if direction != "in":
+            return {"ok": False, "error": "الـ palette للتوريد (إضافة) فقط — للإخراج اذكر عدد العلب مباشرة"}
+        _pal = int(before.get("palette_boxes") or 0)
+        if _pal <= 0:
+            return {"ok": False, "error": ("سلعة «%s» بلا معامل palette مسجّل — سجّله أولاً بـ «عدّل السلعة %s palette <عدد العلب في الـ palette>»"
+                                            % (before.get("name"), pid))}
+        qty = _pu * _pal
     sign = "+" if direction == "in" else "-"
     ttype = "add" if direction == "in" else "remove"
     _x("UPDATE products SET quantity = quantity " + sign + " %s WHERE id = %s", (qty, pid))
@@ -1579,6 +1589,7 @@ _TOOLS = {
         "schema": {"product_id": (int, True, 1, 10 ** 9),
                    "direction": (str, True, 2, 10),
                    "quantity": (int, True, 1, 10 ** 6),
+                   "palette_units": (int, False, 1, 10 ** 4),
                    "reason": (str, False, 2, 200),
                    "confirm": (bool, False, 0, 1)},
         "run": _t_stock_move,
@@ -2360,7 +2371,8 @@ _RX_YES = re.compile(r"^\s*(نعم|اجل|أجل|اكيد|أكيد|اوك|أوك
 _RX_NO = re.compile(r"^\s*(لا|لأ|الغاء|إلغاء|الغ|إلغ|الغي|إلغي|لا تنفذ|لا تضف|cancel|no)", re.I)
 _ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف|أرجع|ارجع|رجّع|رجع|أعد|اعد)"
 _OUT_VB = r"(?:أخرج|اخرج|اطرح|اسحب|نقص|انقص|احذف|حذف|قلل)"
-_UNITS = r"(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو|كيلوغرام|كغ|لتر|m2|م2)"
+_UNITS = r"(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو|كيلوغرام|كغ|لتر|m2|م2|palette|pallets?|باليت|بلات)"
+_RX_PALU = re.compile(r"(\d+)\s*(?:palette|pallets?|باليت|بلات)", re.I)  # v245: عدد الـ palette المنطوق
 
 
 def _clean_name(s):
@@ -2973,12 +2985,15 @@ async def _local_engine(text, user):
             if 1 <= idx <= len(pend["choices"]):
                 ch = pend["choices"][idx - 1]
                 _PENDING.pop(uid, None)
+                _pa = {"product_id": ch["id"], "direction": pend["direction"],
+                       "quantity": pend["qty"],
+                       "reason": ("إضافة" if pend["direction"] == "in" else "إخراج") + " عبر Le Roi AI"}
+                if pend.get("pu") and pend["direction"] == "in":
+                    _pa["palette_units"] = pend["pu"]
+                    _pa["quantity"] = pend["pu"]
+                    _pa["reason"] = "توريد %s palette عبر Le Roi AI" % pend["pu"]
                 return await _local_write_confirm(
-                    "agent_stock_move",
-                    {"product_id": ch["id"], "direction": pend["direction"],
-                     "quantity": pend["qty"],
-                     "reason": ("إضافة" if pend["direction"] == "in" else "إخراج") + " عبر Le Roi AI"},
-                    user, ch.get("name") or "")
+                    "agent_stock_move", _pa, user, ch.get("name") or "")
             return "الرقم خارج القائمة — اكتب رقماً من 1 إلى %s أو «إلغاء»." % len(pend["choices"]), []
         if _RX_YES.search(t):
             _PENDING.pop(uid, None)
@@ -3019,11 +3034,16 @@ async def _local_engine(text, user):
         prods = res.get("products") or []
         if len(prods) == 1:
             # v239: الاسم المعروض هو الاسم الأصلي في القاعدة دائماً (وليس النطق)
+            _args = {"product_id": prods[0]["id"], "direction": direction, "quantity": qty,
+                     "reason": ("إضافة" if direction == "in" else "إخراج") + " عبر Le Roi AI"}
+            # v245: وحدة الـ palette بالصوت — «أضف 2 palette إلى كذا»
+            _mpu = _RX_PALU.search(t)
+            if _mpu and direction == "in":
+                _args["palette_units"] = int(_mpu.group(1))
+                _args["quantity"] = int(_mpu.group(1))
+                _args["reason"] = "توريد %s palette عبر Le Roi AI" % _mpu.group(1)
             return await _local_write_confirm(
-                "agent_stock_move",
-                {"product_id": prods[0]["id"], "direction": direction, "quantity": qty,
-                 "reason": ("إضافة" if direction == "in" else "إخراج") + " عبر Le Roi AI"},
-                user, prods[0].get("name") or name)
+                "agent_stock_move", _args, user, prods[0].get("name") or name)
         if not prods:
             # v239: بلا ادعاء «غير موجود» قاطعاً — توضيح مع باب الإضافة الصريحة فقط
             return ("لم أتعرف على سلعة قريبة من «%s». قل الاسم مرة أخرى أو اكتبه كما هو "
@@ -3035,8 +3055,12 @@ async def _local_engine(text, user):
         listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
                             % (i + 1, p.get("name"), p.get("id"), p.get("quantity"))
                             for i, p in enumerate(prods[:5]))
+        _pu_pick = 0
+        _mpu2 = _RX_PALU.search(t)
+        if _mpu2 and direction == "in":
+            _pu_pick = int(_mpu2.group(1))
         _PENDING[uid] = {"kind": "await_pick", "choices": prods[:5], "qty": qty,
-                         "direction": direction, "ts": time.time()}
+                         "direction": direction, "pu": _pu_pick, "ts": time.time()}
         return "وجدت عدة سلع%s تناسب «%s» — بأي نعمل؟ اكتب الرقم (أو «إلغاء»):\n%s" \
                % (note, name, listing), ["agent_search_products"]
     # 4) كتابة: سلعة جديدة
@@ -3679,7 +3703,7 @@ function boot(){if(!tok()){LG.style.display="flex";return}
 LG.style.display="none";req("/api/agent/status").then(function(r){
 if(r.status===403){add("الحساب الحالي غير مصرح له باستخدام Le Roi AI.","a e");return}
 if(!r.ok){add("الوكيل معطل حالياً.","a e");return}
-add("أهلاً بك. اسأل عن الكميات والنواقص والمعلق والتقارير، واطلب إضافة سلعة أو حركة كمية (سأطلب تأكيدك أولاً).","a")})
+add("أهلاً بك. تحدّث حرّاً: كميات، نواقص، معلق، تقارير، إضافة وإخراج بالقطعة أو العلبة أو palette، تسجيل سلع جديدة بفئتها، وحذف السلع — سأطلب تأكيدك صوتياً قبل أي كتابة.","a")})
 .catch(function(){add("تعذر الاتصال بالخادم","a e")})}
 document.getElementById("lin").addEventListener("click",function(){
 var u=document.getElementById("uname").value.trim(),p=document.getElementById("pass").value;
@@ -3761,7 +3785,7 @@ cursor:pointer;font-family:inherit;font-weight:700;margin-top:6px}
 <div id="heard"></div>
 <div id="reply"></div>
 </div>
-<div id="hint">قول: «كم بقي من شانيل بيج؟» أو «أضف 20 علبة إلى شانيل بيج» أو «الطلبات المعلقة»</div>
+<div id="hint">قول: «كم بقي من شانيل بيج؟» · «أضف 20 علبة إلى شانيل بيج» · «أضف 2 palette إلى كارارا» · «أضف سلعة جديدة موزيف شانيل بيج 30/90» · «احذف السلعة كذا» · «الطلبات المعلقة»</div>
 <div id="login">
 <div class="card">
 <h2>Le Roi AI</h2>

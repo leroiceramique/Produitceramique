@@ -20337,15 +20337,20 @@ _PWA_V146_JS = r'''/* ═══════════════════�
   var panel = null, panelList = null;
   function ensurePanel() {
     if (panel) return;
-    panel = document.createElement("dialog");
+    panel = document.createElement("div");
     panel.id = "v146dupPanel";
-    panel.innerHTML = '<div class="dh">⚠️ الحركات المكررة المحتملة</div>'
-      + '<div class="db"><p class="v146hint">حركات متطابقة (نفس السلعة والنوع والكمية) من أكثر من عضو داخل نصف ساعة — آخر 7 أيام. ألغِ الزائدة فيختفي أثرها كلياً وترجع الكمية كما كانت كأنها لم تُسجَّل.</p>'
+    panel.style.cssText = "position:fixed;inset:0;background:rgba(15,44,77,.55);z-index:99998;display:none;align-items:center;justify-content:center;padding:16px";
+    panel.innerHTML = '<div style="background:#fff;border-radius:14px;max-width:430px;width:100%;max-height:82vh;overflow-y:auto;padding:16px">'
+      + '<div class="dh">⚠️ الحركات المكررة المحتملة</div>'
+      + '<div class="db"><p class="v146hint">حركات متطابقة (نفس السلعة والنوع والكمية) — لنفس العضو أو أكثر — داخل نصف ساعة، آخر 7 أيام. ألغِ الزائدة فيختفي أثرها كلياً وترجع الكمية كما كانت كأنها لم تُسجَّل.</p>'
       + '<div id="v146dupList"></div>'
-      + '<button type="button" class="btn gray" id="v146dupClose" style="margin-top:10px">إغلاق</button></div>';
+      + '<button type="button" class="btn gray" id="v146dupClose" style="margin-top:10px">إغلاق</button></div></div>';
     document.body.appendChild(panel);
+    panel.addEventListener("click", function (ev) {
+      if (ev.target === panel) panel.style.display = "none";
+    });
     panel.querySelector("#v146dupClose").addEventListener("click", function () {
-      try { panel.close(); } catch (e) {}
+      panel.style.display = "none";
     });
     panelList = panel.querySelector("#v146dupList");
   }
@@ -20393,7 +20398,7 @@ _PWA_V146_JS = r'''/* ═══════════════════�
   function openPanel() {
     ensurePanel();
     panelList.innerHTML = '<p id="v146empty">جارِ البحث…</p>';
-    try { panel.showModal(); } catch (e) {}
+    panel.style.display = "flex";
     api("/api/movements/duplicates", { noCache: true })
       .then(renderClusters)
       .catch(function (e) {
@@ -27881,10 +27886,9 @@ def _pwa_api_movements_duplicates(user):
     cur_key = None
 
     def _flush():
+        # v245: نفس العضو أيضاً — التسجيل المزدوج بالخطأ من شخص واحد كان يفلت من الفحص
         if len(cur_list) >= 2:
-            userset = {r["user_id"] for r in cur_list if r["user_id"] is not None}
-            if len(userset) >= 2:
-                clusters.append(list(cur_list))
+            clusters.append(list(cur_list))
 
     for r in rows:
         key = (r["product_id"], r["type"], int(r["quantity"] or 0))
