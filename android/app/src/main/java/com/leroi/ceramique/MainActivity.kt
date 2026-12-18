@@ -1,6 +1,7 @@
 package com.leroi.ceramique
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -9,6 +10,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -17,23 +19,21 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.lang.ref.WeakReference
 import kotlin.concurrent.thread
 
-private const val JS_HIDE_TOPBAR = "(function(){" +
-        "function hide(){try{" +
-        "var b=document.getElementById('btnSet');if(b){b.style.display='none';}" +
-        "var p=document.getElementById('setPanelWrap');if(p){p.style.display='none';}" +
-        "}catch(e){}}" +
-        "hide();" +
-        "if(!window.__leroiHideWatcher){" +
-        "window.__leroiHideWatcher=true;" +
-        "new MutationObserver(hide).observe(document.documentElement,{childList:true,subtree:true});" +
-        "setInterval(hide,1500);" +
-        "}})();"
+// v248 (parity): لم يعد التطبيق يخفي أي خدمة من صفحة الويب — كل المزايا والخدمات
+// تظهر على الويب وتطبيق الأندرويد معاً بلا استثناء (بطلب المالك الصريح):
+// ⚙️ الإعدادات (الملف الشخصي، الثيمات، التحديثات، محادثة Le Roi AI وسجلها القابل
+// للتنزيل، الأمان، التثبيت) كلها داخل التطبيق من نفس الصفحة التي يخدمها الخادم.
+private const val JS_ALIGN_TOPBAR = "(function(){try{" +
+        "var b=document.getElementById('btnSet');if(b){b.style.display='';}" +
+        "var p=document.getElementById('setPanelWrap');if(p){p.style.display='';}" +
+        "}catch(e){}})();"
 
 class MainActivity : AppCompatActivity() {
 
@@ -196,9 +196,27 @@ class MainActivity : AppCompatActivity() {
         }
         CookieManager.getInstance().setAcceptCookie(true)
         web.webChromeClient = WebChromeClient()
+        // v248 (parity): دعم التنزيل داخل التطبيق — سجل محادثات Le Roi AI وAPK التحديث
+        // يُحفظان في مجلد التنزيلات مع كوكيز الجلسة نفسها، كما تماماً في متصفح الويب.
+        web.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            try {
+                val req = android.app.DownloadManager.Request(Uri.parse(url))
+                req.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url))
+                req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, name)
+                if (!mimeType.isNullOrEmpty()) req.setMimeType(mimeType)
+                val dm = getSystemService(android.content.Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
+                dm.enqueue(req)
+                Toast.makeText(this, "⬇️ بدأ التنزيل: $name — في مجلد التنزيلات", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {}
+            }
+        }
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
-                view?.evaluateJavascript(JS_HIDE_TOPBAR, null)
+                // v248: ضمان ظهور زر الإعدادات ولوحتها (parity كامل مع الويب)
+                view?.evaluateJavascript(JS_ALIGN_TOPBAR, null)
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
