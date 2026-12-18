@@ -1,7 +1,6 @@
 package com.leroi.ceramique
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -18,7 +17,6 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -52,7 +50,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var passInput: EditText
     private lateinit var btnConnect: Button
     private lateinit var loginStatus: TextView
-    private var lastSyncedSess: String? = null
 
     private val refreshReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -116,7 +113,10 @@ class MainActivity : AppCompatActivity() {
 
     /** تحديث بيانات الواجهة بعد أي حركة صوتية من الفقاعة */
     fun refreshData() {
-        if (web.visibility == View.VISIBLE) web.evaluateJavascript("location.reload();", null)
+        if (web.visibility == View.VISIBLE) {
+            syncSessionToWeb()
+            web.evaluateJavascript("location.reload();", null)
+        }
     }
 
     // -------------------------------------------------------------- الدخول
@@ -159,6 +159,8 @@ class MainActivity : AppCompatActivity() {
         loginScreen.visibility = View.GONE
         progress.visibility = View.GONE
         web.visibility = View.VISIBLE
+        // مزامنة كوكي الجلسة مع الويب فيو لفتح اللوحة مسجّلاً مباشرة
+        syncSessionToWeb()
         web.loadUrl(Prefs.serverUrl(this) + "/pwa.html")
         maybeStartBubble()
         Updater.check(this)
@@ -171,6 +173,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     // -------------------------------------------------------------- أدوات
+
+    /** نسخ كوكي الجلسة pwa_sess إلى WebView حتى تفتح اللوحة مسجّلاً مباشرة */
+    private fun syncSessionToWeb() {
+        val sess = Prefs.getSession(this)
+        if (sess.isEmpty()) return
+        try {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setCookie(Prefs.serverUrl(this), "pwa_sess=$sess; Path=/")
+            cm.flush()
+        } catch (_: Exception) {}
+    }
 
     private fun setupWebView() {
         web.settings.apply {
