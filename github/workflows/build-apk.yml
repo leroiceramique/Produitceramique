@@ -1,1 +1,107 @@
+name: Build Le Roi APK
 
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'android/**'
+      - '!android/keystore/**'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle 8.5
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Generate signing keystore (first run only)
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+        run: |
+          mkdir -p android/keystore
+          if [ ! -f android/keystore/leroi.keystore ]; then
+            PASS="${KS_PASS:-leroi2024pass}"
+            keytool -genkeypair -v \
+              -keystore android/keystore/leroi.keystore \
+              -storetype PKCS12 \
+              -storepass "$PASS" -keypass "$PASS" \
+              -alias leroi \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Le Roi Ceramique, OU=Mobile, O=LeRoi, L=Alger, C=DZ"
+          fi
+
+      - name: Compute next version
+        id: ver
+        run: |
+          OLD=$(python3 -c "import json;print(json.load(open('app_version.json')).get('versionCode',6))" 2>/dev/null || echo 6)
+          NEW=$((OLD + 1))
+          if [ "$NEW" -lt 7 ]; then NEW=7; fi
+          NAME="2.$((NEW - 7))"
+          echo "code=$NEW" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed release APK
+        working-directory: android
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+        run: gradle assembleRelease --no-daemon -PversionCode=${{ steps.ver.outputs.code }} -PversionName=${{ steps.ver.outputs.name }}
+
+      - name: Publish app_latest.apk + app_version.json
+        env:
+          NEW_CODE: ${{ steps.ver.outputs.code }}
+          NEW_NAME: ${{ steps.ver.outputs.name }}
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk app_latest.apk
+          python3 - <<'PY'
+          import json, os
+          code = int(os.environ['NEW_CODE']); name = os.environ['NEW_NAME']
+          data = json.load(open('app_version.json'))
+          data['versionCode'] = code
+          data['versionName'] = name
+          data['apk'] = '/app/latest.apk'
+          data['ok'] = True
+          data['notes'] = 'Android ' + name + ' — تطبيق أصلي بفقاعة صوتية كاملة'
+          json.dump(data, open('app_version.json','w'), ensure_ascii=False, indent=2)
+          print(json.dumps(data, ensure_ascii=False)[:400])
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeRoi-APK
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Commit keystore, APK and version file
+        run: |
+          git config user.name "leroi-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add app_latest.apk app_version.json android/keystore/leroi.keystore
+          if git diff --cached --quiet; then
+            echo "لا تغييرات — تخطٍ"
+          else
+            git commit -m "release: Le Roi AI ${{ steps.ver.outputs.name }} — versionCode ${{ steps.ver.outputs.code }} [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          fi
