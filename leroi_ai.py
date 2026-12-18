@@ -104,7 +104,7 @@ except Exception:  # pragma: no cover
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "v246"
+AGENT_VERSION = "v247"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -976,14 +976,28 @@ def _t_stock_move(a, user):
     if not before:
         return {"ok": False, "error": "لا توجد سلعة بهذا المعرف"}
     # v245: وحدة الـ palette — «أضف 2 palette إلى كذا» تتحول إلى علب بمعامل السلعة المسجل
+    # v247: ثلاث ضمانات — فئات خارج النظام تُوضَّح لا تُحوَّل صامتاً؛ بلا معامل محفوظ
+    # يسأل الوكيل «كم علبة في palette؟» ولا يسجّل الرقم علباً أبداً (need_palette_factor).
     _pu = int(a.get("palette_units") or 0)
     if _pu > 0:
         if direction != "in":
             return {"ok": False, "error": "الـ palette للتوريد (إضافة) فقط — للإخراج اذكر عدد العلب مباشرة"}
+        try:
+            if _bot()._is_pal_excluded_name(str(before.get("name") or "")):
+                _cat0 = (str(before.get("name") or "").split() or [""])[0]
+                return {"ok": False, "error": ("فئة «%s» تُحسب بالقطعة والـ palette لا تنطبق عليها (ختم 104) — "
+                                               "قل عدد القطع مباشرة: «أضف %s قطعة إلى %s»."
+                                               % (_cat0 or "هذه السلعة", _pu, before.get("name")))}
+        except Exception:
+            pass  # فشل فحص الاستبعاد الثانوي لا يوقف التحويل الصحيح بالمعامل المحفوظ
         _pal = int(before.get("palette_boxes") or 0)
         if _pal <= 0:
-            return {"ok": False, "error": ("سلعة «%s» بلا معامل palette مسجّل — سجّله أولاً بـ «عدّل السلعة %s palette <عدد العلب في الـ palette>»"
-                                            % (before.get("name"), pid))}
+            return {"ok": False, "need_palette_factor": True, "product_id": pid,
+                    "product_name": before.get("name"), "palette_units": _pu,
+                    "error": ("سلعة «%s» بلا معامل palette محفوظ بعد — كم علبة في الـ palette الواحدة؟ "
+                              "اكتب الرقم (مثال: 36) وسأسجّله لهذه السلعة ثم أنفّذ توريد %s palette "
+                              "بالتأكيد المعتاد. لن أُسجّل الرقم علباً أبداً."
+                              % (before.get("name"), _pu))}
         qty = _pu * _pal
     sign = "+" if direction == "in" else "-"
     ttype = "add" if direction == "in" else "remove"
@@ -2547,6 +2561,13 @@ def _parse_add_product(t):
     rest = _clean_name(m.group(1))
     mq = re.search(r"كمية\s*(\d+)", m.group(1)) or re.search(r"(\d+)\s*(?:" + _UNITS + r")", m.group(1))
     qty = int(mq.group(1)) if mq else 0
+    # v247: كمية أولية بوحدة palette — لا تُسجّل علباً أبداً: تتحول لسؤال المعامل بعد الإنشاء
+    pal_qty = 0
+    _mp = _RX_PALU.search(m.group(1) or "")
+    if _mp:
+        pal_qty = int(_mp.group(1))
+        if pal_qty > 0 and (not mq or int(mq.group(1)) == pal_qty):
+            qty = 0
     mc = re.search(r"ف[ئى]ة\s+(\S+)", t)
     cat = mc.group(1) if mc else ""
     if rest and cat:
@@ -2554,40 +2575,59 @@ def _parse_add_product(t):
         rest = " ".join(x for x in rest.split() if x.lower() != cat.lower()).strip()
     elif rest:
         cat, rest = _split_category(rest)
-    return {"name": rest, "qty": qty, "cat": cat}
+    return {"name": rest, "qty": qty, "cat": cat, "pal_qty": pal_qty}
 
 
 def _fmt_write_result(res):
     """عرض نتيجة كتابة — النجاح يُعلن فقط عند verified=true (قاعدة الفئة B)."""
     if res.get("verified"):
         return "تم التنفيذ والتحقق ✅\n" + str(res.get("message") or "")
+    if res.get("need_palette_factor"):
+        return str(res.get("error") or "كم علبة في الـ palette الواحدة؟")
     if res.get("duplicate"):
         return str(res.get("error") or "السلعة موجودة مسبقاً — استخدم حركة كمية بدل التكرار")
     return "لم تُنفَّذ العملية: " + str(res.get("error") or "سبب غير معروف — راجع واجهة التطبيق")
 
 
-async def _local_write_confirm(tool, args, user, label=""):
+async def _local_write_confirm(tool, args, user, label="", extra=None):
     """يطلب التأكيد الصريح قبل أي كتابة محلية ويحفظ العملية بانتظار «نعم».
-    v240: الصياغة صوتية أولاً — «قل: نعم» ثم الكتابة للطوارئ."""
+    v240: الصياغة صوتية أولاً — «قل: نعم» ثم الكتابة للطوارئ.
+    v247: extra بيانات سياقية تُحفظ في الانتظار فقط ولا تمرر للأداة أبداً
+    (مثل pal_qty — كمية palette لسلعة جديدة تتحول لسؤال معامل بعد الإنشاء)."""
     res = await _safe_tool(tool, args, user)  # بلا confirm → need_confirm دائماً
     if not res.get("need_confirm"):
+        if res.get("need_palette_factor"):
+            return str(res.get("error")), [tool]
         return _fmt_write_result(res), [tool]
     _PENDING[user.get("id") or 0] = {"kind": "confirm", "tool": tool,
-                                     "args": args, "ts": time.time(), "label": label}
+                                     "args": args, "ts": time.time(), "label": label,
+                                     "extra": dict(extra or {})}
     ask = "قل: نعم للتنفيذ — أو قل: إلغاء (ويمكن كتابتها)."
     if tool == "agent_stock_move":
+        _pu_c = int(args.get("palette_units") or 0)
+        _pal_c = ""
+        if _pu_c > 0:
+            _pal_c = ("• الوحدة: %s palette — تُحوَّل علباً بمعامل السلعة المحفوظ، "
+                      "وإن لم يكن محفوظاً سأسألك عنه قبل التنفيذ\n" % _pu_c)
         return ("تأكيد قبل التنفيذ:\n• السلعة: %s\n• الاتجاه: %s\n• الكمية: %s\n"
+                "%s"
                 "%s"
                 % (label or args.get("product_id"),
                    "إضافة" if str(args.get("direction")) == "in" else "إخراج",
-                   args.get("quantity"), ask), [tool])
+                   args.get("quantity"), _pal_c, ask), [tool])
     if tool == "agent_add_product":
         cat = str(args.get("category") or "").strip()
+        _pq = int((extra or {}).get("pal_qty") or 0)
+        _pq_c = ""
+        if _pq > 0:
+            _pq_c = ("• ملاحظة: الكمية «%s palette» لن تُسجّل علباً — بعد الإنشاء سأسألك: "
+                     "كم علبة في الـ palette الواحدة؟ ثم أنفّذ التوريد بالمعامل الصحيح\n" % _pq)
         return ("تأكيد قبل التنفيذ:\n• سلعة جديدة: %s%s\n• الكمية الابتدائية: %s\n"
+                "%s"
                 "%s"
                 % (args.get("name"),
                    (" — الفئة: %s" % cat) if cat else "",
-                   args.get("quantity") or 0, ask), [tool])
+                   args.get("quantity") or 0, _pq_c, ask), [tool])
     # v243: رسالة تأكيد عامة لكل أدوات الكتابة الموسعة (تعديل/حذف/جرد/طلبات/فواتير)
     return ("تأكيد قبل التنفيذ:\n• %s\n%s" % (label or tool, ask), [tool])
 
@@ -3059,12 +3099,17 @@ async def _pending_intercept(text, user):
         if 1 <= idx <= len(pend["choices"]):
             ch = pend["choices"][idx - 1]
             _PENDING.pop(uid, None)
+            # v247: الحزام الجوهري — وحدة palette تُنقل من الانتظار إلى الحركة لا تُسقط:
+            # هنا كان ينزلق «أضف 2 palette» ليُسجّل 2 علباً عند الاختيار من قائمة مرشحين.
+            _pa = {"product_id": ch["id"], "direction": pend["direction"],
+                   "quantity": pend["qty"],
+                   "reason": ("إضافة" if pend["direction"] == "in" else "إخراج") + " عبر Le Roi AI"}
+            if int(pend.get("pu") or 0) > 0 and pend["direction"] == "in":
+                _pa["palette_units"] = int(pend["pu"])
+                _pa["quantity"] = int(pend["pu"])
+                _pa["reason"] = "توريد %s palette عبر Le Roi AI" % pend["pu"]
             reply, _t = await _local_write_confirm(
-                "agent_stock_move",
-                {"product_id": ch["id"], "direction": pend["direction"],
-                 "quantity": pend["qty"],
-                 "reason": ("إضافة" if pend["direction"] == "in" else "إخراج") + " عبر Le Roi AI"},
-                user, ch.get("name") or "")
+                "agent_stock_move", _pa, user, ch.get("name") or "")
             return {"reply": reply, "tools": ["agent_stock_move"]}
         return {"reply": "الرقم خارج القائمة — قل رقماً من 1 إلى %s أو قل: إلغاء."
                          % len(pend["choices"]), "tools": []}
@@ -3074,12 +3119,70 @@ async def _pending_intercept(text, user):
             _PENDING.pop(uid, None)
             reply, _t = await _local_write_confirm("agent_add_product",
                                                    {"name": name, "quantity": 0},
-                                                   user, name)
+                                                   user, name,
+                                                   extra={"pal_qty": int(pend.get("pal_qty") or 0)})
             return {"reply": reply, "tools": ["agent_add_product"]}
         return None
+    # v247: جواب سؤال معامل الـ palette يُعترَض قبل النموذج في القناتين معاً
+    if pend.get("kind") == "await_pal_factor":
+        _td = str(t or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+        mnum = re.search(r"\d+", _td)
+        if not mnum:
+            return {"reply": "اكتب عدد العلب في الـ palette الواحدة رقماً واحداً (مثال: 36)، أو قل: إلغاء.",
+                    "tools": []}
+        _n = int(mnum.group())
+        if _n <= 0 or _n > 10 ** 4:
+            return {"reply": "الرقم خارج النطاق (1 إلى 10000) — اكتب عدد العلب في الـ palette أو قل: إلغاء.",
+                    "tools": []}
+        _PENDING.pop(uid, None)
+        ed = await _safe_tool("agent_product_edit",
+                              {"product_id": pend["product_id"], "name": pend["product_name"],
+                               "palette": _n}, user)
+        if not (ed.get("ok") and ed.get("verified")):
+            return {"reply": ("تعذر تسجيل معامل الـ palette: %s\nلم تُنفّذ أي حركة ولم يتغير أي مخزون — "
+                              "صحّح الصلاحية أو سجّل المعامل من واجهة التطبيق ثم أعد الطلب."
+                              % str(ed.get("error") or "سبب غير معروف")),
+                    "tools": ["agent_product_edit"]}
+        reply, _t = await _local_write_confirm(
+            "agent_stock_move",
+            {"product_id": pend["product_id"], "direction": "in",
+             "palette_units": int(pend["palette_units"]), "quantity": int(pend["palette_units"]),
+             "reason": ("توريد %s palette (معامل %s علب/palette) عبر Le Roi AI"
+                        % (pend["palette_units"], _n))},
+            user, str(pend.get("product_name") or ""))
+        return {"reply": reply, "tools": ["agent_stock_move"]}
     if _RX_YES.search(t):
         _PENDING.pop(uid, None)
         res = await _safe_tool(pend["tool"], dict(pend["args"], confirm=True), user)
+        # v247: توريد palette بلا معامل محفوظ → سؤال «كم علبة في palette؟» لا تسجيل علباً
+        if res.get("need_palette_factor"):
+            _PENDING[uid] = {"kind": "await_pal_factor", "product_id": res.get("product_id"),
+                             "product_name": res.get("product_name"),
+                             "palette_units": int(res.get("palette_units") or 0), "ts": time.time()}
+            return {"reply": str(res.get("error")), "tools": [pend["tool"]]}
+        # v247: سلعة جديدة بكمية palette → تُنشأ بكمية صفر ثم يُسأل عن المعامل
+        _palq = int((pend.get("extra") or {}).get("pal_qty") or 0)
+        if _palq > 0 and pend["tool"] == "agent_add_product" and res.get("ok") and res.get("verified"):
+            prow = res.get("product") or {}
+            _excl = False
+            try:
+                _excl = bool(_bot()._is_pal_excluded_name(str(prow.get("name") or "")))
+            except Exception:
+                pass
+            if prow.get("id") and not _excl:
+                _PENDING[uid] = {"kind": "await_pal_factor", "product_id": prow["id"],
+                                 "product_name": prow.get("name"),
+                                 "palette_units": _palq, "ts": time.time()}
+                return {"reply": ("أُنشئت السلعة «%s» وتحققت ✅ — بلا كمية أولية بعد.\n"
+                                  "كم علبة في الـ palette الواحدة؟ اكتب الرقم (مثال: 36) "
+                                  "وسأسجّله لها ثم أنفّذ توريد %s palette بتأكيدك."
+                                  % (prow.get("name"), _palq)),
+                        "tools": ["agent_add_product"]}
+            if prow.get("id") and _excl:
+                return {"reply": ("أُنشئت السلعة «%s» وتحققت ✅ — فئتها تُحسب بالقطعة والـ palette لا تنطبق عليها؛ "
+                                  "قل عدد القطع مباشرة: «أضف %s قطعة إلى %s»."
+                                  % (prow.get("name"), _palq, prow.get("name"))),
+                        "tools": ["agent_add_product"]}
         return {"reply": _fmt_write_result(res), "tools": [pend["tool"]]}
     return None
 
@@ -3134,14 +3237,66 @@ async def _local_engine(text, user):
         if _RX_YES.search(t):
             _PENDING.pop(uid, None)
             res = await _safe_tool(pend["tool"], dict(pend["args"], confirm=True), user)
+            # v247: توريد palette بلا معامل محفوظ → سؤال «كم علبة في palette؟» لا تسجيل علباً
+            if res.get("need_palette_factor"):
+                _PENDING[uid] = {"kind": "await_pal_factor", "product_id": res.get("product_id"),
+                                 "product_name": res.get("product_name"),
+                                 "palette_units": int(res.get("palette_units") or 0), "ts": time.time()}
+                return str(res.get("error")), [pend["tool"]]
+            # v247: سلعة جديدة بكمية palette → تُنشأ بكمية صفر ثم يُسأل عن المعامل
+            _palq = int((pend.get("extra") or {}).get("pal_qty") or 0)
+            if _palq > 0 and pend["tool"] == "agent_add_product" and res.get("ok") and res.get("verified"):
+                prow = res.get("product") or {}
+                _excl = False
+                try:
+                    _excl = bool(_bot()._is_pal_excluded_name(str(prow.get("name") or "")))
+                except Exception:
+                    pass
+                if prow.get("id") and not _excl:
+                    _PENDING[uid] = {"kind": "await_pal_factor", "product_id": prow["id"],
+                                     "product_name": prow.get("name"),
+                                     "palette_units": _palq, "ts": time.time()}
+                    return ("أُنشئت السلعة «%s» وتحققت ✅ — بلا كمية أولية بعد.\n"
+                            "كم علبة في الـ palette الواحدة؟ اكتب الرقم (مثال: 36) "
+                            "وسأسجّله لها ثم أنفّذ توريد %s palette بتأكيدك."
+                            % (prow.get("name"), _palq)), [pend["tool"]]
+                if prow.get("id") and _excl:
+                    return ("أُنشئت السلعة «%s» وتحققت ✅ — فئتها تُحسب بالقطعة والـ palette لا تنطبق عليها؛ "
+                            "قل عدد القطع مباشرة: «أضف %s قطعة إلى %s»."
+                            % (prow.get("name"), _palq, prow.get("name"))), [pend["tool"]]
             return _fmt_write_result(res), [pend["tool"]]
         if pend.get("kind") == "await_name":
             name = clean_text(t, 120)
             if len(name) >= 2:
                 _PENDING.pop(uid, None)
                 return await _local_write_confirm("agent_add_product",
-                                                  {"name": name, "quantity": 0}, user, name)
+                                                  {"name": name, "quantity": 0}, user, name,
+                                                  extra={"pal_qty": int(pend.get("pal_qty") or 0)})
             return "اسم غير واضح — اكتب اسم السلعة كما يظهر على العلب (العلامة واللون والقياس).", []
+        # v247: جواب سؤال معامل الـ palette — تسجيل المعامل عبر بوابة التعديل ثم التوريد بتأكيد
+        if pend.get("kind") == "await_pal_factor":
+            _td = str(t or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+            mnum = re.search(r"\d+", _td)
+            if not mnum:
+                return "اكتب عدد العلب في الـ palette الواحدة رقماً واحداً (مثال: 36)، أو «إلغاء».", []
+            _n = int(mnum.group())
+            if _n <= 0 or _n > 10 ** 4:
+                return "الرقم خارج النطاق (1 إلى 10000) — اكتب عدد العلب في الـ palette أو «إلغاء».", []
+            _PENDING.pop(uid, None)
+            ed = await _safe_tool("agent_product_edit",
+                                  {"product_id": pend["product_id"], "name": pend["product_name"],
+                                   "palette": _n}, user)
+            if not (ed.get("ok") and ed.get("verified")):
+                return ("تعذر تسجيل معامل الـ palette: %s\nلم تُنفَّذ أي حركة ولم يتغير أي مخزون — "
+                        "صحّح الصلاحية أو سجّل المعامل من واجهة التطبيق ثم أعد الطلب."
+                        % str(ed.get("error") or "سبب غير معروف")), ["agent_product_edit"]
+            return await _local_write_confirm(
+                "agent_stock_move",
+                {"product_id": pend["product_id"], "direction": "in",
+                 "palette_units": int(pend["palette_units"]), "quantity": int(pend["palette_units"]),
+                 "reason": ("توريد %s palette (معامل %s علب/palette) عبر Le Roi AI"
+                            % (pend["palette_units"], _n))},
+                user, str(pend.get("product_name") or ""))
         # رسالة أخرى أثناء انتظار نعم/لا → معالجة طبيعية مع إبقاء الانتظار حتى مهلته
     # 1) تقرير آخر N أيام
     mrep = re.search(r"تقرير\s*(?:ل?\s*آخر|ل?\s*اخر)?\s*(\d+)?\s*(?:أيام|ايام|يوم)?", t)
@@ -3184,8 +3339,12 @@ async def _local_engine(text, user):
             # v246: بلا رفض مباشر — أقرب التفسيرات المحتملة مطابقةً صوتية واسأل
             sugg = await _suggestions_for(name, user, 3)
             if sugg:
+                _pu_sugg = 0
+                _mpu_s = _RX_PALU.search(t)
+                if _mpu_s and direction == "in":
+                    _pu_sugg = int(_mpu_s.group(1))
                 _PENDING[uid] = {"kind": "await_pick", "choices": sugg, "qty": qty,
-                                 "direction": direction, "pu": 0, "ts": time.time(),
+                                 "direction": direction, "pu": _pu_sugg, "ts": time.time(),
                                  "spoken": name}
                 listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
                                     % (i + 1, p.get("name"), p.get("id"), p.get("quantity"))
@@ -3221,9 +3380,11 @@ async def _local_engine(text, user):
                 "agent_add_product",
                 {"name": ap["name"], "quantity": ap["qty"],
                  "category": ap.get("cat") or ""},
-                user, ap["name"])
+                user, ap["name"],
+                extra={"pal_qty": int(ap.get("pal_qty") or 0)})
         cat = (" — الفئة «%s» عندنا جزء من الاسم" % ap["cat"]) if ap.get("cat") else ""
-        _PENDING[uid] = {"kind": "await_name", "ts": time.time()}
+        _PENDING[uid] = {"kind": "await_name", "pal_qty": int(ap.get("pal_qty") or 0),
+                         "ts": time.time()}
         return ("ما اسم السلعة الجديدة%s؟ اكتب الاسم كما يظهر على العلب "
                 "(مثال: motif beige 30/90) وسأطلب تأكيدك قبل الإضافة." % cat), []
     # 5) الأنواة القرائية الأصلية كما هي
@@ -3442,6 +3603,24 @@ async def _handle_message_core(user, text, conv_id=None):
                 fargs = json.loads((call.get("function") or {}).get("arguments") or "{}")
             except ValueError:
                 fargs = {}
+            # v247: حزام palette — نص المستخدم هو مصدر الحقيقة لوحدة palette لا اجتياز النموذج:
+            # أي حركة إضافة ذُكرت فيها palette تُمرَّر بوحدة palette_units لا بعدد علب صامت.
+            if fname == "agent_stock_move" and isinstance(fargs, dict):
+                _mpu_t = _RX_PALU.search(str(text or ""))
+                if _mpu_t:
+                    _pu_t = int(_mpu_t.group(1))
+                    _dir_t = str(fargs.get("direction") or "").strip().lower()
+                    if not _dir_t:
+                        if _OUT_VB.search(text):
+                            _dir_t = "out"
+                        elif _ADD_VB.search(text):
+                            _dir_t = "in"
+                    if _dir_t in ("in", "add", "إضافة", "اضافة"):
+                        fargs["direction"] = "in"
+                        if int(fargs.get("palette_units") or 0) != _pu_t:
+                            fargs["palette_units"] = _pu_t
+                        fargs["quantity"] = _pu_t
+                        fargs["reason"] = "توريد %s palette عبر Le Roi AI" % _pu_t
             try:
                 res = await _safe_tool(fname, fargs, user)
             except Exception as e:  # _safe_tool لا يرفع نظرياً — حزام أمان أخير
@@ -4206,6 +4385,9 @@ _INTEGRITY_CORE = (
     "- انقل تحذيرات الأداة كما هي (فئة مسجلة خارج مكانها، كمية غير مطابقة، تحقق ناقص) دون تلطيف.\n"
     "- عند عدم فهم الطلب لا ترفض مباشرة: اقترح أقرب تفسير أو تفسيرين واسأل المستخدم أيها يقصد.\n"
     "- إذا صحح المستخدم اسماً («أقصد X وليس Y») أكد أنك تعلمته، ووضّح أن التعلم لا يغيّر بيانات المخزون أبداً.\n"
+    "- وحدة palette (v247 إلزامية): لا تسجّل عدد الـ palette كعلب أو قطع أبداً — مرّر palette_units في agent_stock_move دائماً وسيحوّلها الخادم بمعامل السلعة.\n"
+    "- إذا أعادت الأداة need_palette_factor=true فاسأل فوراً: «كم علبة في الـ palette الواحدة؟» ولا تنفّذ شيئاً قبل الجواب؛ وعند الجواب سجّل المعامل أولاً عبر agent_product_edit بحقل palette ثم نفّذ التوريد بـ palette_units.\n"
+    "- فئتا motif وplante تُحسبان بالقطعة والـ palette لا تنطبق عليهما (ختم 104) — إذا طلبها المستخدم بهما وضّح ذلك بلطف واطلب عدد القطع.\n"
 )
 
 _LOG_CTX = contextvars.ContextVar("leroi_log_steps", default=None)
