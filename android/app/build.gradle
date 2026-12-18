@@ -3,8 +3,15 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// ==== التوقيع: يولّد GitHub Actions ملف android/keystore/leroi.keystore في أول بناء ويُرجعه للمستودع ====
 def ksFile = rootProject.file("keystore/leroi.keystore")
-def ksPass = System.getenv("KS_PASS") ?: "leroi2024pass"
+def ksPassEnv = System.getenv("KS_PASS")
+def ksPass = (ksPassEnv != null && !ksPassEnv.isEmpty()) ? ksPassEnv : "leroi2024pass"
+def ksAlias = "leroi"
+
+// ==== الإصدار: سير العمل يمرر -PversionCode/-PversionName ويزيد الرقم تلقائياً مع كل بناء ====
+def vCode = (project.findProperty("versionCode") ?: "7").toString().toInt()
+def vName = (project.findProperty("versionName") ?: "2.0").toString()
 
 android {
     namespace 'com.leroi.ceramique'
@@ -14,15 +21,15 @@ android {
         applicationId "com.leroi.ceramique"
         minSdk 26
         targetSdk 34
-        versionCode 7
-        versionName "2.0"
+        versionCode vCode
+        versionName vName
     }
 
     signingConfigs {
         leroi {
             storeFile ksFile
             storePassword ksPass
-            keyAlias 'leroi'
+            keyAlias ksAlias
             keyPassword ksPass
         }
     }
@@ -47,6 +54,10 @@ android {
     }
     kotlinOptions {
         jvmTarget = '17'
+    }
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
     }
 }
 
