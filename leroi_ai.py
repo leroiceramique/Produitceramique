@@ -2,6 +2,21 @@
 # -*- coding: utf-8 -*-
 """Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v245: الفقاعة الصوتية الكاملة — palette والفئات والحذف).
 ════════════════════════════════════════════════════════════════════
+نطاق v246 (فوق v245 — أربع منظومات جديدة، كل فشل فيها يعود لسلوك v245):
+  1) سجل العمليات agent_logs: كل أمر صوتي/كتابي يُسجَّل مع فهم الوكيل (المحرك والأدوات
+     والخطوات) والنتيجة والتحقق والمدة — بحث وتصفية وتصدير TXT/CSV من صفحة /logs و
+     مسار /api/agent/logs (للمالك) — فشل السجل لا يمس الإجابة أبداً.
+  2) منع النجاح الوهمي: بوابة _enforce_verified تقلب أي أداة كتابة تعيد ok دون تحقق
+     حقيقي إلى فشل صريح، والتحقق بعد الكتابة صار يشمل الفئة (Motif/Pierre) في الإضافة،
+     وكل حقول التعديل، والحذف/الاستعادة بقراءة بعدها، وإلغاء الحركة بحذف القيد وردّ الكمية،
+     والفاتورة بعدّ عناصرها — وقاعدة إلزامية في تعليمات النموذج نفسها.
+  3) الفهم والتعلم: «أقصد X وليس Y» واختيار رقم من المرشحين يُسجلان في agent_corrections
+     وتدخل تلقائياً المطابقة الصوتية (_product_aliases) — وعدم الفهم يقترح تفسيرات محتملة
+     بسؤال الاختيار بدل الرفض — دون أي تعديل على بيانات المخزون أو قواعد العمل.
+  4) إصدارات الوكيل المستقلة (AI Agent Versioning): سجل agent_versions يقتنص نسخة كل
+     إقلاع (مضغوطة قابلة للرجوع)، وتحليل السجلات يولّد اقتراح تحديث يُعرض داخل المحادثة
+     (ملخص + المشاكل + الاختبارات) ولا يُطبق إلا بموافقة المالك الصريحة — منفصل تماماً
+     عن مسار تحديث التطبيق (app_version.json/APK) وبلا أي كتابة ذاتية على الإنتاج.
 نطاق v244 (فوق v243 — جراحي فوق آخر نسخة):
   • «أضف سلعة جديدة motif chanel beige 30/90» تُسجَّل «chanel beige 30/90» داخل
     فئة motif — لا «موزيف شابل بيح» خارج الفئة: كلمة الفئة تُكتشف من قيم الفئات
@@ -89,7 +104,7 @@ except Exception:  # pragma: no cover
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "v245"
+AGENT_VERSION = "v246"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -330,6 +345,63 @@ _SCHEMA = [
     ip VARCHAR(60) DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
     "CREATE INDEX IF NOT EXISTS idx_agent_bugs_day ON agent_bug_reports (created_at DESC)",
+    # v246: سجل العمليات — كل أمر وفهمه وأدواته ونتيجته وتحققه
+    """CREATE TABLE IF NOT EXISTS agent_logs (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER,
+    user_name VARCHAR(120) DEFAULT '',
+    channel VARCHAR(10) NOT NULL DEFAULT 'text',
+    input_text TEXT NOT NULL DEFAULT '',
+    interpretation TEXT NOT NULL DEFAULT '',
+    tools TEXT NOT NULL DEFAULT '',
+    steps TEXT NOT NULL DEFAULT '',
+    result VARCHAR(12) NOT NULL DEFAULT 'success',
+    verified BOOLEAN NOT NULL DEFAULT FALSE,
+    reply TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    conversation_id BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+    "CREATE INDEX IF NOT EXISTS idx_agent_logs_day ON agent_logs (created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_logs_result ON agent_logs (result, created_at DESC)",
+    # v246: التعلم من التصحيحات — «أقصد X وليس Y» واختيار المرشحين
+    """CREATE TABLE IF NOT EXISTS agent_corrections (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER,
+    spoken VARCHAR(120) NOT NULL,
+    actual VARCHAR(120) NOT NULL,
+    scope VARCHAR(12) NOT NULL DEFAULT 'product',
+    hits INTEGER NOT NULL DEFAULT 1,
+    source VARCHAR(12) NOT NULL DEFAULT 'pick',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (spoken, actual))""",
+    # v246: إصدارات الوكيل المستقلة — سجل + لقطات قابلة للرجوع
+    """CREATE TABLE IF NOT EXISTS agent_versions (
+    id BIGSERIAL PRIMARY KEY,
+    version VARCHAR(20) NOT NULL,
+    file_sha256 VARCHAR(64) NOT NULL,
+    snapshot BYTEA,
+    notes TEXT NOT NULL DEFAULT '',
+    test_report TEXT NOT NULL DEFAULT '',
+    status VARCHAR(14) NOT NULL DEFAULT 'active',
+    approved_by INTEGER,
+    approved_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+    "CREATE INDEX IF NOT EXISTS idx_agent_versions_sha ON agent_versions (file_sha256)",
+    # v246: مقترحات تحديث الوكيل — تُعرض في المحادثة ولا تُطبق إلا بموافقة المالك
+    """CREATE TABLE IF NOT EXISTS agent_update_proposals (
+    id BIGSERIAL PRIMARY KEY,
+    title VARCHAR(200) NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    problems TEXT NOT NULL DEFAULT '',
+    tests TEXT NOT NULL DEFAULT '',
+    target_version VARCHAR(20) DEFAULT '',
+    status VARCHAR(12) NOT NULL DEFAULT 'draft',
+    proposed_by INTEGER,
+    approved_by INTEGER,
+    approved_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+    "CREATE INDEX IF NOT EXISTS idx_agent_proposals ON agent_update_proposals (status, created_at DESC)",
 ]
 
 
@@ -477,14 +549,30 @@ def _name_tokens(q):
 def _product_aliases():
     """أسماء مستعارة اختيارية يضبطها المالك في إعدادات التطبيق (app_settings،
     مفتاح leroi_ai.aliases بصيغة JSON {"اسم منطوق": "اسم أصلي"}).
-    إن غابت أو فسدت — لا شيء يتعطل."""
+    إن غابت أو فسدت — لا شيء يتعطل.
+    v246: تُدمج فوقها تصحيحات التعلم من agent_corrections (المنطوق ← الأصلي)
+    مرتبة بعدد التكرار — إعدادات المالك تبقى الأسبق دائماً."""
     raw = _get_setting("leroi_ai.aliases", "{}")
+    d = {}
     try:
-        d = json.loads(raw if isinstance(raw, str) and raw.strip() else "{}")
-        return {str(k).strip(): str(v).strip() for k, v in d.items()
-                if str(k).strip() and str(v).strip()} if isinstance(d, dict) else {}
+        j = json.loads(raw if isinstance(raw, str) and raw.strip() else "{}")
+        if isinstance(j, dict):
+            d = {str(k).strip(): str(v).strip() for k, v in j.items()
+                 if str(k).strip() and str(v).strip()}
     except Exception:
-        return {}
+        d = {}
+    try:
+        rows = _q("SELECT spoken, actual FROM agent_corrections "
+                  "WHERE scope IN ('product','general') "
+                  "ORDER BY hits DESC, id DESC LIMIT 200", fetch="all") or []
+        for r in rows:
+            sp = str(r.get("spoken") or "").strip()
+            ac = str(r.get("actual") or "").strip()
+            if sp and ac:
+                d.setdefault(sp, ac)
+    except Exception as e:
+        _LOG.warning("%s corrections merge skipped: %r", MARKER, e)
+    return d
 
 
 _PRODUCT_NAME_CACHE = {"ts": 0.0, "rows": []}
@@ -846,11 +934,19 @@ def _t_add_product(a, user):
            "VALUES (%s, 'add', %s, %s, %s)",
            (row["id"], qty, user.get("id") or 0,
             "إضافة سلعة جديدة عبر Le Roi AI" + ((" — الفئة " + cat) if cat else "")))
-    verified = bool(row) and int(row["quantity"]) == qty
+    # v246: التحقق يشمل الفئة نفسها — إضافة داخل Motif/Pierre يجب أن تُسجل في فئتها
     cat_val = ((row.get("category") if row else None) or cat or "").strip()
+    qty_ok = bool(row) and int(row.get("quantity") or 0) == qty
+    cat_ok = _category_matches(row, cat)
+    verified = qty_ok and cat_ok
+    if row and qty_ok and not cat_ok:
+        return {"ok": False, "verified": False, "product": row, "category": cat_val,
+                "error": ("أُضيفت السلعة «%s» لكنها سُجلت خارج فئتها المطلوبة: المسجَّل «%s» والمطلوب «%s» — "
+                          "لا نجاح قبل التصحيح من واجهة التطبيق."
+                          % (name, cat_val or "بدون فئة", str(cat).strip()))}
     cat_note = (" — الفئة: %s" % cat_val) if cat_val else ""
     return {"ok": verified, "verified": verified, "product": row,
-            "category": cat,
+            "category": cat_val,
             "message": ("تمت الإضافة والتحقق — الكمية: %s%s"
                         % ((row or {}).get("quantity"), cat_note))
                        if verified else "أُضيفت السلعة لكن تعذر التحقق النهائي — راجع واجهة التطبيق"}
@@ -1026,6 +1122,19 @@ def _t_product_edit(a, user):
     after = _q("SELECT id, name, location, selling_price, minimum_stock, palette_boxes "
                "FROM products WHERE id = %s", (pid,), fetch="one")
     verified = bool(after) and after["name"] == name
+    # v246: التحقق يشمل كل حقل مرَّر فعلاً — لا نجاح على الاسم وحده
+    if verified and a.get("location") is not None:
+        verified = verified and str(after.get("location") or "") == str(a["location"]).strip()[:200]
+    if verified and a.get("price") is not None:
+        try:
+            _pv = round(float(str(a["price"]).replace(",", ".")), 2)
+            verified = verified and abs(float(after.get("selling_price") or 0) - _pv) < 0.01
+        except (TypeError, ValueError):
+            verified = False
+    if verified and a.get("minimum_stock") is not None:
+        verified = verified and int(after.get("minimum_stock") or 0) == int(a["minimum_stock"])
+    if verified and a.get("palette") is not None:
+        verified = verified and int(after.get("palette_boxes") or 0) == int(a["palette"])
     return {"ok": verified, "verified": verified, "product": after,
             "old_name": cur["name"],
             "message": ("تم تعديل السلعة والتحقق ✅ — «%s» أصبحت «%s»"
@@ -1048,16 +1157,26 @@ def _t_product_archive(a, user):
         return {"ok": False, "error": ("السلعة محذوفة مسبقاً" if arch else "السلعة حية بالفعل")}
     if arch:
         _x("UPDATE products SET archived = TRUE WHERE id = %s", (pid,))
-        return {"ok": True, "verified": True, "product": row["name"], "archived": True,
-                "message": "حُذفت السلعة «%s» من القوائم — سجل حركتها محفوظ ويمكن استعادتها"
-                           % row["name"]}
+        # v246: نجاح مُتحقق — قراءة فورية بعد الكتابة، لا إعلان على الثقة
+        chk = _q("SELECT id, name, archived FROM products WHERE id = %s", (pid,), fetch="one")
+        verified = bool(chk) and bool(chk.get("archived"))
+        return {"ok": verified, "verified": verified,
+                "product": (chk or row).get("name") or row["name"], "archived": True,
+                "message": ("حُذفت السلعة «%s» من القوائم والتحقق يؤكد إخفاءها — سجل حركتها محفوظ ويمكن استعادتها"
+                            % ((chk or row).get("name") or row["name"])) if verified
+                           else "حاول الحذف لكن التحقق لم يؤكد التغيير — راجع واجهة التطبيق فوراً"}
     dup = _q("SELECT id FROM products WHERE LOWER(TRIM(name)) = LOWER(TRIM(%s)) "
              "AND id <> %s AND NOT archived LIMIT 1", (row["name"], pid), fetch="one")
     if dup:
         return {"ok": False, "error": "لا يمكن الاستعادة: توجد سلعة حية بنفس الاسم — عدّل الاسم أولاً"}
     _x("UPDATE products SET archived = FALSE WHERE id = %s", (pid,))
-    return {"ok": True, "verified": True, "product": row["name"], "archived": False,
-            "message": "استُعيدت السلعة «%s» إلى قوائم المخزون ✅" % row["name"]}
+    chk = _q("SELECT id, name, archived FROM products WHERE id = %s", (pid,), fetch="one")
+    verified = bool(chk) and not bool(chk.get("archived"))
+    return {"ok": verified, "verified": verified,
+            "product": (chk or row).get("name") or row["name"], "archived": False,
+            "message": ("استُعيدت السلعة «%s» إلى قوائم المخزون والتحقق يؤكد ✅"
+                        % ((chk or row).get("name") or row["name"])) if verified
+                       else "حاولت الاستعادة لكن التحقق لم يؤكد — راجع واجهة التطبيق فوراً"}
 
 
 def _t_stock_reconcile(a, user):
@@ -1176,13 +1295,20 @@ def _t_undo_movement(a, user):
     _x("UPDATE products SET quantity = quantity + %s WHERE id = %s", (delta, t["product_id"]))
     _x("DELETE FROM transactions WHERE id = %s", (mid,))
     after = _q("SELECT name, quantity FROM products WHERE id = %s", (t["product_id"],), fetch="one")
-    return {"ok": True, "verified": bool(after),
+    # v246: التحقق الصارم — القيد محذوف فعلاً + الكمية رُدّت بالمقدار المتوقع بالضبط
+    gone = _q("SELECT COUNT(*) AS n FROM transactions WHERE id = %s", (mid,), fetch="one") or {}
+    _expected = int((prod or {}).get("quantity") or 0) + delta
+    verified = (bool(after)
+                and int(after.get("quantity") or 0) == _expected
+                and int((gone or {}).get("n") or 0) == 0)
+    return {"ok": verified, "verified": verified,
             "undone": {"id": mid, "type": t["type"], "quantity": qty,
                        "product": (prod or {}).get("name")},
             "product": (prod or {}).get("name"),
             "quantity_now": (after or {}).get("quantity"),
             "message": ("أُلغيت الحركة ورُدّت الكمية — «%s» الآن %s، كأنها لم تُسجَّل ✓"
-                        % ((after or {}).get("name"), (after or {}).get("quantity")))}
+                        % ((after or {}).get("name"), (after or {}).get("quantity")))
+                       if verified else "أُلغيت الحركة لكن التحقق لم يطابق المتوقع — راجع واجهة التطبيق فوراً"}
 
 
 def _t_conflicts(a, user):
@@ -2281,7 +2407,7 @@ def _capabilities_digest(user):
 
 def _system_prompt(user):
     """نص النظام الكامل لهذا المستخدم — القواعد العامة + قدراته الحقيقية فقط."""
-    return _SYSTEM_CORE + "\nقدراتك الآن:\n" + _capabilities_digest(user)
+    return _SYSTEM_CORE + _INTEGRITY_CORE + "\nقدراتك الآن:\n" + _capabilities_digest(user)
 
 
 # ═══════════════ 9) محرك القواعد المحلي (بلا نموذج — يعمل دائماً) ═══════════════
@@ -2341,13 +2467,20 @@ def _extract_product_name(text):
 
 
 async def _safe_tool(name, args, user):
-    """تنفيذ أداة بحماية كاملة من الأعطال — أي انفجار يتحول لرسالة عربية منظمة."""
+    """تنفيذ أداة بحماية كاملة من الأعطال — أي انفجار يتحول لرسالة عربية منظمة.
+    v246: كل خطوة تُسجَّل في سياق سجل العمليات، وبوابة _enforce_verified تمنع
+    إعلان نجاح أي كتابة لم يُتحقق منها من قاعدة البيانات فعلياً."""
     try:
-        return await run_tool(name, args, user)
+        res = await run_tool(name, args, user)
+        res = _enforce_verified(name, res)
+        _log_step(name, res)
+        return res
     except AgentError as e:
+        _log_step(name, {"ok": False, "error": str(e)})
         return {"ok": False, "error": str(e)}
     except Exception as e:
         _LOG.warning("%s safe-tool %s crashed: %r", MARKER, name, e)
+        _log_step(name, {"ok": False, "error": "تعذر تنفيذ العملية على قاعدة البيانات"})
         return {"ok": False, "error": "تعذر تنفيذ العملية على قاعدة البيانات"}
 
 
@@ -2369,7 +2502,7 @@ _PENDING_TTL = 300     # ثواني — بعدها تُنسى العملية ا�
 
 _RX_YES = re.compile(r"^\s*(نعم|اجل|أجل|اكيد|أكيد|اوك|أوكي|ok|yes|نفذ|أكد|اكد|قبول|وافق)", re.I)
 _RX_NO = re.compile(r"^\s*(لا|لأ|الغاء|إلغاء|الغ|إلغ|الغي|إلغي|لا تنفذ|لا تضف|cancel|no)", re.I)
-_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف|أرجع|ارجع|رجّع|رجع|أعد|اعد)"
+_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف|أرجع|ارجع|رجّع|رجع|أعد|اعد|سجّل|سجل)"
 _OUT_VB = r"(?:أخرج|اخرج|اطرح|اسحب|نقص|انقص|احذف|حذف|قلل)"
 _UNITS = r"(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو|كيلوغرام|كغ|لتر|m2|م2|palette|pallets?|باليت|بلات)"
 _RX_PALU = re.compile(r"(\d+)\s*(?:palette|pallets?|باليت|بلات)", re.I)  # v245: عدد الـ palette المنطوق
@@ -2985,6 +3118,9 @@ async def _local_engine(text, user):
             if 1 <= idx <= len(pend["choices"]):
                 ch = pend["choices"][idx - 1]
                 _PENDING.pop(uid, None)
+                # v246: التعلم من الاختيار — النطق الذي قاله يرتبط باسمه الأصلي
+                _remember_correction(uid, str(pend.get("spoken") or ""),
+                                     str(ch.get("name") or ""), scope="product", source="pick")
                 _pa = {"product_id": ch["id"], "direction": pend["direction"],
                        "quantity": pend["qty"],
                        "reason": ("إضافة" if pend["direction"] == "in" else "إخراج") + " عبر Le Roi AI"}
@@ -3045,6 +3181,17 @@ async def _local_engine(text, user):
             return await _local_write_confirm(
                 "agent_stock_move", _args, user, prods[0].get("name") or name)
         if not prods:
+            # v246: بلا رفض مباشر — أقرب التفسيرات المحتملة مطابقةً صوتية واسأل
+            sugg = await _suggestions_for(name, user, 3)
+            if sugg:
+                _PENDING[uid] = {"kind": "await_pick", "choices": sugg, "qty": qty,
+                                 "direction": direction, "pu": 0, "ts": time.time(),
+                                 "spoken": name}
+                listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
+                                    % (i + 1, p.get("name"), p.get("id"), p.get("quantity"))
+                                    for i, p in enumerate(sugg))
+                return ("لم أجد تطابقاً واضحاً لـ«%s» — هل تقصد أحد هذه؟ اكتب الرقم (أو «إلغاء»):\n%s"
+                        % (name, listing)), ["agent_search_products"]
             # v239: بلا ادعاء «غير موجود» قاطعاً — توضيح مع باب الإضافة الصريحة فقط
             return ("لم أتعرف على سلعة قريبة من «%s». قل الاسم مرة أخرى أو اكتبه كما هو "
                     "على العلبة (العلامة واللون والقياس)، أو اطلب إضافته سلعة جديدة "
@@ -3060,7 +3207,8 @@ async def _local_engine(text, user):
         if _mpu2 and direction == "in":
             _pu_pick = int(_mpu2.group(1))
         _PENDING[uid] = {"kind": "await_pick", "choices": prods[:5], "qty": qty,
-                         "direction": direction, "pu": _pu_pick, "ts": time.time()}
+                         "direction": direction, "pu": _pu_pick, "ts": time.time(),
+                         "spoken": name}
         return "وجدت عدة سلع%s تناسب «%s» — بأي نعمل؟ اكتب الرقم (أو «إلغاء»):\n%s" \
                % (note, name, listing), ["agent_search_products"]
     # 4) كتابة: سلعة جديدة
@@ -3200,7 +3348,7 @@ async def _run_soft(bot, fn, *args, default=None, reseed=False, **kwargs):
         return default
 
 
-async def handle_message(user, text, conv_id=None):
+async def _handle_message_core(user, text, conv_id=None):
     """دورة كاملة: تاب → حصص → محادثة → نموذج/قواعد → أدوات → حفظ → رد.
     v236.1: أي فشل في طبقة النموذج أو التخزين يُخفَّض حدةً — المستخدم يتلقى
     رداً دائماً، والحفظ يتوقف مؤقتاً بدل الخطأ العام «خلل غير متوقع»."""
@@ -3235,6 +3383,21 @@ async def handle_message(user, text, conv_id=None):
                 await _run_soft(bot, _db_add_msg, conv_id, "agent", reply)
                 await _run_soft(bot, _db_usage_log, uid, conv_id, used_model,
                                 "local", 0, 0)
+                await _run_soft(bot, _db_touch_conv, conv_id)
+            return {"reply": reply, "conversation_id": conv_id or 0, "tools": used_tools,
+                    "engine": "local", "provider": used_prov, "model": used_model,
+                    "tokens": {"in": 0, "out": 0}}
+        # v246: أوامر التعلم وإدارة الوكيل — محلية دائماً قبل النموذج (المحركان معاً)
+        try:
+            quick2 = await _agent_mgmt_intercept(text, user)
+        except Exception as _me:
+            _LOG.warning("%s mgmt intercept failed (continue normal): %r", MARKER, _me)
+            quick2 = None
+        if quick2:
+            reply = quick2["reply"]
+            used_tools.extend([t for t in quick2.get("tools", []) if t])
+            if conv_id:
+                await _run_soft(bot, _db_add_msg, conv_id, "agent", reply)
                 await _run_soft(bot, _db_touch_conv, conv_id)
             return {"reply": reply, "conversation_id": conv_id or 0, "tools": used_tools,
                     "engine": "local", "provider": used_prov, "model": used_model,
@@ -3500,6 +3663,7 @@ async def _h_voice(request):
     transcript = clean_text(transcript, 500)
     if not transcript or transcript == "[غير مفهوم]":
         return _json({"ok": False, "error": "لم أستطع فهم الصوت — اقترب من الميكروفون وأعد المحاولة"}, 422)
+    _LOG_CH.set("voice")   # v246: قناة الصوت للسجل — بلا أي تغيير في توقيع handle_message
     try:
         out = await handle_message(user, transcript, conv_id)
         return _json({"ok": True, "transcript": transcript, **out})
@@ -3936,7 +4100,8 @@ def _app_apk_path():
     if p and os.path.isfile(p):
         return p
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ("latest.apk", "LeRoi-AI-Assistant-v1.5.apk",
+    # v246: app_latest.apk هو الاسم الكنسي في المستودع — يُخدم أولاً
+    for name in ("app_latest.apk", "latest.apk", "LeRoi-AI-Assistant-v1.5.apk",
                  "LeRoi-AI-Assistant-v1.2.apk", "LeRoi-AI-Assistant.apk"):
         cand = os.path.join(here, name)
         if os.path.isfile(cand):
@@ -4008,11 +4173,708 @@ async def _h_app_apk(request):
     from aiohttp import web
     p = _app_apk_path()
     if not p:
-        return _json({"error": "ملف APK غير مرفوع على الخادم — ضع LeRoi-AI-Assistant-v1.5.apk "
-                               "(أو latest.apk) بجانب leroi_ai.py أو اضبط LEROI_APK_PATH"}, 404)
+        return _json({"error": "ملف APK غير مرفوع على الخادم — ضع app_latest.apk "
+                               "بجانب leroi_ai.py (الاسم الكنسي في المستودع) أو اضبط LEROI_APK_PATH"}, 404)
     return web.FileResponse(p, headers={
         "Content-Type": "application/vnd.android.package-archive",
         "Content-Disposition": "attachment; filename=LeRoi-AI-Assistant.apk"})
+
+
+# ═══════════════ v246: سجل العمليات + نزاهة التنفيذ + التعلم + إصدارات الوكيل ═══════════════
+# أربع منظومات جراحية فوق v245 — أي فشل فيها يعود لسلوك v245 كما هو:
+#  1) سجل العمليات: كل أمر يُسجَّل (فهم الوكيل + الأدوات + الخطوات + النتيجة + التحقق)
+#     ويُعرض ويُصدَّر من /logs و /api/agent/logs — فشل التسجيل لا يمس الإجابة أبداً.
+#  2) نزاهة التنفيذ: بوابة _enforce_verified تمنع إعلان نجاح أي كتابة لم تُتحقق من قاعدة البيانات.
+#  3) الفهم والتعلم: تصحيحات «أقصد X وليس Y» واختيار المرشحين تتعلم في agent_corrections
+#     وتدخل المطابقة الصوتية — اقتراح تفسيرات بدل الرفض — بلا أي تعديل على المخزون.
+#  4) إصدارات الوكيل المستقلة: سجل + لقطات قابلة للرجوع + اقتراح تحديث داخل المحادثة
+#     لا يُطبق إلا بموافقة المالك الصريحة — منفصل تماماً عن مسار تحديث التطبيق.
+
+import contextvars
+import gzip
+import hashlib
+
+_WRITE_TOOLS = {"agent_stock_move", "agent_add_product", "agent_product_edit",
+                "agent_product_archive", "agent_stock_reconcile", "agent_undo_movement",
+                "agent_invoice_create", "agent_alias_set"}
+
+# قواعد نزاهة إلزامية تُلحق بتعليمات النموذج في كل دورة
+_INTEGRITY_CORE = (
+    "\nقواعد نزاهة التنفيذ (v246 — إلزامية):\n"
+    "- لا تعلن نجاح أي عملية كتابة إلا إذا حملت نتيجة الأداة verified=true؛ خلاف ذلك قل "
+    "إن العملية غير مُثبَتة بعد واطلب مراجعة واجهة التطبيق.\n"
+    "- انقل تحذيرات الأداة كما هي (فئة مسجلة خارج مكانها، كمية غير مطابقة، تحقق ناقص) دون تلطيف.\n"
+    "- عند عدم فهم الطلب لا ترفض مباشرة: اقترح أقرب تفسير أو تفسيرين واسأل المستخدم أيها يقصد.\n"
+    "- إذا صحح المستخدم اسماً («أقصد X وليس Y») أكد أنك تعلمته، ووضّح أن التعلم لا يغيّر بيانات المخزون أبداً.\n"
+)
+
+_LOG_CTX = contextvars.ContextVar("leroi_log_steps", default=None)
+_LOG_CH = contextvars.ContextVar("leroi_log_channel", default="")
+
+
+def _log_step(tool, res):
+    """سجّل خطوة أداة واحدة في سياق الرسالة الحالية — لا ترفع استثناءً أبداً."""
+    try:
+        buf = _LOG_CTX.get()
+        if buf is None:
+            return
+        res = res if isinstance(res, dict) else {}
+        buf.append({
+            "tool": str(tool)[:60],
+            "ok": bool(res.get("ok")),
+            "verified": bool(res.get("verified")),
+            "err": str(res.get("error") or "")[:160],
+        })
+    except Exception:
+        pass
+
+
+def _enforce_verified(name, res):
+    """بوابة منع النجاح الوهمي (v246): أداة كتابة تعيد ok دون verified حقيقي
+    تُقلب فشلاً صريحاً — لا رسائل نجاح إلا على قراءة تحقق فعلية من القاعدة."""
+    try:
+        if not isinstance(res, dict) or name not in _WRITE_TOOLS:
+            return res
+        if res.get("ok") and "verified" not in res and not res.get("need_confirm"):
+            res["ok"] = False
+            res["verified"] = False
+            res["error"] = ("نُفذت العملية ظاهرياً لكن التحقق من قاعدة البيانات لم يكتمل — "
+                            "لا يمكن إعلان النجاح؛ راجع واجهة التطبيق.")
+            _LOG.warning("%s write tool %s announced success without verification — blocked",
+                         MARKER, name)
+        return res
+    except Exception:
+        return res
+
+
+def _category_matches(row, expected):
+    """v246: هل السجل المقروء بعد الكتابة في الفئة المطلوبة فعلاً؟
+    غياب عمود الفئة أو غياب فئة مطلوبة = مطابقة (لا شيء للتحقق منه)."""
+    if not row:
+        return False
+    try:
+        if not _products_has_category() or not str(expected or "").strip():
+            return True
+        got = str(row.get("category") or "").strip().lower()
+        return got == str(expected).strip().lower()
+    except Exception:
+        return False
+
+
+def _remember_correction(uid, spoken, actual, scope="product", source="pick"):
+    """تعلم تصحيح واحد (المنطوق ← الأصلي) في agent_corrections — تغذية المطابقة
+    الصوتية فقط: لا يعدل أي بيانات مخزون ولا أي قاعدة عمل أبداً."""
+    try:
+        sp = clean_text(str(spoken or ""), 120)
+        ac = clean_text(str(actual or ""), 120)
+        if len(sp) < 2 or len(ac) < 2 or sp == ac:
+            return
+        _x("INSERT INTO agent_corrections (user_id, spoken, actual, scope, hits, source) "
+           "VALUES (%s, %s, %s, %s, 1, %s) "
+           "ON CONFLICT (spoken, actual) DO UPDATE SET hits = agent_corrections.hits + 1",
+           (uid, sp, ac, scope, source))
+        _SET_CACHE["v"] = 0.0
+    except Exception as e:
+        _LOG.warning("%s correction learn skipped: %r", MARKER, e)
+
+
+def _norm_ar(s):
+    """تطبيع عربي خفيف (همزات/تاء/ألف ممدودة/تشكيل) — للبحث داخل السجلات."""
+    try:
+        s = str(s or "")
+        for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي"),
+                     ("ؤ", "و"), ("ئ", "ي"), ("ـ", "")):
+            s = s.replace(a, b)
+        return re.sub(r"[\u064B-\u065F]", "", s)
+    except Exception:
+        return str(s or "")
+
+
+def _log_op(user, channel, text, out, steps, dur, conv_id, kind=None):
+    """سجّل عملية كاملة في agent_logs — فشل التسجيل لا يمس الإجابة أبداً."""
+    try:
+        out = out if isinstance(out, dict) else {}
+        steps = steps or []
+        err = str(out.get("error") or "")
+        if kind == "error":
+            result = "error"
+        elif steps and all(not s.get("ok") for s in steps):
+            result = "fail"
+        else:
+            result = "success"
+        verified = any(s.get("verified") for s in steps)
+        tools_set = sorted({s.get("tool") or "" for s in steps} - {""})
+        tools = ",".join(tools_set) or ",".join(str(t) for t in (out.get("tools") or [])[:6])
+        interp = "engine=%s model=%s provider=%s" % (
+            out.get("engine") or "-", out.get("model") or "-", out.get("provider") or "-")
+        _x("INSERT INTO agent_logs (user_id, user_name, channel, input_text, interpretation, "
+           "tools, steps, result, verified, reply, error, duration_ms, conversation_id) "
+           "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+           (user.get("id") or 0,
+            clean_text(str(user.get("first_name") or user.get("username") or ""), 120),
+            str(channel or "text")[:10],
+            clean_text(str(text or ""), 500),
+            clean_text(interp, 200),
+            clean_text(tools, 200),
+            json.dumps(steps, ensure_ascii=False)[:1500],
+            result, verified,
+            clean_text(str(out.get("reply") or ""), 1000),
+            clean_text(err, 500),
+            int(dur * 1000), conv_id))
+    except Exception as e:
+        try:
+            _LOG.warning("%s log write skipped: %r", MARKER, e)
+        except Exception:
+            pass
+
+
+async def handle_message(user, text, conv_id=None, channel=""):
+    """v246: غلاف السجل حول الدورة الأساسية — يسجّل كل أمر (صوت/كتابة): النص، فهم
+    الوكيل (المحرك والنموذج)، الأدوات وخطواتها، النتيجة والتحقق، والمدة. التوقيع
+    القديم محفوظ تماماً — القناة تصل من مسار الصوت عبر _LOG_CH أو وسيط اختياري.
+    أي فشل يُسجَّل ثم يُرفع كما هو."""
+    t0 = time.time()
+    token = _LOG_CTX.set([])
+    ch = channel or _LOG_CH.get() or "text"
+    try:
+        out = await _handle_message_core(user, text, conv_id)
+        _log_op(user, ch, text, out, _LOG_CTX.get() or [],
+                time.time() - t0, (out or {}).get("conversation_id") or conv_id)
+        return out
+    except AgentError as ex:
+        _log_op(user, ch, text,
+                {"engine": "-", "error": str(ex), "tools": []},
+                _LOG_CTX.get() or [], time.time() - t0, conv_id, kind="error")
+        raise
+    except Exception as ex:
+        _log_op(user, ch, text,
+                {"engine": "-", "error": "%s: %s" % (type(ex).__name__, ex), "tools": []},
+                _LOG_CTX.get() or [], time.time() - t0, conv_id, kind="error")
+        raise
+    finally:
+        try:
+            _LOG_CTX.reset(token)
+        except Exception:
+            pass
+
+
+# ── الفهم والتعلم: تصحيحات صريحة + اقتراح تفسيرات بدل الرفض ──
+
+_RX_CORRECT = re.compile(
+    r"(?:أقصد|اقصد|أعني|اعني|المقصود)\s+(.+?)\s+(?:وليس|ليس|مش|مو|مشي)\s+(.+?)\s*[.!؟]*\s*$")
+_RX_ANALYZE = re.compile(r"حلل السجلات|حلّل السجلات|تحليل السجلات|راجع السجلات|تحليل الأخطاء|حلل الاخطاء")
+_RX_PREPARE = re.compile(r"جهز تحديث|جهّز تحديث|إعداد تحديث|اقترح تحديث|اقتراح تحديث")
+_RX_APPROVE_UPD = re.compile(r"وافق على التحديث رقم\s*(\d+)|أقر التحديث رقم\s*(\d+)")
+_RX_REJECT_UPD = re.compile(r"ارفض التحديث رقم\s*(\d+)|أرفض التحديث رقم\s*(\d+)")
+_RX_ROLLBACK = re.compile(r"رجّع الوكيل للإصدار السابق|تراجع عن آخر تحديث للوكيل|الإصدار السابق للوكيل|نسخة سابقة للوكيل")
+_RX_AGENT_STATE = re.compile(r"إصدار الوكيل|نسخة الوكيل|سجل إصدارات الوكيل|اصدار الوكيل")
+
+
+async def _suggestions_for(name, user, limit=3):
+    """أقرب التفسيرات المحتملة لاسم غير مفهوم — مطابقة صوتية خفيفة، بلا أي تخمين:
+    لا تُنفَّذ أي كتابة إلا بعد اختيار المستخدم الصريح برقم من القائمة."""
+    try:
+        rows = _phonetic_search(name, max(1, int(limit))) or []
+        out = []
+        for r in rows[:max(1, int(limit))]:
+            if isinstance(r, dict) and r.get("name"):
+                out.append(r)
+        return out
+    except Exception as e:
+        _LOG.warning("%s suggestions failed: %r", MARKER, e)
+        return []
+
+
+async def _rule_learn(t, user):
+    """v246: التعلم الصريح من التصحيح — «أقصد X وليس Y» يُسجل في agent_corrections
+    ويدخل المطابقة الصوتية تلقائياً للأوامر القادمة. لا يعدل المخزون أبداً."""
+    m = _RX_CORRECT.search(t)
+    if not m:
+        return None
+    actual = m.group(1).strip()
+    spoken = m.group(2).strip()
+    if len(actual) < 2 or len(spoken) < 2:
+        return None
+    _remember_correction(user.get("id") or 0, spoken, actual,
+                         scope="general", source="explicit")
+    return {"reply": ("تعلّمت: «%s» تقصد بها «%s» ✅ — سأستخدم الربط في فهم أوامرك القادمة. "
+                      "(تعلم للفهم فقط — لم يُعدَّل شيء في بيانات المخزون)"
+                      % (spoken, actual)),
+            "tools": ["agent_learn_correction"]}
+
+
+def _aggregate_logs(rows):
+    """تلخيص سجلات فترة: تصنيف النتائج + أكثر كلمات الفشل تكراراً — أساس اقتراح التحديث."""
+    counts = {"success": 0, "fail": 0, "error": 0, "total": len(rows or [])}
+    fails = []
+    for r in (rows or []):
+        res = str(r.get("result") or "")
+        if res in counts:
+            counts[res] += 1
+        if res in ("fail", "error"):
+            fails.append(r)
+    stop = set(("من على في عن مع اللي شنو واش قداه لي هذا هذه الى إلى أو او ثم قد كل "
+                "بعد قبل عند هل ما لا نعم رقم يوجد عندي كمية سلعة السلعة أضف اضف أخرج اخرج").split())
+    freq = {}
+    for r in fails:
+        for w in re.findall(r"[A-Za-z0-9\u0600-\u06FF]{3,}", _norm_ar(str(r.get("input_text") or ""))):
+            if w not in stop:
+                freq[w] = freq.get(w, 0) + 1
+        e = str(r.get("error") or "").strip()[:60]
+        if e:
+            key = "خطأ: " + e
+            freq[key] = freq.get(key, 0) + 1
+    top = sorted(freq.items(), key=lambda kv: -kv[1])[:8]
+    return {"counts": counts, "top": top}
+
+
+def _analysis_to_text(agg, days):
+    """تحويل التلخيص إلى تقرير عربي قابل للعرض داخل المحادثة."""
+    c = agg.get("counts") or {}
+    lines = ["تحليل سجل العمليات — آخر %s يوم (إجمالي %s أمر)" % (days, c.get("total", 0)),
+             "• نجاح مُتحقق: %s — فشل: %s — خطأ: %s"
+             % (c.get("success", 0), c.get("fail", 0), c.get("error", 0))]
+    top = agg.get("top") or []
+    if top:
+        lines.append("أكثر ما تعثر (نص ← تكرار):")
+        lines += ["• %s ← %s" % (k, v) for k, v in top]
+    else:
+        lines.append("لا تعثرات مسجلة في الفترة — لا حاجة لاقتراح إصلاح حالياً.")
+    return "\n".join(lines)
+
+
+async def _agent_mgmt_intercept(t, user):
+    """أوامر التعلم وإدارة الوكيل v246 — محلية دائماً في المحركين. إدارة الوكيل
+    للمالك فقط، ومنفصلة تماماً عن مسار تحديث التطبيق (app_version.json/APK):
+    لا اقتراح هنا يرفع إصدار التطبيق ولا يلامس ملفاته إطلاقاً."""
+    learned = await _rule_learn(t, user)
+    if learned:
+        return learned
+    if not (_RX_ANALYZE.search(t) or _RX_PREPARE.search(t) or _RX_APPROVE_UPD.search(t)
+            or _RX_REJECT_UPD.search(t) or _RX_ROLLBACK.search(t) or _RX_AGENT_STATE.search(t)):
+        return None
+    owner = _is_owner_level(user)
+    if not owner:
+        return {"reply": "إدارة سجلات وإصدارات الوكيل متاحة للمالك فقط.", "tools": []}
+
+    m = _RX_APPROVE_UPD.search(t)
+    if m:
+        pid = int(m.group(1) or m.group(2))
+        row = _q("SELECT id, title, status, target_version FROM agent_update_proposals "
+                 "WHERE id = %s", (pid,), fetch="one")
+        if not row:
+            return {"reply": "لا يوجد اقتراح تحديث بالرقم %s — اكتب «حلل السجلات» ثم «جهّز تحديثاً» أولاً." % pid,
+                    "tools": []}
+        if str(row.get("status")) in ("approved", "deployed"):
+            return {"reply": "الاقتراح #%s معتمد مسبقاً — التطبيق يتم برفع ملف الوكيل المحدَّث إلى مكانه في المستودع وإعادة النشر." % pid,
+                    "tools": []}
+        _x("UPDATE agent_update_proposals SET status='approved', approved_by=%s, approved_at=NOW() "
+           "WHERE id=%s", (user.get("id") or 0, pid))
+        return {"reply": ("اعتمدتَ الاقتراح #%s «%s» ✅ — الهدف: إصدار الوكيل %s\n"
+                          "خطوات التطبيق (لا كتابة ذاتية مني على الإنتاج أبداً):\n"
+                          "1) ارفع ملف leroi_ai.py المحدَّث إلى مكانه في المستودع.\n"
+                          "2) Render يعيد النشر تلقائياً، وعند الإقلاع يُسجَّل الإصدار الجديد في سجل الإصدارات مع لقطة قابلة للرجوع.\n"
+                          "3) تحقق بعد النشر: اكتب «إصدار الوكيل» أو افتح صفحة /logs.") %
+                       (pid, row.get("title"), row.get("target_version") or "التالي"),
+                "tools": ["agent_update_approve"]}
+
+    m = _RX_REJECT_UPD.search(t)
+    if m:
+        pid = int(m.group(1))
+        _x("UPDATE agent_update_proposals SET status='rejected' WHERE id=%s", (pid,))
+        return {"reply": "رُفض الاقتراح #%s — لن يُطبق، وتبقى نسخة الوكيل الحالية كما هي." % pid,
+                "tools": ["agent_update_reject"]}
+
+    if _RX_ROLLBACK.search(t):
+        rows = _q("SELECT id, version, status, file_sha256, created_at FROM agent_versions "
+                  "ORDER BY id DESC LIMIT 5", fetch="all") or []
+        if len(rows) < 2:
+            return {"reply": "لا توجد نسخة سابقة مسجلة بعد في سجل الإصدارات.", "tools": []}
+        listing = "\n".join("• #%s — %s (%s) — %s"
+                            % (r.get("id"), r.get("version"),
+                               "الفعالة" if r.get("status") == "active" else "أرشيف",
+                               r.get("file_sha256", "")[:12]) for r in rows[:3])
+        prev = next((r for r in rows if r.get("status") != "active"), None)
+        if not prev:
+            return {"reply": "لا توجد نسخة سابقة قابلة للرجوع الآن.\n" + listing, "tools": []}
+        return {"reply": ("الرجوع للإصدار السابق — نسخة جاهزة للتنزيل (للمالك):\n"
+                          "%s\n"
+                          "نزّل ملف النسخة السابقة: /api/agent/update/file?id=%s\n"
+                          "ثم ارفعه مكان leroi_ai.py في المستودع — عند إعادة النشر يُعاد تسجيله تلقائياً كنسخة فعالة، "
+                          "وسجل الإصدارات يحتفظ بالحالة الكاملة.") % (listing, prev.get("id")),
+                "tools": ["agent_rollback"]}
+
+    if _RX_ANALYZE.search(t):
+        rows = _q("SELECT result, input_text, error FROM agent_logs "
+                  "WHERE created_at >= NOW() - make_interval(days => %s) "
+                  "ORDER BY id DESC LIMIT 2000", (14,), fetch="all") or []
+        agg = _aggregate_logs(rows)
+        rep = _analysis_to_text(agg, 14)
+        _x("INSERT INTO agent_update_proposals (title, summary, problems, target_version, status, proposed_by) "
+           "VALUES (%s, %s, %s, %s, 'draft', %s)",
+           ("تحليل سجلات %s" % AGENT_VERSION,
+            rep, "\n".join("• %s ← %s" % (k, v) for k, v in (agg.get("top") or [])),
+            "", user.get("id") or 0))
+        return {"reply": (rep + "\n\nحُفظ التحليل كمسودة — لتحويله اقتراح تحديث رسمي مع ملخص التغييرات "
+                          "والمشاكل والاختبارات اكتب: «جهّز تحديثاً»"), "tools": ["agent_analyze_logs"]}
+
+    if _RX_PREPARE.search(t):
+        draft = _q("SELECT id, summary, problems FROM agent_update_proposals "
+                   "WHERE status='draft' ORDER BY id DESC LIMIT 1", fetch="one")
+        if not draft:
+            return {"reply": "لا توجد مسودة تحليل — اكتب «حلل السجلات» أولاً فيُعدّ التحليل من آخر أسبوعين.",
+                    "tools": []}
+        nxt = "v" + str(int(AGENT_VERSION[1:]) + 1)
+        _x("UPDATE agent_update_proposals SET status='pending', target_version=%s, "
+           "tests=%s WHERE id=%s",
+           (nxt,
+            "اختبارات النسخة تُرفق مع ملف التحديث من المطوّر (battery كاملة): "
+            "نزاهة التحقق، التعلم، السجل، الإصدارات — وتُسجَّل نتائجها الفعلية عند نشر النسخة في هذا السجل.",
+            draft["id"]))
+        return {"reply": ("اقتراح تحديث الوكيل #%s — الهدف: إصدار %s (وكيل فقط، لا يمس إصدار التطبيق)\n"
+                          "• ملخص التغييرات: %s\n"
+                          "• المشاكل التي يعالجها:\n%s\n"
+                          "• نتائج الاختبارات: تُرفق كاملة مع ملف التحديث من المطوّر وتُسجَّل عند النشر.\n"
+                          "لا يُطبَّق شيء إلا بكتابتك الصريحة: «وافق على التحديث رقم %s» — وللرفض: «ارفض التحديث رقم %s».")
+                       % (draft["id"], nxt, (draft.get("summary") or "")[:300],
+                          (draft.get("problems") or "—")[:500], draft["id"], draft["id"]),
+                "tools": ["agent_prepare_update"]}
+
+    if _RX_AGENT_STATE.search(t):
+        rows = _q("SELECT id, version, status, file_sha256, created_at FROM agent_versions "
+                  "ORDER BY id DESC LIMIT 5", fetch="all") or []
+        props = _q("SELECT id, title, status, target_version FROM agent_update_proposals "
+                   "ORDER BY id DESC LIMIT 5", fetch="all") or []
+        vr = "\n".join("• #%s — %s (%s)" % (r.get("id"), r.get("version"),
+                                            "الفعالة" if r.get("status") == "active" else "أرشيف")
+                       for r in rows) or "— لا سجل بعد"
+        pr = "\n".join("• #%s — %s [%s] ← %s" % (p.get("id"), p.get("title"),
+                                                 p.get("status"), p.get("target_version") or "—")
+                       for p in props) or "— لا مقترحات"
+        return {"reply": ("إصدار الوكيل الحالي: %s (سجل مستقل عن إصدار التطبيق)\nسجل الإصدارات:\n%s\n"
+                          "مقترحات التحديث:\n%s") % (AGENT_VERSION, vr, pr),
+                "tools": ["agent_version_info"]}
+    return None
+# ── v246: مسارات السجل والإصدارات + صفحة /logs ──
+
+AGENT_FILE = os.path.abspath(__file__)
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _register_version_boot():
+    """v246: عند الإقلاع (بعد الزرع) سجّل النسخة الفعالة من leroi_ai.py في
+    agent_versions مع لقطة مضغوطة كاملة قابلة للرجوع. النسخة الفعالة = active
+    وما عداها superseded تلقائياً — ولا تسجيل مكرر إن لم يتغير الملف.
+    سجل مستقل تماماً عن إصدار التطبيق (app_version.json) — مساران منفصلان."""
+    if not os.path.isfile(AGENT_FILE):
+        return
+    sha = _file_sha256(AGENT_FILE)
+    cur = _q("SELECT id, status FROM agent_versions WHERE file_sha256 = %s LIMIT 1",
+             (sha,), fetch="one")
+    if cur:
+        if str(cur.get("status")) != "active":
+            _x("UPDATE agent_versions SET status = 'active' WHERE id = %s", (cur["id"],))
+        _x("UPDATE agent_versions SET status = 'superseded' "
+           "WHERE status = 'active' AND id <> %s", (cur["id"],))
+        return
+    try:
+        with open(AGENT_FILE, "rb") as f:
+            snap = gzip.compress(f.read(), 6)
+    except Exception:
+        snap = None
+    _x("INSERT INTO agent_versions (version, file_sha256, snapshot, notes, status) "
+       "VALUES (%s, %s, %s, %s, 'active')",
+       (AGENT_VERSION, sha, snap,
+        "v246 — سجل عمليات كامل + منع النجاح الوهمي + تعلم التصحيحات + إصدارات مستقلة"))
+    _x("UPDATE agent_versions SET status = 'superseded' "
+       "WHERE status = 'active' AND file_sha256 <> %s", (sha,))
+
+
+def _log_query_from(request):
+    """بناء استعلام سجل العمليات من معاملات التصفية — كل القيم بمعاملات %s مرمّاة."""
+    where, params = [], []
+    try:
+        days = max(1, min(365, int(request.query.get("days") or "7")))
+    except (TypeError, ValueError):
+        days = 7
+    where.append("created_at >= NOW() - make_interval(days => %s)")
+    params.append(days)
+    txt = clean_text(request.query.get("q") or "", 80)
+    if txt:
+        like = "%" + txt + "%"
+        where.append("(input_text ILIKE %s OR reply ILIKE %s OR error ILIKE %s OR tools ILIKE %s)")
+        params += [like, like, like, like]
+    res = request.query.get("result") or ""
+    if res in ("success", "fail", "error"):
+        where.append("result = %s")
+        params.append(res)
+    ch = request.query.get("channel") or ""
+    if ch in ("voice", "text"):
+        where.append("channel = %s")
+        params.append(ch)
+    try:
+        limit = max(1, min(500, int(request.query.get("limit") or "100")))
+    except (TypeError, ValueError):
+        limit = 100
+    try:
+        offset = max(0, min(100000, int(request.query.get("offset") or "0")))
+    except (TypeError, ValueError):
+        offset = 0
+    sql = ("SELECT id, user_id, user_name, channel, input_text, interpretation, tools, steps, "
+           "result, verified, reply, error, duration_ms, conversation_id, "
+           "to_char(created_at AT TIME ZONE 'Africa/Algiers', 'YYYY-MM-DD HH24:MI:SS') AS ts "
+           "FROM agent_logs WHERE " + " AND ".join(where) +
+           " ORDER BY id DESC LIMIT %s OFFSET %s")
+    params += [limit, offset]
+    return {"sql": sql, "params": params}
+
+
+async def _h_logs(request):
+    """GET /api/agent/logs — سجل العمليات ببحث وتصفية (للمالك فقط)."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request, owner=True)
+    if err:
+        return err
+    q = _log_query_from(request)
+    rows = _q(q["sql"], tuple(q["params"]), fetch="all") or []
+    return _json({"ok": True, "count": len(rows), "logs": rows})
+
+
+async def _h_logs_export(request):
+    """GET /api/agent/logs/export — تصدير السجل ملفاً قابلاً للمراجعة:
+    format=txt (افتراضي، منسّق عربي) أو csv أو json — بنفس فلاتر التصفية."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request, owner=True)
+    if err:
+        return err
+    q = _log_query_from(request)
+    q["sql"] = q["sql"].replace("LIMIT %s OFFSET %s", "LIMIT %s OFFSET %s")
+    try:
+        q["params"][-2] = max(1, min(5000, int(q["params"][-2])))
+    except Exception:
+        pass
+    rows = _q(q["sql"], tuple(q["params"]), fetch="all") or []
+    fmt = (request.query.get("format") or "txt").lower()
+    stamp = time.strftime("%Y%m%d-%H%M")
+    from aiohttp import web
+    if fmt == "json":
+        body = json.dumps(rows, ensure_ascii=False, default=str, indent=1)
+        return web.Response(body=body.encode("utf-8"), content_type="application/json",
+                            headers={"Content-Disposition":
+                                     "attachment; filename=leroi-logs-%s.json" % stamp})
+    if fmt == "csv":
+        import csv as _csv
+        import io as _io
+        buf = _io.StringIO()
+        cols = ["id", "ts", "user_name", "channel", "result", "verified",
+                "input_text", "interpretation", "tools", "steps", "reply", "error",
+                "duration_ms"]
+        w = _csv.writer(buf)
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([str(r.get(c) if r.get(c) is not None else "") for c in cols])
+        return web.Response(body=buf.getvalue().encode("utf-8-sig"), content_type="text/csv",
+                            headers={"Content-Disposition":
+                                     "attachment; filename=leroi-logs-%s.csv" % stamp})
+    out = ["سجل عمليات Le Roi AI — %s (وكيل %s) — %s سجل" % (stamp, AGENT_VERSION, len(rows)),
+           "=" * 60]
+    for r in rows:
+        out.append("[%s] #%s | %s | %s | %s%s"
+                   % (r.get("ts"), r.get("id"), r.get("user_name") or "—",
+                      "صوت" if r.get("channel") == "voice" else "كتابة",
+                      {"success": "نجاح", "fail": "فشل", "error": "خطأ"}.get(r.get("result"), r.get("result")),
+                      " | مُتحقق" if r.get("verified") else ""))
+        out.append("  الأمر: %s" % (r.get("input_text") or "—"))
+        out.append("  الفهم: %s | الأدوات: %s | المدة: %sms"
+                   % (r.get("interpretation") or "—", r.get("tools") or "—", r.get("duration_ms")))
+        if r.get("steps"):
+            try:
+                for st in json.loads(r["steps"]):
+                    out.append("   ← %s: %s%s"
+                               % (st.get("tool"), "تم" if st.get("ok") else "فشل",
+                                  (" | تحقق ✓" if st.get("verified") else "") +
+                                  ((" | " + st.get("err")) if st.get("err") else "")))
+            except Exception:
+                out.append("   ← %s" % r["steps"][:200])
+        if r.get("reply"):
+            out.append("  الرد: %s" % str(r["reply"])[:300])
+        if r.get("error"):
+            out.append("  الخطأ: %s" % r["error"])
+        out.append("-" * 60)
+    return web.Response(body="\n".join(out).encode("utf-8"), content_type="text/plain",
+                        charset="utf-8",
+                        headers={"Content-Disposition":
+                                 "attachment; filename=leroi-logs-%s.txt" % stamp})
+
+
+async def _h_agent_version(request):
+    """GET /api/agent/version — حالة إصدار الوكيل: النسخة الفعالة وسجل الإصدارات
+    والمقترحات — سجل مستقل تماماً عن إصدار تطبيق المخزون (للمالك)."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request, owner=True)
+    if err:
+        return err
+    vers = _q("SELECT id, version, file_sha256, status, notes, "
+              "to_char(created_at AT TIME ZONE 'Africa/Algiers','YYYY-MM-DD HH24:MI') AS ts "
+              "FROM agent_versions ORDER BY id DESC LIMIT 6", fetch="all") or []
+    props = _q("SELECT id, title, summary, problems, tests, target_version, status, "
+               "to_char(created_at AT TIME ZONE 'Africa/Algiers','YYYY-MM-DD HH24:MI') AS ts "
+               "FROM agent_update_proposals ORDER BY id DESC LIMIT 6", fetch="all") or []
+    return _json({"ok": True, "current": AGENT_VERSION,
+                  "app_update_path": {"kind": "android-app", "source": "app_version.json + app_latest.apk",
+                                      "separated": True, "touched_here": False},
+                  "versions": vers, "proposals": props})
+
+
+async def _h_update_file(request):
+    """GET /api/agent/update/file?id=N — تنزيل ملف نسخة وكيل من السجل (لقطة مفكوكة)
+    للرجوع أو للمقارنة — للمالك فقط. بلا id يُخدم الملف الفعلي الحالي."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request, owner=True)
+    if err:
+        return err
+    from aiohttp import web
+    sid = request.query.get("id") or ""
+    fname = "leroi_ai_%s.py" % AGENT_VERSION
+    if sid:
+        try:
+            pid = int(sid)
+        except ValueError:
+            return _json({"error": "معرف غير صالح"}, 400)
+        row = _q("SELECT version, snapshot FROM agent_versions WHERE id = %s", (pid,), fetch="one")
+        if not row or not row.get("snapshot"):
+            return _json({"error": "لا توجد لقطة محفوظة لهذه النسخة"}, 404)
+        data = gzip.decompress(bytes(row["snapshot"]))
+        fname = "leroi_ai_%s.py" % row.get("version")
+    else:
+        with open(AGENT_FILE, "rb") as f:
+            data = f.read()
+    return web.Response(body=data, content_type="text/x-python",
+                        headers={"Content-Disposition":
+                                 "attachment; filename=%s" % fname})
+
+
+_LOGS_HTML = r"""<!doctype html>
+<html dir="rtl" lang="ar"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>سجل عمليات Le Roi AI</title>
+<style>
+:root{--navy:#172540;--gold:#c9a227;--bg:#f2f5f9;--ok:#1e7d3e;--bad:#b3261e;--err:#8a4b00}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:var(--bg);color:#1a2433}
+header{background:var(--navy);color:#fff;padding:14px 18px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header h1{font-size:17px;margin:0;flex:1}
+.badge{background:var(--gold);color:#172540;border-radius:20px;padding:3px 12px;font-size:13px;font-weight:700}
+.wrap{max-width:1100px;margin:16px auto;padding:0 12px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.bar input,.bar select{padding:9px 12px;border:1px solid #c6d0dc;border-radius:10px;font-size:14px;font-family:inherit;background:#fff}
+.bar input{flex:2;min-width:180px}
+.bar button{padding:9px 16px;border:0;border-radius:10px;background:var(--navy);color:#fff;font-size:14px;font-family:inherit;cursor:pointer}
+.bar button.alt{background:#fff;color:var(--navy);border:1px solid var(--navy)}
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 2px 10px rgba(23,37,64,.08);font-size:13.5px}
+th{background:var(--navy);color:#fff;padding:9px 8px;text-align:right;white-space:nowrap}
+td{padding:8px;border-top:1px solid #e6ebf2;vertical-align:top}
+tr:hover td{background:#f8fafd}
+.tag{border-radius:12px;padding:2px 10px;font-size:12px;font-weight:700;white-space:nowrap}
+.success{background:#e2f3e8;color:var(--ok)}.fail{background:#fde8e6;color:var(--bad)}.error{background:#fff0dc;color:var(--err)}
+.ch{color:#5b6b7b;font-size:12px}
+.det{background:#f4f7fb;font-size:12.5px}
+.det div{margin:2px 0}
+#login{max-width:340px;margin:60px auto;background:#fff;border-radius:14px;padding:22px;box-shadow:0 6px 30px rgba(0,0,0,.12);text-align:center}
+#login input{width:100%;padding:10px;margin:6px 0;border:1px solid #cbd5e0;border-radius:10px;font-size:15px}
+#login button{width:100%;padding:11px;border:0;border-radius:10px;background:var(--navy);color:#fff;font-size:15px;cursor:pointer}
+#msg{color:var(--bad);font-size:13px;min-height:18px}
+.foot{color:#7a8aa0;font-size:12px;text-align:center;margin:14px 0}
+@media(max-width:640px){td,th{padding:6px 5px}.hide-s{display:none}}
+</style></head><body>
+<header><h1>📋 سجل عمليات Le Roi AI</h1><span id="ver" class="badge">…</span></header>
+<div id="login"><h2 style="margin:0 0 4px">دخول المالك</h2>
+<p style="color:#5b6b7b;font-size:13px">سجل عمليات الوكيل — للمالك فقط</p>
+<input id="u" placeholder="اسم المستخدم"><input id="p" type="password" placeholder="كلمة المرور">
+<button id="btn">دخول</button><div id="msg"></div></div>
+<div id="app" class="wrap" style="display:none">
+<div class="bar">
+<input id="q" placeholder="بحث في الأوامر والردود والأخطاء…">
+<select id="result"><option value="">كل النتائج</option><option value="success">نجاح</option><option value="fail">فشل</option><option value="error">خطأ</option></select>
+<select id="channel"><option value="">القناتان</option><option value="voice">صوت</option><option value="text">كتابة</option></select>
+<select id="days"><option value="1">آخر 24 ساعة</option><option value="7" selected>آخر 7 أيام</option><option value="30">آخر 30 يوماً</option><option value="90">آخر 90 يوماً</option></select>
+<button onclick="load(0)">عرض</button>
+<button class="alt" onclick="exp('txt')">تصدير TXT</button>
+<button class="alt" onclick="exp('csv')">تصدير CSV</button>
+</div>
+<div style="overflow-x:auto">
+<table id="tb"><thead><tr>
+<th>الوقت</th><th>المستخدم</th><th>القناة</th><th>الأمر</th><th>الأدوات</th><th>النتيجة</th><th class="hide-s">المدة</th>
+</tr></thead><tbody id="rows"></tbody></table></div>
+<p class="foot">سجل مستقل عن إصدار تطبيق المخزون — تحديثات الوكيل لا ترفع إصدار التطبيق ولا العكس.</p>
+</div>
+<script>
+var TOK=function(){try{return localStorage.getItem("ceram_sess")||""}catch(e){return""}};
+function hdr(){return{"Content-Type":"application/json","X-Session-Token":TOK()}}
+function esc(s){var d=document.createElement("div");d.textContent=String(s==null?"":s);return d.innerHTML}
+function req(path,cb){fetch(path,{headers:hdr()}).then(function(r){
+if(r.status===401||r.status===403){document.getElementById("login").style.display="block";document.getElementById("app").style.display="none";return}
+return r.json().then(function(d){cb(d)})}).catch(function(){alert("تعذر الاتصال بالخادم")})}
+function load(off){var q="/api/agent/logs?limit=150&offset="+(off||0)+"&days="+document.getElementById("days").value
+var t=document.getElementById("q").value.trim();if(t)q+="&q="+encodeURIComponent(t)
+var rs=document.getElementById("result").value;if(rs)q+="&result="+rs
+var ch=document.getElementById("channel").value;if(ch)q+="&channel="+ch
+req(q,function(d){var tb=document.getElementById("rows");tb.innerHTML=""
+(d.logs||[]).forEach(function(L){var tr=document.createElement("tr");tr.style.cursor="pointer"
+tr.onclick=function(){var n=document.getElementById("d"+L.id);n.style.display=(n.style.display=="none"?"":"none")}
+tr.innerHTML="<td class='ch'>"+esc(L.ts)+"</td><td>"+esc(L.user_name||"—")+"</td>"+
+"<td class='ch'>"+(L.channel=="voice"?"🎤 صوت":"⌨ كتابة")+"</td>"+
+"<td style='max-width:260px'>"+esc(L.input_text)+"</td>"+
+"<td class='ch' style='max-width:140px'>"+esc(L.tools||"—")+"</td>"+
+"<td><span class='tag "+esc(L.result)+"'>"+({success:"نجاح",fail:"فشل",error:"خطأ"}[L.result]||esc(L.result))+(L.verified?" ✓":"")+"</span></td>"+
+"<td class='ch hide-s'>"+esc(L.duration_ms)+"ms</td>"
+tb.appendChild(tr)
+var st="";try{JSON.parse(L.steps||"[]").forEach(function(s){st+="<div>← "+esc(s.tool)+": "+(s.ok?"تم":"فشل")+(s.verified?" | تحقق ✓":(s.err?" | "+esc(s.err):""))+"</div>"})}catch(e){st="<div>"+esc(L.steps||"")+"</div>"}
+var dr=document.createElement("tr");dr.className="det";dr.id="d"+L.id;dr.style.display="none"
+dr.innerHTML="<td colspan='7'><div><b>الفهم:</b> "+esc(L.interpretation)+"</div>"+st+
+(L.reply?"<div><b>الرد:</b> "+esc(String(L.reply).slice(0,300))+"</div>":"")+
+(L.error?"<div style='color:#b3261e'><b>الخطأ:</b> "+esc(L.error)+"</div>":"")+"</td>"
+tb.appendChild(dr)})})}
+function exp(f){var q="/api/agent/logs/export?format="+f+"&days="+document.getElementById("days").value
+var t=document.getElementById("q").value.trim();if(t)q+="&q="+encodeURIComponent(t)
+var rs=document.getElementById("result").value;if(rs)q+="&result="+rs
+var a=document.createElement("a");a.href=q;a.click()}
+function doLogin(){fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({username:document.getElementById("u").value.trim(),password:document.getElementById("p").value})})
+.then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})})
+.then(function(r){if(r.ok&&r.d&&r.d.ok&&r.d.sess){try{localStorage.setItem("ceram_sess",r.d.sess)}catch(e){}
+document.getElementById("login").style.display="none";document.getElementById("app").style.display="";load(0);ver()}
+else{document.getElementById("msg").textContent=(r.d&&r.d.error)||"فشل الدخول"}})
+.catch(function(){document.getElementById("msg").textContent="تعذر الاتصال"})}
+function ver(){req("/api/agent/version",function(d){var v=document.getElementById("ver")
+if(d&&d.ok)v.textContent="الوكيل "+d.current})}
+document.getElementById("btn").onclick=doLogin
+document.getElementById("p").addEventListener("keydown",function(e){if(e.key=="Enter")doLogin()});
+document.getElementById("q").addEventListener("keydown",function(e){if(e.key=="Enter")load(0)});
+if(TOK()){document.getElementById("login").style.display="none";document.getElementById("app").style.display="";load(0);ver()}
+</script></body></html>"""
+
+
+async def _h_logs_page(request):
+    """v246: صفحة مراجعة سجل العمليات /logs — للمالك (تسجيل الدخول داخلها عبر
+    /api/login كما في صفحة المساعد) — فشلها لا يمس أي مسار آخر."""
+    from aiohttp import web
+    return web.Response(text=_LOGS_HTML, content_type="text/html", charset="utf-8")
+
 
 
 def register_routes(app):
@@ -4034,6 +4896,12 @@ def register_routes(app):
     app.router.add_get("/app/version.json", _h_app_version)  # v242: فحص تحديث APK
     app.router.add_get("/app/latest.apk", _h_app_apk)        # v242: تنزيل APK للتحديث
     app.router.add_post("/api/bug_report", _h_bug_report)    # v243: الإبلاغ عن الأخطاء من التطبيق
+    # v246: سجل العمليات + إصدارات الوكيل المستقلة
+    app.router.add_get("/api/agent/logs", _h_logs)
+    app.router.add_get("/api/agent/logs/export", _h_logs_export)
+    app.router.add_get("/logs", _h_logs_page)
+    app.router.add_get("/api/agent/version", _h_agent_version)
+    app.router.add_get("/api/agent/update/file", _h_update_file)
     _LOG.info("%s routes registered: 8 API + /assistant + /voice + /app/* + voice=%s + write tools=%s",
               MARKER, bool(CFG["gemini_key"]), CFG["write_enabled"])
     try:
@@ -4386,6 +5254,10 @@ def _ensure_seeded():
     if ok:
         _SEED_DONE = True
         _LOG.info("%s schema + perms seeded", MARKER)
+        try:
+            _register_version_boot()   # v246: تسجيل إصدار الوكيل الفعال + لقطته
+        except Exception as _ve:
+            _LOG.warning("%s version boot skipped: %r", MARKER, _ve)
 
 
 def init(cfg=None):
