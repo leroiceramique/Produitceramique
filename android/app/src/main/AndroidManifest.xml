@@ -34,14 +34,11 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
+        <!-- v2.1: مزود تثبيت التحديث بإطار النظام فقط (بديل FileProvider) -->
         <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
+            android:name=".LeroiApkProvider"
+            android:authorities="com.leroi.ceramique.apkfile"
             android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/filepaths" />
-        </provider>
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
