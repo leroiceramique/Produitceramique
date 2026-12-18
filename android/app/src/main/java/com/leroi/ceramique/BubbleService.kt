@@ -4,11 +4,12 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -16,6 +17,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -25,141 +28,192 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import kotlin.concurrent.thread
 
 /**
- * فقاعة Le Roi العائمة — تجربة صوتية كاملة بلا لمس لوحة المفاتيح:
- * • لمسة قصيرة: تحدث بالعربية (ar-DZ عبر محرك التعرف المجاني المدمج) →
- *   يُرسل الأمر إلى /api/agent/message → يُقرأ الرد صوتياً (TTS مجاني) → تُحدَّث واجهة المخزن تلقائياً.
- *   تشمل: تسجيل الأنواع والقطع والعلب والپالات، الإدخال والإخراج، تسجيل قطع جديدة حسب النوع، الحذف.
- * • ضغطة طويلة: «اعرض لي الحركات المكررة المحتملة» فوراً.
- * • سحب: تغيير مكان الفقاعة.
+ * الفقاعة العائمة — كل شيء بالصوت، صفر أزرار:
+ *  نقرة قصيرة -> ميكروفون (ar-DZ) -> إرسال للوكيل -> عرض الرد + نطقه صوتياً + تحديث الواجهة
+ *  ضغط مطول  -> إرسال «اعرض لي الحركات المكررة المحتملة»
  */
 class BubbleService : Service() {
 
+    companion object {
+        @Volatile
+        var running = false
+        const val ACTION_REFRESH = "com.leroi.ceramique.REFRESH"
+        private const val CHANNEL_ID = "leroi_bubble"
+        private const val NOTIF_ID = 41
+        private const val LONG_PRESS_MS = 600L
+        private val GOLD = 0xE6C9A227.toInt()
+        private val GREEN = 0xE62E7D32.toInt()
+        private val NAVY = 0xE6172540.toInt()
+        private const val DUP_QUERY = "اعرض لي الحركات المكررة المحتملة"
+    }
+
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var wm: WindowManager
+    private var wm: WindowManager? = null
+    private var root: LinearLayout? = null
     private var bubble: ImageView? = null
     private var params: WindowManager.LayoutParams? = null
+    private var resultBox: TextView? = null
+    private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
-    private var recognizer: SpeechRecognizer? = null
-    private var busy = false
+    private var listening = false
+    private var stopped = false
 
     private var downX = 0f
     private var downY = 0f
-    private var startX = 0
-    private var startY = 0
-    private var moved = false
+    private var startPX = 0
+    private var startPY = 0
+    private var dragged = false
     private var longFired = false
-
-    private val longPressRunnable = Runnable {
-        if (moved) return@Runnable
-        longFired = true
-        toast("فحص الحركات المكررة المحتملة…")
-        sendToAgent("اعرض لي الحركات المكررة المحتملة")
-    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        goForeground()
+        try {
+            startInForeground()
+        } catch (_: Exception) {
+            stopped = true
+            stopSelf()
+            return
+        }
         initTts()
-        addBubble()
+        showBubble()
     }
 
-    private fun goForeground() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (stopped) return START_NOT_STICKY
+        startInForeground()
+        if (root == null) showBubble()
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        handler.removeCallbacksAndMessages(null)
+        try { recognizer?.destroy() } catch (_: Exception) {}
+        try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
+        try { root?.let { wm?.removeView(it) } } catch (_: Exception) {}
+        root = null; bubble = null; resultBox = null
+        super.onDestroy()
+    }
+
+    // -------------------------------------------------------- الإشعار الأمامي
+
+    private fun startInForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "فقاعة Le Roi الصوتية", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "فقاعة Le Roi", NotificationManager.IMPORTANCE_LOW)
         )
-        val n = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText("المس الفقاعة وتحدث")
+        val pi = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n: Notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_bubble)
+            .setContentTitle("Le Roi AI نشط")
+            .setContentText("اضغط الفقاعة وتحدّث — اضغط مطولاً لفحص التكرارات")
+            .setContentIntent(pi)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, n)
+            }
+        } catch (_: Exception) {
             startForeground(NOTIF_ID, n)
         }
     }
 
-    private fun initTts() {
-        tts = TextToSpeech(applicationContext) { status ->
-            ttsReady = status == TextToSpeech.SUCCESS
-            if (ttsReady) {
-                try {
-                    val r = tts?.setLanguage(Locale("ar"))
-                    if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) ttsReady = false
-                } catch (e: Exception) {
-                    ttsReady = false
-                }
-            }
-        }
-    }
+    // -------------------------------------------------------- الفقاعة
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun addBubble() {
-        val dp = resources.displayMetrics.density
-        val b = ImageView(this)
-        b.setImageResource(R.drawable.ic_bubble)
-        b.setPadding((14 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt())
-        b.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(0xE6172540.toInt())
-            setStroke((2 * dp).toInt(), 0xFFC9A227.toInt())
+    private fun showBubble() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "امنح إذن «الظهور فوق التطبيقات» ثم أعد فتح التطبيق", Toast.LENGTH_LONG).show()
+            stopSelf()
+            return
         }
-        b.alpha = 0.95f
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        val box = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            maxLines = 9
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = card()
+        }
+        val bubbleView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_bubble)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = circle()
+            alpha = 0.92f
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(box)
+            addView(bubbleView)
+        }
 
         val p = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
-        )
-        p.gravity = Gravity.TOP or Gravity.START
-        p.x = (14 * dp).toInt()
-        p.y = (260 * dp).toInt()
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = dp(200)
+        }
 
-        b.setOnTouchListener { _, ev ->
+        val longPressRunnable = Runnable {
+            if (dragged) return@Runnable
+            longFired = true
+            vibrate()
+            setBubbleColor(NAVY)
+            sendToAgent(DUP_QUERY)
+        }
+
+        bubbleView.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = ev.rawX
-                    downY = ev.rawY
-                    startX = p.x
-                    startY = p.y
-                    moved = false
-                    longFired = false
-                    handler.postDelayed(longPressRunnable, 650)
+                    downX = ev.rawX; downY = ev.rawY
+                    startPX = p.x; startPY = p.y
+                    dragged = false; longFired = false
+                    handler.postDelayed(longPressRunnable, LONG_PRESS_MS)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (ev.rawX - downX).toInt()
-                    val dy = (ev.rawY - downY).toInt()
-                    if (!moved && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
-                        moved = true
+                    val dx = ev.rawX - downX
+                    val dy = ev.rawY - downY
+                    if (!dragged && (Math.abs(dx) > 12 || Math.abs(dy) > 12)) {
+                        dragged = true
                         handler.removeCallbacks(longPressRunnable)
                     }
-                    if (moved) {
-                        p.x = startX + dx
-                        p.y = startY + dy
-                        try {
-                            wm.updateViewLayout(b, p)
-                        } catch (e: Exception) {
-                        }
+                    if (dragged) {
+                        p.x = startPX + dx.toInt()
+                        p.y = startPY + dy.toInt()
+                        try { wm?.updateViewLayout(layout, p) } catch (_: Exception) {}
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     handler.removeCallbacks(longPressRunnable)
-                    if (!moved && !longFired) askVoice()
+                    if (!dragged && !longFired) listen()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -170,126 +224,145 @@ class BubbleService : Service() {
             }
         }
 
-        wm.addView(b, p)
-        bubble = b
-        params = p
+        try {
+            wm?.addView(layout, p)
+            root = layout
+            bubble = bubbleView
+            params = p
+            resultBox = box
+        } catch (e: Exception) {
+            Toast.makeText(this, "تعذر عرض الفقاعة: ${e.message}", Toast.LENGTH_LONG).show()
+            stopSelf()
+        }
     }
 
-    /** لمسة قصيرة: استماع صوتي بالعربية (ar-DZ) عبر محرك النظام المجاني */
-    private fun askVoice() {
-        if (busy) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            speak("التعرف على الصوت غير متاح على هذا الجهاز")
+    private fun setBubbleColor(color: Int) {
+        (bubble?.background as? GradientDrawable)?.setColor(color)
+    }
+
+    // -------------------------------------------------------- التعرف الصوتي
+
+    private fun listen() {
+        if (listening) return
+        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            show("امنح إذن الميكروفون من إعدادات النظام ثم حاول من جديد")
             return
         }
-        busy = true
-        bubble?.alpha = 0.45f
-        try {
-            recognizer?.destroy()
-        } catch (e: Exception) {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            show("لا يوجد محرك تعرّف صوتي على هذا الجهاز")
+            return
         }
-        val sr = SpeechRecognizer.createSpeechRecognizer(this)
-        sr.setRecognitionListener(VoiceListener())
-        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-DZ")
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-DZ")
-        sr.startListening(i)
-        recognizer = sr
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer?.setRecognitionListener(recognitionListener)
+        }
+        listening = true
+        setBubbleColor(GREEN)
+        show("🎤 تحدّث الآن…")
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-DZ")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERRED, "ar-DZ")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+        recognizer?.startListening(intent)
     }
 
-    private inner class VoiceListener : RecognitionListener {
-        override fun onResults(results: Bundle?) {
-            busy = false
-            bubble?.alpha = 0.95f
-            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
-            if (text.isEmpty()) {
-                speak("لم أسمع شيئاً — أعد المحاولة")
-                return
-            }
-            toast(text)
-            sendToAgent(text)
-        }
-
-        override fun onError(code: Int) {
-            busy = false
-            bubble?.alpha = 0.95f
-            speak(
-                if (code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-                    "لم أسمع شيئاً — أعد المحاولة"
-                else "تعذّر التعرف على الصوت"
-            )
-        }
-
-        override fun onReadyForSpeech(params: Bundle?) {}
+    private val recognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) { show("🎤 أنا أسمعك…") }
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
-        override fun onPartialResults(partialResults: Bundle?) {}
+        override fun onEndOfSpeech() { show("… جارٍ التحليل") }
+        override fun onError(error: Int) {
+            listening = false
+            setBubbleColor(GOLD)
+            show(
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                        "لم أسمع شيئاً — انقر وحاول من جديد"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        "إذن الميكروفون مفقود"
+                    else -> "تعذر التعرف على الصوت — حاول مرة أخرى"
+                }
+            )
+        }
+        override fun onResults(results: Bundle?) {
+            listening = false
+            setBubbleColor(GOLD)
+            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
+            if (text.isNullOrEmpty()) show("لم أسمع شيئاً — انقر وحاول من جديد") else sendToAgent(text)
+        }
+        override fun onPartialResults(partialResults: Bundle?) {
+            val t = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+            if (!t.isNullOrBlank()) show("🎤 $t")
+        }
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 
-    /** أرسل الأمر إلى الوكيل على الخادم ثم اقرأ الرد صوتياً وحدّث واجهة المخزن */
+    // -------------------------------------------------------- الوكيل + النطق
+
     private fun sendToAgent(text: String) {
-        Thread {
+        show("→ $text")
+        thread {
+            var reply: String? = null
+            var err: String? = null
             try {
-                val reply = LeroiApi.agentMessage(this, text)
-                handler.post {
-                    speak(reply)
-                    sendBroadcast(Intent(ACTION_REFRESH_WEB).setPackage(packageName))
-                }
+                reply = LeroiApi.ask(this, text)
             } catch (e: Exception) {
-                handler.post { speak("تعذّر الاتصال بالخادم — تحقق من الشبكة") }
+                err = e.message
             }
-        }.start()
+            handler.post {
+                if (reply != null) {
+                    show(reply)
+                    speak(reply)
+                    sendBroadcast(Intent(ACTION_REFRESH).setPackage(packageName))
+                } else {
+                    show("⚠ ${err ?: "خطأ غير معروف"}")
+                }
+            }
+        }
     }
 
     private fun speak(text: String) {
         if (!ttsReady) return
-        try {
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "leroi" + System.currentTimeMillis())
-        } catch (e: Exception) {
-        }
+        val t = if (text.length > 240) text.substring(0, 240) + "…" else text
+        tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "leroi_reply")
     }
 
-    private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    // -------------------------------------------------------- أدوات
+
+    private val hideRun = Runnable { resultBox?.visibility = View.GONE }
+
+    private fun show(text: String) {
+        val b = resultBox ?: return
+        b.text = text
+        b.visibility = View.VISIBLE
+        handler.removeCallbacks(hideRun)
+        handler.postDelayed(hideRun, 15000)
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        bubble?.let {
-            try {
-                wm.removeView(it)
-            } catch (e: Exception) {
-            }
-        }
-        bubble = null
+    private fun vibrate() {
         try {
-            recognizer?.destroy()
-        } catch (e: Exception) {
-        }
-        recognizer = null
-        try {
-            tts?.shutdown()
-        } catch (e: Exception) {
-        }
-        tts = null
+            val v = getSystemService(Vibrator::class.java) ?: return
+            v.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) {}
     }
 
-    companion object {
-        const val ACTION_REFRESH_WEB = "com.leroi.ceramique.REFRESH_WEB"
-        private const val CHANNEL_ID = "leroi_bubble"
-        private const val NOTIF_ID = 71
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-        fun start(context: Context) {
-            val micOk = ContextCompat.checkSelfPermission(
-                context, android.Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (Settings.canDrawOverlays(context) && micOk) {
-                context.startForegroundService(Intent(context, BubbleService::class.java))
-            }
-        }
+    private fun card(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(Color.parseColor("#F0172540"))
+        cornerRadius = dp(14).toFloat()
+        setStroke(dp(1), Color.parseColor("#C9A227"))
+    }
+
+    private fun circle(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.parseColor("#E6172540"))
+        setStroke(dp(2), Color.parseColor("#C9A227"))
     }
 }

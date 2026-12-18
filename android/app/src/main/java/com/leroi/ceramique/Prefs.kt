@@ -2,30 +2,45 @@ package com.leroi.ceramique
 
 import android.content.Context
 
-/** تخزين محلي بسيط: عنوان الخادم وبيانات الدخول وجلسة pwa_sess */
 object Prefs {
-
     private const val FILE = "leroi_prefs"
 
-    private fun sp(ctx: Context) = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    const val SERVER = "server_url"
+    const val USERNAME = "username"
+    const val PASSWORD = "password"
+    const val SESSION = "pwa_sess"
+    const val CONV = "conv_id"
 
-    fun getUrl(ctx: Context): String = sp(ctx).getString("url", "") ?: ""
+    private fun p(ctx: Context) = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    fun getUser(ctx: Context): String = sp(ctx).getString("user", "") ?: ""
+    fun get(ctx: Context, key: String, def: String = ""): String =
+        p(ctx).getString(key, def) ?: def
 
-    fun getPass(ctx: Context): String = sp(ctx).getString("pass", "") ?: ""
-
-    fun getSession(ctx: Context): String = sp(ctx).getString("sess", "") ?: ""
-
-    fun setUser(ctx: Context, url: String, user: String, pass: String) {
-        sp(ctx).edit()
-            .putString("url", url)
-            .putString("user", user)
-            .putString("pass", pass)
-            .apply()
+    fun put(ctx: Context, key: String, value: String) {
+        p(ctx).edit().putString(key, value).apply()
     }
 
-    fun setSession(ctx: Context, sess: String) {
-        sp(ctx).edit().putString("sess", sess).apply()
+    fun save(ctx: Context, url: String, user: String, pass: String, sess: String? = null) {
+        val e = p(ctx).edit()
+            .putString(SERVER, url.trim().trimEnd('/'))
+            .putString(USERNAME, user.trim())
+            .putString(PASSWORD, pass)
+        if (sess != null) e.putString(SESSION, sess)
+        e.apply()
+    }
+
+    fun serverUrl(ctx: Context): String {
+        var s = get(ctx, SERVER).trim()
+        if (s.isNotEmpty() && !s.startsWith("http")) s = "https://$s"
+        return s.trimEnd('/')
+    }
+
+    fun hasSavedLogin(ctx: Context): Boolean =
+        serverUrl(ctx).isNotEmpty() && get(ctx, USERNAME).isNotEmpty() && get(ctx, PASSWORD).isNotEmpty()
+
+    fun lastUpdateCheck(ctx: Context): Long = p(ctx).getLong("lastUpdateCheck", 0L)
+
+    fun setLastUpdateCheck(ctx: Context, t: Long) {
+        p(ctx).edit().putLong("lastUpdateCheck", t).apply()
     }
 }

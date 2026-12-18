@@ -2,211 +2,233 @@ package com.leroi.ceramique
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ProgressBar
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.lang.ref.WeakReference
+import kotlin.concurrent.thread
 
-/**
- * الشاشة الرئيسية:
- * • دخول واحد (عنوان الخادم + اسم المستخدم + كلمة السر) ثم جلسة محفوظة.
- * • WebView يعرض واجهة المخزن مع إخفاء زر الإعدادات الخارجي ⚙️ ولوحة الصورة الشخصية
- *   (#btnSet و #setPanelWrap) — الإعدادات الحقيقية داخل التطبيق فقط وواجهة نظيفة.
- * • يشغّل الفقاعة الصوتية عند اكتمال الأذونات.
- */
+private const val JS_HIDE_TOPBAR = "(function(){" +
+        "function hide(){try{" +
+        "var b=document.getElementById('btnSet');if(b){b.style.display='none';}" +
+        "var p=document.getElementById('setPanelWrap');if(p){p.style.display='none';}" +
+        "}catch(e){}}" +
+        "hide();" +
+        "if(!window.__leroiHideWatcher){" +
+        "window.__leroiHideWatcher=true;" +
+        "new MutationObserver(hide).observe(document.documentElement,{childList:true,subtree:true});" +
+        "setInterval(hide,1500);" +
+        "}})();"
+
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var login: ScrollView
+    companion object {
+        @Volatile
+        var instance: WeakReference<MainActivity>? = null
+    }
+
+    private lateinit var web: WebView
+    private lateinit var progress: ProgressBar
+    private lateinit var loginScreen: View
     private lateinit var urlInput: EditText
     private lateinit var userInput: EditText
     private lateinit var passInput: EditText
     private lateinit var btnConnect: Button
     private lateinit var loginStatus: TextView
-    private lateinit var web: WebView
-    private lateinit var progress: ProgressBar
+    private var lastSyncedSess: String? = null
 
-    private val refreshReceiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context?, i: Intent?) {
-            if (login.visibility != View.VISIBLE) web.reload()
+    private val refreshReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (web.visibility == View.VISIBLE) web.reload()
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        instance = WeakReference(this)
         setContentView(R.layout.activity_main)
 
-        login = findViewById(R.id.login)
+        web = findViewById(R.id.web)
+        progress = findViewById(R.id.progress)
+        loginScreen = findViewById(R.id.loginScreen)
         urlInput = findViewById(R.id.urlInput)
         userInput = findViewById(R.id.userInput)
         passInput = findViewById(R.id.passInput)
         btnConnect = findViewById(R.id.btnConnect)
         loginStatus = findViewById(R.id.loginStatus)
-        web = findViewById(R.id.web)
-        progress = findViewById(R.id.progress)
 
-        web.settings.javaScriptEnabled = true
-        web.settings.domStorageEnabled = true
-        web.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView, url: String) {
-                hideServerChrome(view)
-                progress.visibility = View.GONE
-            }
-        }
+        setupWebView()
 
-        urlInput.setText(Prefs.getUrl(this))
-        userInput.setText(Prefs.getUser(this))
-        btnConnect.setOnClickListener { connect() }
+        urlInput.setText(Prefs.serverUrl(this))
+        userInput.setText(Prefs.get(this, Prefs.USERNAME))
 
-        ContextCompat.registerReceiver(
-            this, refreshReceiver,
-            IntentFilter(BubbleService.ACTION_REFRESH_WEB),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
+        btnConnect.setOnClickListener { connect(false) }
 
-        if (Prefs.getUrl(this).isNotEmpty() && Prefs.getUser(this).isNotEmpty()) {
-            progress.visibility = View.VISIBLE
-            silentLogin()
-        } else {
-            login.visibility = View.VISIBLE
-            requestPerms()
-        }
+        requestRuntimePermissions()
 
-        Updater.checkAndDownload(this)
-    }
+        if (Prefs.hasSavedLogin(this)) connect(true)
 
-    /** دخول صامت ببيانات محفوظة — إن فشل عاد لشاشة الدخول */
-    private fun silentLogin() {
-        Thread {
-            try {
-                LeroiApi.login(this)
-                runOnUiThread { openWeb(); ensureVoiceStack() }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    progress.visibility = View.GONE
-                    login.visibility = View.VISIBLE
-                    loginStatus.text = getString(R.string.session_expired)
-                    requestPerms()
-                }
-            }
-        }.start()
-    }
-
-    private fun connect() {
-        val url = urlInput.text.toString().trim().trimEnd('/')
-        val user = userInput.text.toString().trim()
-        val pass = passInput.text.toString()
-        if (url.isEmpty() || user.isEmpty() || pass.isEmpty()) {
-            loginStatus.text = getString(R.string.fill_all)
-            return
-        }
-        loginStatus.text = getString(R.string.connecting)
-        btnConnect.isEnabled = false
-        Thread {
-            try {
-                Prefs.setUser(this, url, user, pass)
-                LeroiApi.login(this)
-                runOnUiThread {
-                    Toast.makeText(this, getString(R.string.conn_ok), Toast.LENGTH_SHORT).show()
-                    openWeb()
-                    ensureVoiceStack()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    btnConnect.isEnabled = true
-                    loginStatus.text = getString(R.string.conn_fail)
-                }
-            }
-        }.start()
-    }
-
-    private fun openWeb() {
-        login.visibility = View.GONE
-        progress.visibility = View.VISIBLE
-        syncSessionCookie()
-        web.loadUrl(Prefs.getUrl(this) + "/pwa.html")
-    }
-
-    /** مزامنة الجلسة (HttpURLConnection) مع كوكيز الـWebView حتى تفتح الواجهة مسجلاً */
-    private fun syncSessionCookie() {
-        val sess = Prefs.getSession(this)
-        if (sess.isNotEmpty()) {
-            val cm = CookieManager.getInstance()
-            cm.setAcceptCookie(true)
-            cm.setCookie(Prefs.getUrl(this), "pwa_sess=$sess")
-            cm.flush()
-        }
-    }
-
-    /** إخفاء ⚙️ الخارجي ولوحة الصورة الشخصية من صفحة الخادم — واجهة نظيفة */
-    private fun hideServerChrome(view: WebView) {
-        view.evaluateJavascript(
-            "(function(){if(!document.getElementById('leroiHideStyle')){var s=document.createElement('style');" +
-                "s.id='leroiHideStyle';s.textContent='#btnSet,#setPanelWrap{display:none!important}';" +
-                "document.head.appendChild(s);}})();", null
-        )
-    }
-
-    private fun requestPerms() {
-        val need = ArrayList<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-            need.add(Manifest.permission.RECORD_AUDIO)
-        if (need.isNotEmpty()) ActivityCompat.requestPermissions(this, need.toTypedArray(), 11)
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 11) ensureVoiceStack()
-    }
-
-    /** إذن العرض فوق التطبيقات ثم تشغيل الفقاعة */
-    private fun ensureVoiceStack() {
-        if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, getString(R.string.allow_overlay), Toast.LENGTH_LONG).show()
-            try {
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            } catch (e: Exception) {
-            }
-            return
-        }
-        BubbleService.start(this)
+        Updater.check(this)
     }
 
     override fun onResume() {
         super.onResume()
-        if (Settings.canDrawOverlays(this) &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-            Prefs.getSession(this).isNotEmpty()
-        ) BubbleService.start(this)
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, refreshReceiver, android.content.IntentFilter(BubbleService.ACTION_REFRESH),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        maybeStartBubble()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try { unregisterReceiver(refreshReceiver) } catch (_: Exception) {}
     }
 
     override fun onDestroy() {
+        instance = null
+        web.destroy()
         super.onDestroy()
-        try {
-            unregisterReceiver(refreshReceiver)
-        } catch (e: Exception) {
-        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (web.canGoBack() && login.visibility != View.VISIBLE) web.goBack() else super.onBackPressed()
+        if (web.visibility == View.VISIBLE && web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+
+    /** تحديث بيانات الواجهة بعد أي حركة صوتية من الفقاعة */
+    fun refreshData() {
+        if (web.visibility == View.VISIBLE) web.evaluateJavascript("location.reload();", null)
+    }
+
+    // -------------------------------------------------------------- الدخول
+
+    private fun connect(auto: Boolean) {
+        var url = (if (auto) Prefs.serverUrl(this) else urlInput.text.toString()).trim().trimEnd('/')
+        val user = (if (auto) Prefs.get(this, Prefs.USERNAME) else userInput.text.toString()).trim()
+        val pass = if (auto) Prefs.get(this, Prefs.PASSWORD) else passInput.text.toString()
+
+        if (!auto) {
+            if (url.isEmpty() || user.isEmpty() || pass.isEmpty()) {
+                loginStatus.text = "املأ جميع الحقول أولاً"
+                return
+            }
+            if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://$url"
+            urlInput.setText(url)
+            loginScreen.visibility = View.GONE
+            progress.visibility = View.VISIBLE
+        }
+        loginStatus.text = ""
+
+        thread {
+            var err: String? = null
+            try {
+                LeroiApi.login(this, url, user, pass)
+            } catch (e: Exception) {
+                err = e.message
+            }
+            runOnUiThread {
+                progress.visibility = View.GONE
+                if (err == null) openApp() else {
+                    loginStatus.text = err
+                    showLogin()
+                }
+            }
+        }
+    }
+
+    private fun openApp() {
+        loginScreen.visibility = View.GONE
+        progress.visibility = View.GONE
+        web.visibility = View.VISIBLE
+        web.loadUrl(Prefs.serverUrl(this) + "/pwa.html")
+        maybeStartBubble()
+        Updater.check(this)
+    }
+
+    private fun showLogin() {
+        web.visibility = View.GONE
+        loginScreen.visibility = View.VISIBLE
+        passInput.setText(Prefs.get(this, Prefs.PASSWORD))
+    }
+
+    // -------------------------------------------------------------- أدوات
+
+    private fun setupWebView() {
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            userAgentString = "$userAgentString LeRoiAndroid/2.0"
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        web.webChromeClient = WebChromeClient()
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                view?.evaluateJavascript(JS_HIDE_TOPBAR, null)
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                val u = url ?: return true
+                return if (u.startsWith("http://") || u.startsWith("https://")) false else {
+                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) } catch (_: Exception) {}
+                    true
+                }
+            }
+        }
+    }
+
+    private fun requestRuntimePermissions() {
+        val perms = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) perms.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (perms.isNotEmpty()) ActivityCompat.requestPermissions(this, perms.toTypedArray(), 100)
+    }
+
+    private fun micGranted() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun maybeStartBubble() {
+        if (!Prefs.hasSavedLogin(this)) return
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "امنح إذن «الظهور فوق التطبيقات» لتظهر الفقاعة", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                )
+            } catch (_: Exception) {}
+            return
+        }
+        if (!micGranted()) {
+            requestRuntimePermissions()
+            return
+        }
+        if (!BubbleService.running) {
+            try { startForegroundService(Intent(this, BubbleService::class.java)) } catch (_: Exception) {}
+        }
     }
 }
