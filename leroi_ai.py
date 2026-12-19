@@ -1,7 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v245: الفقاعة الصوتية الكاملة — palette والفئات والحذف).
+"""Le Roi AI — وكيل المخزن داخل Le Roi Ceramique (v250: سجل المحادثات داخل الإعدادات + فهم حر للنية).
 ════════════════════════════════════════════════════════════════════
+نطاق v250 (فوق v249 — فهم النية لا الكلمات، وسجل مراجعة كامل):
+  • سجل محادثات Le Roi AI داخل إعدادات التطبيق نفسها (بلا أي مدخل خارجي):
+    قائمة محادثات مستمرة منظمة، وتفاصيل كل محادثة تشمل طلبات المستخدم (نصاً
+    أو صوتاً بعد تحويله نصاً)، وردود Le Roi AI، والعمليات المنفَّذة فعلاً،
+    والعمليات الفاشلة بأسبابها، والأدوات/القواعد التي عالجت الطلب — مع
+    تنزيل محادثة محددة أو السجل كاملاً بصيغة JSON أو TXT على الجهاز.
+    الخصوصية: قناع الأسرار على كل ما يُخزَّن ويُصدَّر (لا كلمات مرور ولا مفاتيح).
+  • فهم حر للنية بلا أوامر حرفية: الأفعال بضمائر متصلة (زيدلي/زيدلها/حطلي/
+    صرفلي/جيبلي) وبادئة نحن (نزيد/نصرف)، وأرقام كلمات (عشرين/خمس/مئة)،
+    والكمية قبل الاسم أو بعده، والضماير تعود لآخر سلعة نوقشت («زيدلها 2
+    palette» بعد «أضف سلعة جديدة»)، وقياسات الاسم محمية («motif 60»).
+  • الطلب الناقص يُستكمل حتى النهاية: حركة بلا كمية → سؤال صريح لا تخمين،
+    والسؤال عن معامل palette قبل أي تسجيل بلا معامل محفوظ (v247 كما هي).
+  • الحدود: لا تنفيذ حساس إلا بهوية السلعة والكمية ونوع العملية مؤكدة، ولا
+    ادعاء نجاح دون تحقق حقيقي بعد الكتابة، وصلاحيات وتدقيق وسلامة المخزون كما هي.
 نطاق v247 (فوق v246 — إصلاح سلوك وحدات palette، ترقيع جراحي بلا مساس بباقي المنظومات):
   • «أضف 2 palette إلى كذا» ومعامل محفوظ → تحويل فوري (2 × المعامل) بالتأكيد المعتاد.
   • بلا معامل → سؤال صريح «كم علبة في الـ palette الواحدة؟» بلا أي كتابة صامتة، وعند
@@ -112,7 +127,7 @@ except Exception:  # pragma: no cover
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "v249"
+AGENT_VERSION = "v250"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -244,13 +259,22 @@ class AgentError(Exception):
 # ═══════════════ 3) قناع الأسرار ═══════════════
 _SECRET_RES = (
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"), "[توكن-مقطوع]"),          # توكن بوت
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[مفتاح-مقطوع]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{10,}\b"), "[مفتاح-مقطوع]"),
     (re.compile(r"\bgsk_[A-Za-z0-9_-]{10,}\b"), "[مفتاح-مقطوع]"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{12,}"), "bearer [مقطوع]"),
     (re.compile(r"postgres(ql)?://[^\s'\"<>]+"), "postgresql://[اتصال-مقطوع]"),
     (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[سلسلة-مقطوعة]"),
-    (re.compile(r"(?i)(api[_-]?key|token|secret|password)(\s*[:=]\s*)(\S{6,})"),
+    (re.compile(r"(?i)(api[_-]?key|token|secret|password|pass|pwd)(\s*[:=]\s*)(\S{6,})"),
      r"\1\2[مقطوع]"),
+    # v250: خصوصية السجل — العناوين العربية («كلمة المرور 12345») لا تُخزَّن أبداً.
+    # القيمة يجب أن تشبه سراً فعلاً (أرقام صرفة ≥4 أو خليط رقم/حرف ≥8) حتى لا
+    # يُقنَّع كلام عادي مثل «تغيير كلمة المرور من الإعدادات».
+    (re.compile(r"(كلمة\s*(?:المرور|السر)|رمز\s*(?:المرور|السري)|كلمة\s*السر)"
+                r"(\s*[:=،]?\s*)"
+                r"(\d{4,}|(?=\S*[0-9])(?=\S*[A-Za-z_-])\S{8,})(?=\s|$|[.،!؟])"),
+     r"\1 [مقطوع]"),
+    (re.compile(r"(المفتاح|مفتاح|التوكن|توكن)\s*(?:السري|السر)?\s*[:=،]\s*(\S{6,})"),
+     r"\1 [مقطوع]"),
 )
 
 
@@ -2556,17 +2580,142 @@ _PENDING_TTL = 300     # ثواني — بعدها تُنسى العملية ا�
 # v249: تأكيدات ورفوض بأكثر من صيغة — المهم هدف الجواب لا حرفيته
 _RX_YES = re.compile(r"^\s*(نعم|اجل|أجل|اكيد|أكيد|اوك|أوكي|ok|yes|نفذ|نفّذ|أكد|اكد|قبول|وافق|موافق|تم|تمام|أكمل|اكمل|ماشي|صافي|باش|ابدأ|أبدأ|دز|ابعت|أبعت)", re.I)
 _RX_NO = re.compile(r"^\s*(لا|لأ|الغاء|إلغاء|الغ|إلغ|الغي|إلغي|لا تنفذ|لا تنفّذ|لا تضف|وقف|توقف|سيبها|cancel|no)", re.I)
-# v249: أفعال الإضافة والإخراج بأكثر من صيغة دارجة — «وصلت/استلمنا/جبت/شري/بعت/صرف»
-_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف|أرجع|ارجع|رجّع|رجع|أعد|اعد|سجّل|سجل|دخل|دخّل|دخلت|وصل|وصلت|وصلنا|توريد|استلم|استلمنا|استلمت|جبت|جاب|جابوا|شري|شرينا|عندي|عندنا|ادخل)"
-_OUT_VB = r"(?:أخرج|اخرج|خرج|خرجت|اطرح|اسحب|سحبت|سحبنا|صرف|صرفنا|نقص|انقص|نقصت|استهلك|استهلكنا|احذف|حذف|قلل|بعت|بيّعنا|بيعت)"
+# v250: أفعال الإضافة والإخراج بأكثر من صيغة دارجة — «وصلت/استلمنا/جبت/شري/بعت/صرف»
+# v250: مرونة حقيقية — الفعل يُقبل بضمائر متصلة (زيدلي/زيدلها/حطلي/صرفلي/جيبلي)
+# وبادئة جمع نحن (نزيد/نحط/نصرف) بلا اشتراط صياغة محددة — المهم نية الطلب.
+_VB_PREF = r"(?:ن|ب|و|ت)?"                                     # v250: نزيد/بحط/وصّل…
+_VB_SUF = r"(?:لي|ليها|لها|له|لهم|ها|ه|هم|نا|كم|ني)?"          # v250: زيدلي/زيدلها/سجلها…
+# v250: البدائل الأطول أولاً — «وصلت» تُستهلك كاملة ولا يتسرب حرف «ت» للاسم
+_ADD_STEMS = sorted(
+    ["أضف", "اضف", "زيد", "زوّد", "زود", "حط", "أحط", "ضيف", "أرجع", "ارجع", "رجّع",
+     "رجع", "أعد", "اعد", "سجّل", "سجل", "دخل", "دخّل", "دخلت", "وصل", "وصلت", "وصلنا",
+     "توريد", "استلم", "استلمنا", "استلمت", "جبت", "جيب", "جاب", "جابوا", "شري",
+     "شرينا", "عندي", "عندنا", "ادخل"], key=len, reverse=True)
+_OUT_STEMS = sorted(
+    ["أخرج", "اخرج", "خرج", "خرجت", "اطرح", "اسحب", "سحبت", "سحبنا", "صرف", "صرفنا",
+     "نقص", "انقص", "نقصت", "استهلك", "استهلكنا", "احذف", "حذف", "قلل", "بعت",
+     "بيّعنا", "بيعت"], key=len, reverse=True)
+_ADD_VB = _VB_PREF + "(?:" + "|".join(_ADD_STEMS) + ")" + _VB_SUF
+_OUT_VB = _VB_PREF + "(?:" + "|".join(_OUT_STEMS) + ")" + _VB_SUF
 _UNITS = r"(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو|كيلوغرام|كغ|لتر|m2|م2|palette|pallets?|باليت|بلات)"
 _RX_PALU = re.compile(r"(\d+)\s*(?:palette|pallets?|باليت|بلات)", re.I)  # v245: عدد الـ palette المنطوق
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")  # v249: أرقام الصوت العربية-الهندية
+# v250: أرقام كلمات عربية/دارجة — «عشرين علبة» و«خمس علب» تُفهم كما هي بلا تحويل من المستخدم
+_WORD_NUMS = {
+    "واحد": 1, "واحدة": 1, "وحدة": 1, "وحده": 1,
+    "زوج": 2, "جوج": 2, "زوز": 2, "اثنين": 2, "اثنان": 2,
+    "ثلاث": 3, "ثلاثة": 3, "تلات": 3, "تلاتة": 3,
+    "أربع": 4, "اربع": 4, "أربعة": 4, "اربعة": 4, "ربعة": 4,
+    "خمس": 5, "خمسة": 5,
+    "ست": 6, "ستة": 6, "سطة": 6,
+    "سبع": 7, "سبعة": 7, "سبعة": 7,
+    "ثمان": 8, "ثمانية": 8, "تمنية": 8, "ثمنية": 8,
+    "تسع": 9, "تسعة": 9,
+    "عشر": 10, "عشرة": 10,
+    "حداشر": 11, "ثناشر": 12, "تلطاشر": 13, "ربعتاشر": 14, "خمستاشر": 15,
+    "عشرين": 20, "تلاتين": 30, "ثلاثين": 30, "أربعين": 40, "اربعين": 40,
+    "خمسين": 50, "ستين": 60, "سبعين": 70, "ثمانين": 80, "تمنين": 80, "تسعين": 90,
+    "مية": 100, "ميه": 100, "مئة": 100, "مائة": 100,
+    "ميتين": 200, "مائتين": 200, "تلاتمية": 300, "ربعمية": 400, "خمسمية": 500, "تسعمية": 900,
+    "ألف": 1000, "الف": 1000,
+}
+# v250: بدائل الأرقام الكلمية مرتبة الأطول أولاً — «عشرين» قبل «عشر»
+_NUM_ALT = "|".join(sorted(_WORD_NUMS, key=len, reverse=True))
+_RX_UNIT_TOK = re.compile(
+    r"^(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو(?:غرام)?|كغ|لتر|m2|م2|"
+    r"palette|pallets?|باليت|بلات)$", re.I)
+_RX_PALUNIT_TOK = re.compile(r"^(?:palette|pallets?|باليت|بلات)$", re.I)
+_RX_QUESTION_W = re.compile(
+    r"كم|شحال|قداه|قداه|شنو|واش|حاش|وين|علاش|بقاش|بقالي|متبقي|بقي|موجود|كاين|فما", re.I)
+_RX_FILLER_TOK = re.compile(
+    r"^(?:من|الى|إلى|لل|لـ|ل|في|فى|على|مع|عند|عندنا|عندي|نحتاج|نريد|بغينا|باغين|عافاك|"
+    r"لو|سمحت|خويا|خونا|الموجود|الموجودة|الجديدة|الجديد|من فضلك|جدا|غير|ها|هي|هو|هادي|"
+    r"هادا|نفس|نفسها|نفسه|السابقة|السالفة|السابقة|ديال|تاع|و|أو|او|ثم|بعدها)$", re.I)
+_RX_PRON_TOK = re.compile(
+    r"^(?:ل[ـ]?)?(?:هذه|هذا|هادا|هادي|ها|ه|هي|هو|لها|له|نفس(?:ها|ه)?|"
+    r"نفس(?:\s*(?:ال)?سلع[ةه])?|السابق[ةه]?|السالفة|لكا نفس|لي نفس)$", re.I)
+
+
+def _tok_num(w):
+    """v250: كلمة/رقم ← عدد صحيح، وإلا None — «عشرين» = 20 و«خمس» = 5 و«20» = 20."""
+    w = str(w or "").strip("،.؟!?«»\"'")
+    if not w:
+        return None
+    if w.isdigit():
+        return int(w)
+    return _WORD_NUMS.get(str(w).lower())
+
+
+def _flex_move(t):
+    """v250: المحلل المرن الموحد — يفهم حركة المخزون من أي صياغة طبيعية:
+    • الفعل في أي موضع وبضمير متصل أو بادئة نحن («زيدلي»، «نحتاج نزيد»، «صرفلي»).
+    • الكمية رقماً أو كلمة («20» أو «عشرين» أو «خمس») وقبل الاسم أو بعده.
+    • الوحدة اختيارية (علبة/قطعة/palette…) — palette تعود pal=True ولا تُسجَّل علباً.
+    • «كمية N» الصريحة أولوية دائماً — حماية أسماء القياس مثل «motif 60 كمية 20».
+    • الاسم = بقية الكلمات بعد إزالة الفعل والأدوات وحروف الجر والوحدات.
+    يعيد dict {qty, pal, name, direction} أو None — بلا تخمين أبداً."""
+    s = str(t or "").strip().translate(_AR_DIGITS)
+    if not s or _RX_STOPW.search(s):
+        return None
+    # موضع أول فعل إضافة/إخراج — الأسبق يحدد الاتجاه
+    ma, mo = re.search(_ADD_VB, s, flags=re.I), re.search(_OUT_VB, s, flags=re.I)
+    if not ma and not mo:
+        return None
+    if mo and (not ma or (ma and mo.start() < ma.start())):
+        verb, direction = mo, "out"
+    else:
+        verb, direction = ma, "in"
+    post = s[verb.end():].strip()
+    pre = s[:verb.start()].strip()
+    qty = None
+    pal = False
+    name_toks = []
+    # v250: «كمية N» الصريحة أولوية دائماً — رقماً أو كلمة («كمية عشرين») — وتُنزع
+    # من النص كلياً حتى لا يتسرب الرقم إلى الاسم، وحماية أسماء القياس «motif 60».
+    mq = re.search(r"كمية\s*(\d{1,6}|%s)" % _NUM_ALT, post, re.I)
+    if mq:
+        qty = int(_tok_num(mq.group(1)))
+        post = post.replace(mq.group(0), " ", 1)
+    toks = [x for x in post.split() if x.strip("،.؟!?«»\"'")]
+    # «أضف سلعة …» = إنشاء سلعة جديدة وليس حركة كمية — يمر لمحلل الإضافة
+    if toks and re.match(r"^(?:سلع[ةه]|منتج)", toks[0], re.I):
+        return None
+    # أول عدد في الجملة هو الكمية (قبل الاسم أو بعده) — الأعداد التالية جزء من الاسم
+    # (قياسات مثل «motif 60» و«chanel beige 30/90» تبقى في الاسم كما هي).
+    for w in toks:
+        w = w.strip("،.؟!?«»\"'")
+        if not w:
+            continue
+        n = _tok_num(w)
+        if n is not None and qty is None:
+            qty = n
+            continue
+        if _RX_UNIT_TOK.match(w) and qty is not None:
+            if _RX_PALUNIT_TOK.match(w):
+                pal = True
+            continue
+        if _RX_PRON_TOK.fullmatch(w):
+            name_toks.append(w)   # الضمير يبقى ليُحلّ من السياق
+            continue
+        if _RX_FILLER_TOK.match(w):
+            continue
+        name_toks.append(w)
+    name = _clean_name(" ".join(name_toks))
+    if not name and pre:
+        # اسم قبل الفعل («شانيل بيج نزيدلها 20») — يُستخدم فقط بلا اسم بعده
+        pre_toks = [x for x in pre.split()
+                    if x.strip("،.؟!?«»\"'") and not _RX_FILLER_TOK.match(x)
+                    and _tok_num(x) is None]
+        name = _clean_name(" ".join(pre_toks))
+    if qty is None:
+        qty = 0
+    return {"qty": int(qty), "pal": pal, "name": name, "direction": direction}
 
 # v249: ذاكرة السياق لكل مستخدم — فهم «نفس السلعة/لها/نفس الكمية» من الرسائل السابقة
 _CTX = {}
 _CTX_TTL = 900          # ثواني — بعدها يُنسى السياق تلقائياً
-_RX_PRON = re.compile(r"^(?:ل[ـ]?)?(?:هذه|هذا|نفس(?:ها|ه)?|نفس\s*(?:ال)?سلع[ةه]?|السابق[ةه]?|السالفة|لكا نفس|لي نفس)$", re.I)
+# v250: الضمائر موسعة — «زيدلها 2 palette» تعود لآخر سلعة نوقشت بلا إعادة تسمية
+_RX_PRON = re.compile(r"^(?:ل[ـ]?)?(?:هذه|هذا|هادا|هادي|ها|ه|هي|هو|لها|له|نفس(?:ها|ه)?|نفس\s*(?:ال)?سلع[ةه]?|السابق[ةه]?|السالفة|لكا نفس|لي نفس)$", re.I)
 _RX_SAMEQTY = re.compile(r"نفس\s*(?:الكمية|العدد|الواحدة)؟", re.I)
 
 
@@ -2608,6 +2757,8 @@ _RX_CATS_COUNT = re.compile(r"SELECT\s+DISTINCT", re.I)
 
 def _clean_name(s):
     s = re.sub(r"كمية\s*\d+", " ", str(s or ""))
+    # v250: «لفئة/في فئة/داخل فئة X» تُنزع كاملة — كانت تترك حرف «ل» في الاسم
+    s = re.sub(r"(?:داخل|في|فى|لـ|ل)\s*ف[ئى]ة\s+\S+", " ", s)
     s = re.sub(r"داخل\s+ف[ئى]ة\s+\S+", " ", s)
     s = re.sub(r"ف[ئى]ة\s+\S+", " ", s)
     s = re.sub(r"(?:^|\s)(?:اسمها|اسمه|باسم)\s+", " ", s)
@@ -2615,22 +2766,42 @@ def _clean_name(s):
     return re.sub(r"\s+", " ", s).strip(" ؟؟.،!«»\"'-:")
 
 
+# v250: فئات وهمية يذكرها المستخدم كعنوان لا كقيمة («أضف سلعة جديدة لفئة معينة»)
+_PLACEHOLDER_CATS = {"معينة", "معين", "فلانة", "فلاني", "فلان", "كذا", "كذاك", "كذاكرة",
+                     "محددة", "محدد", "شي", "شيء", "شيئة", "any", "some"}
+
+
 def _parse_move_out(t):
-    """«أخرج 5 من السلعة كذا» → (5، «السلعة كذا») أو None."""
-    m = re.search(_OUT_VB + r"\s*(\d+)\s*(?:" + _UNITS + r")?\s*(?:من\s+السلع[ةه]?|من)?\s*(.+)$", t)
-    if not m:
+    """v250: محلل الإخراج المرن — «أخرج 5 من السلعة كذا» و«صرفلي 10 من شانيل بيج»
+    و«نصرف عشرين علبة من كذا» و«خرجت 3 علب chanel beige» → (qty، name) أو None.
+    يعتمد المحلل الموحد _flex_move (فعل بأي موضع + ضمائر + أرقام كلمات)."""
+    f = _flex_move(t)
+    if not f or f["direction"] != "out" or f["qty"] <= 0 or not _name_tokens(f["name"]):
         return None
-    qty, name = int(m.group(1)), _clean_name(m.group(2))
-    return (qty, name) if qty > 0 and _name_tokens(name) else None
+    return (f["qty"], f["name"])
 
 
 def _parse_move_in(t):
-    """«أضف 50 علبة الى chanel beige 30/90» → (50، «chanel beige 30/90») أو None."""
-    m = re.search(_ADD_VB + r"\s*(\d+)\s*(?:" + _UNITS + r")?\s*(?:الى|إلى|لل|لـ)?\s*(.+)$", t)
-    if not m:
+    """v250: محلل الإضافة المرن — «أضف 50 علبة الى chanel beige 30/90»
+    و«زيدلي شانيل بيج 20 علبة» و«نحتاج نزيد عشرين علبة من شانيل بيج»
+    و«جيبلي خمس علب من كذا» → (qty، name) أو None.
+    يعتمد المحلل الموحد _flex_move — والضماير تُحل من السياق في المحرك."""
+    f = _flex_move(t)
+    if not f or f["direction"] != "in" or f["qty"] <= 0 or not _name_tokens(f["name"]):
         return None
-    qty, name = int(m.group(1)), _clean_name(m.group(2))
-    return (qty, name) if qty > 0 and _name_tokens(name) else None
+    return (f["qty"], f["name"])
+
+
+def _move_missing_qty(t):
+    """v250: طلب حركة بلا كمية («زيدلي شانيل بيج» / «نصرف من كذا») — لا تخمين ولا
+    رفض: يعيد (name، direction، pal) لطلب الكمية صراحةً، إلا إذا كان النص سؤال
+    قراءة (كم بقي/شحال…) فيبقى None ليمس مسار القراءة الطبيعي."""
+    f = _flex_move(t)
+    if not f or f["qty"] > 0:
+        return None
+    if _RX_QUESTION_W.search(str(t or "")):
+        return None
+    return (f["name"], f["direction"], f["pal"])
 
 
 def _parse_add_product(t):
@@ -2663,6 +2834,9 @@ def _parse_add_product(t):
         rest = re.sub(r"\s+", " ", rest or "").strip(" ؟؟.،!«»\"'-:")
     mc = re.search(r"ف[ئى]ة\s+(\S+)", t)
     cat = mc.group(1) if mc else ""
+    # v250: فئة وهمية («لفئة معينة») = العنوان بلا قيمة — تُطلب من المستخدم
+    if cat.lower() in _PLACEHOLDER_CATS:
+        cat = ""
     if rest and cat:
         # انزع كلمة الفئة من نص الاسم إن كانت بداخله
         rest = " ".join(x for x in rest.split() if x.lower() != cat.lower()).strip()
@@ -3412,6 +3586,40 @@ async def _pal_early_factor(t, user, pend):
            ["agent_product_edit", "agent_stock_move"]
 
 
+async def _await_qty_answer(t, user, pend):
+    """v250: جواب «كم الكمية؟» — رقم أو كلمة عددية («20»/«عشرين») ووحدة palette
+    اختيارية («2 palette»). يعيد None إن كان النص أمراً جديداً (تغيير موضوع)
+    فيكمل مساره الطبيعي — والحركة تُبنى عبر المحرك المرن نفسه بلا أي مسار موازٍ."""
+    uid = user.get("id") or 0
+    s2 = str(t or "").strip().translate(_AR_DIGITS)
+    if _RX_NEWCMD.search(s2):
+        _PENDING.pop(uid, None)
+        return None
+    qty = None
+    pal = bool(pend.get("pal"))
+    for w in s2.split():
+        w = w.strip("،.؟!?«»\"'")
+        wn = _tok_num(w)
+        if wn is not None and qty is None:
+            qty = wn
+            continue
+        if _RX_PALUNIT_TOK.match(w):
+            pal = True
+    if qty is None or qty <= 0:
+        return ("اكتب الكمية كرقم فقط (مثال: 20 أو عشرين) — أو قل: إلغاء."), []
+    _PENDING.pop(uid, None)
+    name = str(pend.get("name") or "")
+    direction = str(pend.get("direction") or "in")
+    # إعادة بناء الطلب مكتمل الكمية — يمر عبر المحرك المرن نفسه (بحث + تأكيد + تعلم)
+    if pal and direction == "in":
+        rebuilt = "أضف %d palette إلى %s" % (qty, name)
+    elif direction == "in":
+        rebuilt = "أضف %d علبة إلى %s" % (qty, name)
+    else:
+        rebuilt = "أخرج %d علبة من %s" % (qty, name)
+    return await _local_engine(rebuilt, user)
+
+
 async def _pending_intercept(text, user):
     """v240: اعتراض حاسم قبل النموذج — نعم/لا/إلغاء/رقم اختيار يُنفَّذ محلياً
     فوراً وموثوقاً (عمود فقري للمحادثة الصوتية حتى لو تعثر المزود، وأسرع من
@@ -3442,6 +3650,11 @@ async def _pending_intercept(text, user):
         else:
             reply, _t2 = await _pal_factor_answer(t, user, pend)
             return {"reply": reply, "tools": [x for x in _t2 if x]}
+    # v250: جواب سؤال الكمية الناقصة — يستكمل الحركة بالعدد المعطى بلا مسار موازٍ
+    if pend.get("kind") == "await_qty":
+        out_qty = await _await_qty_answer(t, user, pend)
+        if out_qty is not None:
+            return {"reply": out_qty[0], "tools": [x for x in out_qty[1] if x]}
     # v247: جواب المعامل المبكر — رقم مجرد أثناء تأكيد حركة palette
     if pend.get("kind") == "confirm":
         early = await _pal_early_factor(t, user, pend)
@@ -3480,6 +3693,14 @@ async def _pending_intercept(text, user):
     if _RX_YES.search(t):
         _PENDING.pop(uid, None)
         res = await _safe_tool(pend["tool"], dict(pend["args"], confirm=True), user)
+        # v250: السياق يتذكر السلعة المضافة حديثاً — «زيدلها 2 palette» تعود إليها
+        # وتُسأل معاملاتها الناقصة بدل التخمين أو الطلب الناقص.
+        if pend.get("tool") == "agent_add_product" and res.get("ok"):
+            _aprow = res.get("product") if isinstance(res.get("product"), dict) else {}
+            _apid = int(_aprow.get("id") or 0)
+            if _apid:
+                _ctx_set(uid, pid=_apid,
+                         pname=str(pend.get("label") or pend["args"].get("name") or ""))
         # v247: الثغرة (ب) — سلعة جديدة بكمية palette أنشئت بكمية صفر → سؤال المعامل الآن
         _pq = int((pend.get("extra") or {}).get("pal_qty") or 0)
         if _pq > 0 and pend.get("tool") == "agent_add_product" and res.get("ok"):
@@ -3528,6 +3749,11 @@ async def _local_engine(text, user):
                 _PENDING.pop(uid, None)
             else:
                 return await _pal_factor_answer(t, user, pend)
+        # v250: جواب سؤال الكمية الناقصة — نفس المسار للمحرك المحلي
+        if pend.get("kind") == "await_qty":
+            out_qty = await _await_qty_answer(t, user, pend)
+            if out_qty is not None:
+                return out_qty
         # v247: جواب المعامل المبكر — نفس المسار للمحرك المحلي
         if pend.get("kind") == "confirm":
             early = await _pal_early_factor(t, user, pend)
@@ -3564,6 +3790,13 @@ async def _local_engine(text, user):
         if _RX_YES.search(t):
             _PENDING.pop(uid, None)
             res = await _safe_tool(pend["tool"], dict(pend["args"], confirm=True), user)
+            # v250: السياق يتذكر السلعة المضافة حديثاً — «زيدلها 2 palette» تعود إليها
+            if pend.get("tool") == "agent_add_product" and res.get("ok"):
+                _aprow = res.get("product") if isinstance(res.get("product"), dict) else {}
+                _apid = int(_aprow.get("id") or 0)
+                if _apid:
+                    _ctx_set(uid, pid=_apid,
+                             pname=str(pend.get("label") or pend["args"].get("name") or ""))
             # v247: سلعة جديدة بكمية palette → سؤال المعامل بعد الإنشاء بكمية صفر
             _pq = int((pend.get("extra") or {}).get("pal_qty") or 0)
             if _pq > 0 and pend.get("tool") == "agent_add_product" and res.get("ok"):
@@ -3603,24 +3836,28 @@ async def _local_engine(text, user):
     out = await _rules_expanded(t, user)
     if out is not None:
         return out
-    # 2-3) كتابة: حركة كمية لسلعة قائمة (إخراج ثم إضافة)
-    mv = _parse_move_out(t)
-    direction = "out"
-    if not mv:
-        mv = _parse_move_in(t)
-        direction = "in"
-    if mv:
-        qty, name = mv
+    # 2-3) كتابة: حركة كمية لسلعة قائمة — المحلل المرن v250 (فعل بأي موضع وضمائر
+    # متصلة وأرقام كلمات، والكمية قبل الاسم أو بعده).
+    flx = _flex_move(t)
+    if flx and flx["qty"] > 0:
+        direction = flx["direction"]
+        qty, name = flx["qty"], flx["name"]
         # v249: فهم السياق — «نفس السلعة/هذه/لها» تعود لآخر سلعة نوقشت، و
         # «نفس الكمية» تعيد استخدام آخر كمية (لا رقم في الجملة)."
+        # v250: الاسم المدموج في الضمير («زيدلها») أو الغائب يُحلّ من السياق أيضاً.
         ctx = _ctx_get(uid)
-        if _RX_PRON.fullmatch(name.strip()):
+        if _RX_PRON.fullmatch(name.strip()) or not name:
             if not ctx.get("pname"):
                 return ("أي سلعة تقصد؟ اذكر اسمها — أو قل اسم السلعة التي نوقشت آخر مرة.", [])
             name = ctx["pname"]
         if not re.search(r"\d", t) and _RX_SAMEQTY.search(t):
             if int(ctx.get("qty") or 0) > 0:
                 qty = int(ctx["qty"])
+        # v250: وحدة الـ palette من المحلل المرن («جوج palette») أو من النص الحرفي
+        _pu_flex = flx["qty"] if flx["pal"] else 0
+        _mpu = _RX_PALU.search(t)
+        if _mpu and direction == "in" and not _pu_flex:
+            _pu_flex = int(_mpu.group(1))
         res = await _safe_tool("agent_search_products", {"q": name, "limit": 5}, user)
         if not res.get("ok"):
             return "تعذر البحث: " + str(res.get("error")), ["agent_search_products"]
@@ -3630,11 +3867,10 @@ async def _local_engine(text, user):
             _args = {"product_id": prods[0]["id"], "direction": direction, "quantity": qty,
                      "reason": ("إضافة" if direction == "in" else "إخراج") + " عبر Le Roi AI"}
             # v245: وحدة الـ palette بالصوت — «أضف 2 palette إلى كذا»
-            _mpu = _RX_PALU.search(t)
-            if _mpu and direction == "in":
-                _args["palette_units"] = int(_mpu.group(1))
-                _args["quantity"] = int(_mpu.group(1))
-                _args["reason"] = "توريد %s palette عبر Le Roi AI" % _mpu.group(1)
+            if _pu_flex and direction == "in":
+                _args["palette_units"] = int(_pu_flex)
+                _args["quantity"] = int(_pu_flex)
+                _args["reason"] = "توريد %s palette عبر Le Roi AI" % int(_pu_flex)
             # v249: التعلم من المحادثة — الاسم المنطوق يرتبط بالاسم الأصلي للسلعة
             _remember_correction(uid, name, str(prods[0].get("name") or ""),
                                  scope="product", source="move")
@@ -3647,8 +3883,8 @@ async def _local_engine(text, user):
             sugg = await _suggestions_for(name, user, 3)
             if sugg:
                 _PENDING[uid] = {"kind": "await_pick", "choices": sugg, "qty": qty,
-                                 "direction": direction, "pu": 0, "ts": time.time(),
-                                 "spoken": name}
+                                 "direction": direction, "pu": int(_pu_flex or 0),
+                                 "ts": time.time(), "spoken": name}
                 listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
                                     % (i + 1, p.get("name"), p.get("id"), p.get("quantity"))
                                     for i, p in enumerate(sugg))
@@ -3664,15 +3900,26 @@ async def _local_engine(text, user):
         listing = "\n".join("%s. %s (المعرف %s، الكمية %s)"
                             % (i + 1, p.get("name"), p.get("id"), p.get("quantity"))
                             for i, p in enumerate(prods[:5]))
-        _pu_pick = 0
-        _mpu2 = _RX_PALU.search(t)
-        if _mpu2 and direction == "in":
-            _pu_pick = int(_mpu2.group(1))
+        _pu_pick = int(_pu_flex or 0)
         _PENDING[uid] = {"kind": "await_pick", "choices": prods[:5], "qty": qty,
                          "direction": direction, "pu": _pu_pick, "ts": time.time(),
                          "spoken": name}
         return "وجدت عدة سلع%s تناسب «%s» — بأي نعمل؟ اكتب الرقم (أو «إلغاء»):\n%s" \
                % (note, name, listing), ["agent_search_products"]
+    # v250: طلب حركة بلا كمية («زيدلي شانيل بيج» / «نصرف من كذا») — الطلب يستكمل
+    # حتى النهاية بسؤال صريح، ولا تخمين ولا تنفيذ ناقص أبداً.
+    nmq = _move_missing_qty(t)
+    if nmq:
+        _qn, _qd, _qp = nmq
+        ctxq = _ctx_get(uid)
+        if _RX_PRON.fullmatch(_qn.strip()) or not _qn:
+            if not ctxq.get("pname"):
+                return ("أي سلعة تقصد؟ اذكر اسمها والكمية — مثال: «زيدلي chanel beige 20 علبة».", [])
+            _qn = ctxq["pname"]
+        _PENDING[uid] = {"kind": "await_qty", "name": _qn, "direction": _qd,
+                         "pal": bool(_qp), "ts": time.time()}
+        return ("كم الكمية لـ«%s»؟ اكتب العدد فقط (مثال: 20 أو عشرين%s)"
+                % (_qn, " — أو عدد الـ palette مثال: 2" if _qp else "")), []
     # 4) كتابة: سلعة جديدة
     ap = _parse_add_product(t)
     if ap:
@@ -4004,6 +4251,8 @@ async def _handle_message_core(user, text, conv_id=None):
                 _prow = res.get("product") if isinstance(res.get("product"), dict) else {}
                 _pid = int(_prow.get("id") or 0)
                 if _pid:
+                    # v250: السياق يتذكر السلعة الجديدة — «زيدلها 2 palette» تعود إليها
+                    _ctx_set(uid, pid=_pid, pname=str(fargs.get("name") or ""))
                     _pal_factor_store(uid, _pid, str(fargs.get("name") or ""), _pq_txt)
                     _pal_ask = {"reply": _pal_factor_reply(str(fargs.get("name") or ""), _pq_txt)}
         if _pal_ask is not None:
@@ -4369,14 +4618,19 @@ async def _h_chat_settings_save(request):
 
 
 def _chat_export_text(groups, version):
-    """تنسيق سجل المحادثات نصاً عربياً مقروءاً — ملف قابل للحفظ على الجهاز."""
+    """تنسيق سجل المحادثات نصاً عربياً مقروءاً — ملف قابل للحفظ على الجهاز.
+    v250: كل محادثة تشمل رسائلها (الطلبات النصية والصوتية، ردود Le Roi AI)
+    والعمليات التي نُفِّذت فعلاً والعمليات الفاشلة بأسبابها والأدوات المستخدمة."""
     stamp = time.strftime("%Y-%m-%d %H:%M")
     total = sum(len(g["messages"]) for g in groups)
+    ops_total = sum(len(g.get("operations") or []) for g in groups)
     out = ["سجل محادثات Le Roi AI — وكيل %s — صدر بتاريخ %s (بتوقيت الجزائر)"
            % (version, stamp),
-           "عدد المحادثات: %s — عدد الرسائل: %s" % (len(groups), total),
+           "عدد المحادثات: %s — عدد الرسائل: %s — عدد العمليات: %s"
+           % (len(groups), total, ops_total),
            "=" * 62]
     role_lbl = {"user": "أنت", "agent": "Le Roi AI", "tool": "أداة", "assistant": "Le Roi AI"}
+    res_lbl = {"success": "نجحت ✓", "fail": "فشلت ✗", "error": "خطأ ✗"}
     for g in groups:
         c = g["conv"]
         out.append("")
@@ -4390,15 +4644,123 @@ def _chat_export_text(groups, version):
             out.append("[%s] %s%s:" % (m.get("ts") or "—", who, tool))
             for ln in str(m.get("content") or "").splitlines() or [""]:
                 out.append("    " + ln)
+        ops = g.get("operations") or []
+        if ops:
+            out.append("")
+            out.append("العمليات في هذه المحادثة (%s):" % len(ops))
+            for k, o in enumerate(ops, 1):
+                ch = "🎤 صوت" if o.get("channel") == "voice" else "⌨ كتابة"
+                out.append("  %s) [%s] %s — نتيجة: %s%s — الأدوات: %s"
+                           % (k, o.get("ts") or "—", ch,
+                              res_lbl.get(str(o.get("result")), str(o.get("result"))),
+                              " — تحقق ✓" if o.get("verified") else "",
+                              o.get("tools") or "—"))
+                if o.get("input_text"):
+                    out.append("     الطلب: %s" % o.get("input_text"))
+                if o.get("interpretation"):
+                    out.append("     المعالجة: %s" % o.get("interpretation"))
+                if o.get("reply"):
+                    for ln in str(o.get("reply")).splitlines()[:4]:
+                        out.append("     الرد: %s" % ln)
+                if o.get("error"):
+                    out.append("     سبب الفشل: %s" % o.get("error"))
     out.append("")
     out.append("=" * 62)
     out.append("نهاية السجل — Le Roi Ceramique — سجل المحادثات قابل للحفظ على جهازك.")
     return "\n".join(out)
 
 
+def _ops_for_conv(cid):
+    """v250: عمليات محادثة واحدة من agent_logs — الطلب والمعالجة والأدوات والنتيجة
+    والتحقق والرد وسبب الفشل والمدة — أساس «سجل محادثات Le Roi AI» في الإعدادات
+    وفي التصدير JSON/TXT معاً (مصدر واحد لا يتضاعف ولا يتباين)."""
+    try:
+        rows = _q("SELECT channel, input_text, interpretation, tools, steps, result, "
+                  "verified, reply, error, duration_ms, "
+                  "to_char(created_at AT TIME ZONE 'Africa/Algiers', 'YYYY-MM-DD HH24:MI:SS') AS ts "
+                  "FROM agent_logs WHERE conversation_id = %s ORDER BY id ASC LIMIT 200",
+                  (cid,), fetch="all") or []
+    except Exception:
+        rows = []
+    out = []
+    for r in rows:
+        o = dict(r)
+        try:
+            o["steps"] = json.loads(str(o.get("steps") or "[]"))
+        except (ValueError, TypeError):
+            o["steps"] = []
+        out.append(o)
+    return out
+
+
+def _db_chat_log_list(uid, limit=30, offset=0):
+    """v250: سجل المحادثات لصاحبها — كل محادثة مع عدّ رسائلها وعملياتها
+    (ناجحة/فاشلة) وأدواتها — قائمة مستمرة منظمة لا تقتصر على آخر محادثة."""
+    convs = _q("SELECT id, title, status, "
+               "to_char(created_at AT TIME ZONE 'Africa/Algiers', 'YYYY-MM-DD HH24:MI') AS ts, "
+               "to_char(last_at AT TIME ZONE 'Africa/Algiers', 'YYYY-MM-DD HH24:MI') AS last_ts "
+               "FROM agent_conversations WHERE user_id = %s "
+               "ORDER BY last_at DESC LIMIT %s OFFSET %s",
+               (uid, max(1, min(50, int(limit))), max(0, int(offset))), fetch="all") or []
+    if not convs:
+        return []
+    ids = [c["id"] for c in convs]
+    agg = {}
+    try:
+        for r in _q("SELECT conversation_id, COUNT(*) AS total, "
+                    "COUNT(*) FILTER (WHERE result = 'success') AS ok, "
+                    "COUNT(*) FILTER (WHERE result IN ('fail', 'error')) AS fail "
+                    "FROM agent_logs WHERE conversation_id = ANY(%s) GROUP BY conversation_id",
+                    (ids,), fetch="all") or []:
+            agg[r["conversation_id"]] = dict(r)
+    except Exception:
+        agg = {}
+    tools = {}
+    try:
+        for r in _q("SELECT conversation_id, tools FROM agent_logs "
+                    "WHERE conversation_id = ANY(%s) LIMIT 600", (ids,), fetch="all") or []:
+            cid = r["conversation_id"]
+            tools.setdefault(cid, set()).update(
+                t for t in str(r.get("tools") or "").split(",") if t)
+    except Exception:
+        tools = {}
+    out = []
+    for c in convs:
+        cid = c["id"]
+        nm = _q("SELECT COUNT(*) AS n FROM agent_messages WHERE conversation_id = %s",
+                (cid,), fetch="one") or {}
+        a = agg.get(cid) or {}
+        out.append({"id": cid, "title": c.get("title") or "", "status": c.get("status") or "",
+                    "ts": c.get("ts") or "", "last_ts": c.get("last_ts") or "",
+                    "messages": int(nm.get("n") or 0),
+                    "ops_total": int(a.get("total") or 0),
+                    "ops_ok": int(a.get("ok") or 0),
+                    "ops_fail": int(a.get("fail") or 0),
+                    "tools": sorted(tools.get(cid) or [])[:6]})
+    return out
+
+
+def _db_chat_log_detail(uid, cid, is_owner=False):
+    """v250: تفاصيل محادثة واحدة — رسائلها (الطلبات النصية والصوتية والردود)
+    وعملياتها المنفذة والفاشلة بأسبابها والأدوات المستخدمة."""
+    row = _q("SELECT id, user_id, title, status, "
+             "to_char(created_at AT TIME ZONE 'Africa/Algiers', 'YYYY-MM-DD HH24:MI') AS ts, "
+             "to_char(last_at AT TIME ZONE 'Africa/Algiers', 'YYYY-MM-DD HH24:MI') AS last_ts "
+             "FROM agent_conversations WHERE id = %s", (cid,), fetch="one")
+    if not row or (row["user_id"] != uid and not is_owner):
+        return None
+    msgs = _q("SELECT role, content, tool_name, "
+              "to_char(created_at AT TIME ZONE 'Africa/Algiers', 'YYYY-MM-DD HH24:MI:SS') AS ts "
+              "FROM agent_messages WHERE conversation_id = %s ORDER BY id ASC LIMIT 300",
+              (cid,), fetch="all") or []
+    return {"conv": dict(row), "messages": [dict(m) for m in msgs],
+            "operations": _ops_for_conv(cid)}
+
+
 async def _h_chat_export(request):
     """GET /api/agent/chat/export — تنزيل سجل المحادثات إلى الجهاز:
-    كل المحادثات أو محادثة واحدة (?cid=)، بصيغة txt (افتراضي) أو json."""
+    كل المحادثات أو محادثة واحدة (?cid=)، بصيغة txt (افتراضي) أو json.
+    v250: التصدير يشمل الرسائل والعمليات المنفذة والفاشلة بأسبابها والأدوات."""
     e = _guard_enabled()
     if e:
         return e
@@ -4428,7 +4790,10 @@ async def _h_chat_export(request):
                   "'YYYY-MM-DD HH24:MI') AS ts FROM agent_messages "
                   "WHERE conversation_id = %s ORDER BY id ASC",
                   (c["id"],), fetch="all") or []
-        groups.append({"conv": dict(c), "messages": msgs})
+        # v250: العمليات مع الرسائل — سجل مراجعة كامل (نجاحات وإخفاقات وأسبابها)
+        ops = _ops_for_conv(c["id"])
+        groups.append({"conv": dict(c), "messages": [dict(m) for m in msgs],
+                       "operations": ops})
     fmt = (request.query.get("format") or "txt").lower()
     stamp = time.strftime("%Y%m%d-%H%M")
     fname = "leroi-chat-%s-%s" % (cid if cid else "all", stamp)
@@ -4446,6 +4811,43 @@ async def _h_chat_export(request):
                         charset="utf-8",
                         headers={"Content-Disposition":
                                  "attachment; filename=%s.txt" % fname})
+
+
+async def _h_chat_log(request):
+    """GET /api/agent/chat/log — سجل محادثات Le Roi AI داخل الإعدادات:
+    قائمة المحادثات المستمرة مع عدّ الرسائل والعمليات الناجحة والفاشلة والأدوات."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request)
+    if err:
+        return err
+    try:
+        limit = max(1, min(50, int(request.query.get("limit") or "30")))
+        offset = max(0, min(1000, int(request.query.get("offset") or "0")))
+    except (TypeError, ValueError):
+        limit, offset = 30, 0
+    rows = await _bot()._pwa_run(_db_chat_log_list, user.get("id") or 0, limit, offset)
+    return _json({"ok": True, "version": str(AGENT_VERSION), "conversations": rows})
+
+
+async def _h_chat_log_one(request):
+    """GET /api/agent/chat/log/{cid} — تفاصيل محادثة واحدة من سجل الإعدادات:
+    الرسائل (طلبات صوتية/نصية وردود) والعمليات المنفذة والفاشلة بأسبابها."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request)
+    if err:
+        return err
+    cid = (request.match_info.get("cid") or "").strip()
+    if not cid.isdigit():
+        return _json({"error": "رقم محادثة غير صالح"}, 400)
+    data = await _bot()._pwa_run(_db_chat_log_detail, user.get("id") or 0, int(cid),
+                                 _is_owner_level(user))
+    if not data:
+        return _json({"error": "المحادثة غير موجودة أو ليست لك"}, 403)
+    return _json({"ok": True, "version": str(AGENT_VERSION), **data})
 
 
 # ═══════════════ v237: صفحة المساعد المستقلة — /assistant ═══════════════
@@ -5010,19 +5412,20 @@ def _log_op(user, channel, text, out, steps, dur, conv_id, kind=None):
         tools = ",".join(tools_set) or ",".join(str(t) for t in (out.get("tools") or [])[:6])
         interp = "engine=%s model=%s provider=%s" % (
             out.get("engine") or "-", out.get("model") or "-", out.get("provider") or "-")
+        # v250: خصوصية السجل — قناع الأسرار على كل ما يُخزَّن (لا كلمات مرور ولا مفاتيح)
         _x("INSERT INTO agent_logs (user_id, user_name, channel, input_text, interpretation, "
            "tools, steps, result, verified, reply, error, duration_ms, conversation_id) "
            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
            (user.get("id") or 0,
             clean_text(str(user.get("first_name") or user.get("username") or ""), 120),
             str(channel or "text")[:10],
-            clean_text(str(text or ""), 500),
-            clean_text(interp, 200),
-            clean_text(tools, 200),
+            mask_secrets(clean_text(str(text or ""), 500)),
+            mask_secrets(clean_text(interp, 200)),
+            mask_secrets(clean_text(tools, 200)),
             json.dumps(steps, ensure_ascii=False)[:1500],
             result, verified,
-            clean_text(str(out.get("reply") or ""), 1000),
-            clean_text(err, 500),
+            mask_secrets(clean_text(str(out.get("reply") or ""), 1000)),
+            mask_secrets(clean_text(err, 500)),
             int(dur * 1000), conv_id))
     except Exception as e:
         try:
@@ -5617,6 +6020,9 @@ def register_routes(app):
     app.router.add_get("/api/agent/chat/settings", _h_chat_settings)
     app.router.add_post("/api/agent/chat/settings", _h_chat_settings_save)
     app.router.add_get("/api/agent/chat/export", _h_chat_export)
+    # v250: سجل المحادثات داخل الإعدادات — قائمة المحادثات وتفاصيل كل واحدة
+    app.router.add_get("/api/agent/chat/log", _h_chat_log)
+    app.router.add_get(r"/api/agent/chat/log/{cid:\d+}", _h_chat_log_one)
     _LOG.info("%s routes registered: 11 API + /assistant + /voice + /app/* + voice=%s + write tools=%s",
               MARKER, bool(CFG["gemini_key"]), CFG["write_enabled"])
     try:
@@ -5917,24 +6323,124 @@ function leroiChatInit(){
     var menu=document.querySelector("#setPanel .spmenu");
     var sec=document.getElementById("v-set");
     if(!menu||!sec||document.getElementById("spLeroiChat"))return;
+    /* v250: القسم باسمه المطلوب داخل إعدادات التطبيق نفسها — بلا أي مدخل خارجي */
     var b=document.createElement("button");
     b.className="spitem";b.id="spLeroiChat";
-    b.innerHTML='<span class="spi">💬</span><span class="spt"><b>محادثة Le Roi AI</b><small>التعلم من المحادثة وسجلها القابل للتنزيل</small></span>';
+    b.innerHTML='<span class="spi">💬</span><span class="spt"><b>سجل محادثات Le Roi AI</b><small>استعراض المحادثات والعمليات وتنزيلها — والتعلم من المحادثة</small></span>';
     var lg=document.getElementById("spLogout");
     if(lg&&lg.parentNode===menu)menu.insertBefore(b,lg);else menu.appendChild(b);
     var card=document.createElement("div");
     card.className="card";card.id="leroiChatCard";card.style.display="none";
     card.style.marginBottom="12px";
-    card.innerHTML='<p class="sect">💬 محادثة Le Roi AI — التعلم والسجل</p>'
-      +'<div id="leroiChatBody" style="font-size:13.5px;line-height:2">… جارٍ التحميل</div>';
+    card.innerHTML='<p class="sect">💬 سجل محادثات Le Roi AI — التعلم والسجل والتنزيل</p>'
+      +'<div id="leroiChatBody" style="font-size:13.5px;line-height:1.9">… جارٍ التحميل</div>'
+      +'<div id="leroiLogSec" style="display:none">'
+      +'<p style="margin:12px 0 6px;font-weight:800;font-size:13.5px">📖 سجل المحادثات — مستمر ومنظّم (لا آخر محادثة فقط)</p>'
+      +'<p id="leroiLogSum" class="hint" style="margin:0 0 8px"></p>'
+      +'<div id="leroiLogList"></div>'
+      +'<div id="leroiLogDetail" style="display:none"></div>'
+      +'<div class="row2" style="margin-top:8px"><button id="lgMore" class="btn mini gray" style="display:none">عرض محادثات أقدم</button>'
+      +'<button id="lgRefresh" class="btn mini gray">🔄 تحديث السجل</button></div>'
+      +'</div>'
+      +'<div class="row2" style="margin-top:12px"><button id="lgDlTxt" class="btn mini">⬇️ تنزيل السجل كاملاً TXT</button><button id="lgDlJson" class="btn mini gray">⬇️ JSON</button></div>'
+      +'<p style="margin:8px 0 0;font-size:12px;color:var(--mut,#5b6b7b)">كل محادثة تُحفظ بطلباتك (كتابة أو صوتاً بعد تحويلها نصاً) وردود Le Roi AI والعمليات المنفَّذة والفاشلة بأسبابها والأدوات المستخدمة — قناع الأسرار مطبَّق: لا كلمات مرور ولا مفاتيح في السجل.</p>';
     sec.appendChild(card);
     function tok(){try{return localStorage.getItem("ceram_sess")||""}catch(e){return ""}}
     function req(path,opts){opts=opts||{};path=(window.CERAM_API_ROOT||"")+path;
       var h=Object.assign({},opts.headers||{});var t=tok();if(t)h["X-Session-Token"]=t;
       return fetch(path,Object.assign({credentials:"same-origin"},opts,{headers:h}))
       .then(function(r){return r.json().then(function(d){return{ok:r.ok,status:r.status,d:d}})})}
-    function dl(f){var a=document.createElement("a");
-      a.href=(window.CERAM_API_ROOT||"")+"/api/agent/chat/export?format="+f;a.click()}
+    function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){
+      return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+    function dl(f,cid){var a=document.createElement("a");
+      a.href=(window.CERAM_API_ROOT||"")+"/api/agent/chat/export?format="+f+(cid?"&cid="+cid:"");
+      a.click()}
+    var LOG=null;
+    var RES_LBL={success:["نجحت ✓","var(--ok,#15803d)"],fail:["فشلت ✗","var(--bad,#b3261e)"],error:["خطأ ✗","var(--bad,#b3261e)"]};
+    var ROLE_LBL={user:"أنت",agent:"Le Roi AI",tool:"أداة",assistant:"Le Roi AI",system:"نظام"};
+    function opRow(o){
+      var r=RES_LBL[o.result]||[o.result||"—","#5b6b7b"];
+      var ch=(o.channel==="voice"?"🎤 صوت":"⌨ كتابة");
+      var h='<div style="border:1px solid var(--line,#e5eaf0);border-radius:10px;padding:8px 10px;margin:6px 0;font-size:12.8px">'
+        +'<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
+        +'<b style="color:'+r[1]+'">'+r[0]+'</b>'
+        +(o.verified?'<span style="color:var(--ok,#15803d)">تحقق ✓</span>':"")
+        +'<span>'+ch+'</span><span style="color:var(--mut,#5b6b7b)">'+esc(o.ts||"")+'</span>'
+        +'<span style="color:var(--mut,#5b6b7b)">المدة: '+(o.duration_ms|0)+'ms</span></div>'
+        +(o.tools?'<div style="color:var(--mut,#5b6b7b);margin-top:2px">الأدوات: '+esc(o.tools)+'</div>':"")
+        +(o.input_text?'<div style="margin-top:3px">الطلب: '+esc(o.input_text)+'</div>':"")
+        +(o.interpretation?'<div style="color:var(--mut,#5b6b7b)">المعالجة: '+esc(o.interpretation)+'</div>':"")
+        +(o.reply?'<div style="white-space:pre-wrap;margin-top:3px">الرد: '+esc(String(o.reply).split("\\n").slice(0,4).join("\\n"))+'</div>':"")
+        +(o.error?'<div style="color:var(--bad,#b3261e);margin-top:3px">سبب الفشل: '+esc(o.error)+'</div>':"")
+        +'</div>';
+      return h}
+    function openConv(cid){
+      var dlBox=document.getElementById("leroiLogDetail");
+      var lst=document.getElementById("leroiLogList");
+      dlBox.style.display="";lst.style.display="none";
+      dlBox.innerHTML='<p style="margin:6px 0">… جارٍ تحميل المحادثة</p>';
+      req("/api/agent/chat/log/"+cid).then(function(r){
+        if(!r.ok||!r.d||!r.d.ok){dlBox.innerHTML='<p>'+(esc((r.d&&r.d.error)||"تعذر التحميل"))+'</p>'
+          +'<button class="btn mini gray" id="lgBack">↩ رجوع للقائمة</button>';bindBack();return}
+        var c=r.d.conv||{},msgs=r.d.messages||[],ops=r.d.operations||[];
+        var h='<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+          +'<b>محادثة #'+esc(c.id)+' — '+esc(c.ts||"")+'</b>'
+          +'<button class="btn mini gray" id="lgBack">↩ رجوع</button></div>'
+          +'<div style="margin:8px 0">';
+        msgs.forEach(function(m){
+          var who=ROLE_LBL[m.role]||m.role;
+          h+='<div style="border-radius:10px;padding:7px 10px;margin:5px 0;font-size:13px;white-space:pre-wrap;'
+            +(m.role==="user"?'background:var(--bg,#f4f6f8)':'background:#fff;border:1px solid var(--line,#e5eaf0)')
+            +'"><b>'+esc(who)+((m.tool_name)?" ["+esc(m.tool_name)+"]":"")+'</b>'
+            +'<span style="color:var(--mut,#5b6b7b);font-size:11px"> — '+esc(m.ts||"")+'</span><br>'+esc(m.content)+'</div>'});
+        h+='</div>';
+        h+='<p style="margin:10px 0 6px;font-weight:800">العمليات في هذه المحادثة ('+ops.length+')</p>';
+        if(!ops.length)h+='<p class="hint">لا عمليات مسجلة في هذه المحادثة.</p>';
+        ops.forEach(function(o){h+=opRow(o)});
+        h+='<div class="row2" style="margin-top:10px">'
+          +'<button class="btn mini" id="lgConvTxt">⬇️ هذه المحادثة TXT</button>'
+          +'<button class="btn mini gray" id="lgConvJson">⬇️ JSON</button></div>';
+        dlBox.innerHTML=h;
+        document.getElementById("lgConvTxt").addEventListener("click",function(){dl("txt",cid)});
+        document.getElementById("lgConvJson").addEventListener("click",function(){dl("json",cid)});
+        bindBack();
+      }).catch(function(){dlBox.innerHTML='<p>تعذر الاتصال بالخادم.</p>';bindBack()})}
+    function bindBack(){
+      var bb=document.getElementById("lgBack");
+      if(bb)bb.addEventListener("click",function(){
+        document.getElementById("leroiLogDetail").style.display="none";
+        document.getElementById("leroiLogDetail").innerHTML="";
+        document.getElementById("leroiLogList").style.display="";
+        renderLog()})}
+    function renderLog(){
+      var lst=document.getElementById("leroiLogList");
+      var cs=(LOG&&LOG.conversations)||[];
+      var tot=0,ok=0,fail=0;
+      cs.forEach(function(c){tot+=c.ops_total|0;ok+=c.ops_ok|0;fail+=c.ops_fail|0});
+      document.getElementById("leroiLogSum").textContent=
+        cs.length?("عدد المحادثات المعروضة: "+cs.length+" — العمليات: "+tot+" (ناجحة "+ok+"، فاشلة "+fail+")"):"";
+      if(!cs.length){lst.innerHTML='<p class="hint">لا محادثات محفوظة بعد — تحدث إلى Le Roi AI وستظهر هنا.</p>';return}
+      var h="";
+      cs.forEach(function(c){
+        var failBadge=(c.ops_fail|0)>0?'<span style="color:var(--bad,#b3261e)">فاشلة '+c.ops_fail+'</span>':"";
+        h+='<div class="leroiConv" data-cid="'+esc(c.id)+'" style="border:1px solid var(--line,#e5eaf0);border-radius:10px;padding:8px 10px;margin:5px 0;cursor:pointer;font-size:13px">'
+          +'<b>محادثة #'+esc(c.id)+'</b>'+(c.title?' — «'+esc(c.title)+'»':"")+(c.status&&c.status!=="active"?' <span style="color:var(--mut,#5b6b7b)">('+esc(c.status)+')</span>':"")
+          +'<br><span style="color:var(--mut,#5b6b7b)">'+esc(c.ts||"")+' — آخر نشاط: '+esc(c.last_ts||"")+'</span>'
+          +'<br>رسائل: '+esc(c.messages|0)+' — عمليات: '+esc(c.ops_total|0)+' (ناجحة '+esc(c.ops_ok|0)+') '+(failBadge?' — '+failBadge:"")
+          +((c.tools&&c.tools.length)?'<br><span style="color:var(--mut,#5b6b7b)">أدوات: '+esc(c.tools.join("، "))+'</span>':"")
+          +'</div>'});
+      lst.innerHTML=h;
+      lst.querySelectorAll(".leroiConv").forEach(function(el){
+        el.addEventListener("click",function(){openConv(el.getAttribute("data-cid"))})});
+      var more=document.getElementById("lgMore");
+      if(more)more.style.display=cs.length>=30?"":"none"}
+    function loadLog(){
+      var sec=document.getElementById("leroiLogSec");
+      sec.style.display="";
+      req("/api/agent/chat/log?limit=30").then(function(r){
+        if(r.ok&&r.d&&r.d.ok){LOG=r.d;renderLog()}
+        else document.getElementById("leroiLogList").innerHTML='<p class="hint">'+esc((r.d&&r.d.error)||"غير متاح الآن")+'</p>'})
+      .catch(function(){document.getElementById("leroiLogList").innerHTML='<p class="hint">تعذر الاتصال بالخادم.</p>'})}
     function render(st){
       var can=!!st.can_edit;
       var tg=function(id,label,desc,on){
@@ -5944,16 +6450,14 @@ function leroiChatInit(){
              :'<span class="badge '+(on?'g':'n')+'">'+(on?'مفعّل':'معطل')+'</span>')+'</div>'};
       document.getElementById("leroiChatBody").innerHTML=
         '<p style="margin:6px 0;color:var(--mut,#5b6b7b)">وكيل '+st.version+' — المحرك: '+(st.engine==="llm"?"ذكاء سحابي + قواعد":"قواعد محلية (بلا مهلة)")+'</p>'
-        +tg("lgRules","القواعد أولاً","أوامر المخزون المعروفة تُنفّذ فوراً بلا انتظار النموذج — بلا مهلة إطلاقاً",st.rules_first)
+        +tg("lgRules","القواعد أولاً","فهم حر للنية بأي صيغة — والعمليات الحساسة بتأكيد وتحقق",st.rules_first)
         +tg("lgLearn","التعلم من المحادثة","أسماء السلع ومعاملات palette وتصحيحاتك تُحفظ ويُستعمل لاحقاً",st.learn_from_chat)
-        +tg("lgSave","حفظ سجل المحادثة","كل رسالة تُخزن في سجل قابل للمراجعة والتنزيل",st.save_chat_log)
-        +(can?'<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line,#e5eaf0)"><div style="flex:1"><b>مهلة النموذج (ثانية)</b><br><small style="color:var(--mut,#5b6b7b)">بعدها يرد القواعد المحلية فوراً</small></div><input id="lgBudget" type="number" min="10" max="120" value="'+st.msg_budget+'" style="width:80px;border:1px solid var(--line,#cbd5e0);border-radius:8px;padding:6px"></div>\n'
-           +'<div class="row2" style="margin-top:10px"><button id="lgSaveBtn" class="btn mini gold">💾 حفظ الإعدادات</button><button id="lgLogs" class="btn mini gray">📄 سجل العمليات</button></div>':'')
-        +'<div class="row2" style="margin-top:10px"><button id="lgDlTxt" class="btn mini">⬇️ تنزيل السجل TXT</button><button id="lgDlJson" class="btn mini gray">⬇️ JSON</button></div>'
-        +'<p style="margin:8px 0 0;font-size:12px;color:var(--mut,#5b6b7b)">السجل يُبنى من محادثاتك المحفوظة ويُنزّل ملفاً على جهازك مباشرة.</p>';
+        +tg("lgSave","حفظ سجل المحادثة","كل رسالة وكل عملية تُخزن في السجل المستمر",st.save_chat_log)
+        +(can?'<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line,#e5eaf0)"><div style="flex:1"><b>مهلة النموذج (ثانية)</b><br><small style="color:var(--mut,#5b6b7b)">بعدها يرد القواعد المحلية فوراً</small></div><input id="lgBudget" type="number" min="10" max="120" value="'+st.msg_budget+'" style="width:80px;border:1px solid var(--line,#cbd5e0);border-radius:8px;padding:6px"></div>\\n'
+           +'<div class="row2" style="margin-top:10px"><button id="lgSaveBtn" class="btn mini gold">💾 حفظ الإعدادات</button></div>':'');
       if(can){
         var cur=st;
-        ["lgRules","lgLearn","lgSave"].forEach(function(id,i){var el=document.getElementById(id);if(!el)return;
+        ["lgRules","lgLearn","lgSave"].forEach(function(id){var el=document.getElementById(id);if(!el)return;
           el.addEventListener("click",function(){
             var keys={lgRules:"rules_first",lgLearn:"learn_from_chat",lgSave:"save_chat_log"};
             var k=keys[id];var body={};body[k]=!cur[k];
@@ -5967,25 +6471,33 @@ function leroiChatInit(){
           req("/api/agent/chat/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({msg_budget:v})})
           .then(function(r){if(r.ok&&r.d&&r.d.ok){Object.assign(cur,r.d.settings);render(cur)}else{alert((r.d&&r.d.error)||"فشل الحفظ")}})
           .catch(function(){alert("تعذر الاتصال")}).finally(function(){sb.disabled=false})});
-        var lb=document.getElementById("lgLogs");
-        if(lb)lb.addEventListener("click",function(){window.open((window.CERAM_API_ROOT||"")+"/logs","_blank")});
       }
-      var t1=document.getElementById("lgDlTxt"),t2=document.getElementById("lgDlJson");
-      if(t1)t1.addEventListener("click",function(){dl("txt")});
-      if(t2)t2.addEventListener("click",function(){dl("json")});
     }
     b.addEventListener("click",function(){
       try{if(typeof gotoSetCard==="function"){gotoSetCard("leroiChatCard",true)}}catch(e){}
       req("/api/agent/chat/settings").then(function(r){
         if(r.ok&&r.d&&r.d.ok)render(r.d.settings);
         else document.getElementById("leroiChatBody").innerHTML="غير متاح الآن — الوكيل معطل أو الجلسة منتهية.";
-      }).catch(function(){document.getElementById("leroiChatBody").innerHTML="تعذر الاتصال بالخادم."})});
+        loadLog();
+      }).catch(function(){document.getElementById("leroiChatBody").innerHTML="تعذر الاتصال بالخادم.";loadLog()})});
+    var r1=document.getElementById("lgDlTxt"),r2=document.getElementById("lgDlJson");
+    if(r1)r1.addEventListener("click",function(){dl("txt")});
+    if(r2)r2.addEventListener("click",function(){dl("json")});
+    var rf=document.getElementById("lgRefresh");
+    if(rf)rf.addEventListener("click",loadLog);
+    var mo=document.getElementById("lgMore");
+    if(mo)mo.addEventListener("click",function(){
+      var n=((LOG&&LOG.conversations)||[]).length;
+      req("/api/agent/chat/log?limit=30&offset="+n).then(function(r){
+        if(r.ok&&r.d&&r.d.ok&&r.d.conversations){
+          LOG=LOG||{conversations:[]};
+          LOG.conversations=LOG.conversations.concat(r.d.conversations);
+          renderLog()}})});
   }catch(e){}
 }
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",leroiChatInit);
 else leroiChatInit();
 })();
-</script>
 """
 
 
