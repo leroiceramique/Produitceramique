@@ -150,14 +150,18 @@ class TestCorrections(unittest.TestCase):
     def test_product_aliases_merges_corrections(self):
         cap = CaptureDB(select_rows=[{"spoken": "شانيل بيج", "actual": "chanel beige 30/90"}])
         patch_db(cap)
+        orig = leroi_ai._get_setting
         leroi_ai._get_setting = lambda k, d="": "{}"
+        self.addCleanup(setattr, leroi_ai, "_get_setting", orig)
         merged = leroi_ai._product_aliases()
         self.assertEqual(merged.get("شانيل بيج"), "chanel beige 30/90")
 
     def test_owner_setting_beats_learned(self):
         cap = CaptureDB(select_rows=[{"spoken": "شانيل", "actual": "learned-product"}])
         patch_db(cap)
+        orig = leroi_ai._get_setting
         leroi_ai._get_setting = lambda k, d="": '{"شانيل": "owner-product"}'
+        self.addCleanup(setattr, leroi_ai, "_get_setting", orig)
         merged = leroi_ai._product_aliases()
         self.assertEqual(merged.get("شانيل"), "owner-product")
 

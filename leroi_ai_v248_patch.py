@@ -559,3 +559,32 @@ def add_v248_routes(app):
     _ROUTES_DONE = True
     _LOG.info("%s chat settings/export routes registered", MARK)
     return True
+
+
+def apply_v248_patch():
+    """v248: نقطة التطبيق التي يستدعيها leroi_companion عند الإقلاع.
+    الإصلاح الحاسم (v249): هذه الدالة كانت مفقودة من الملف — استيرادها في
+    Companion كان يفشل ImportError فيسقط الترقيع كله بصمت (لا قواعد أولاً،
+    لا إعدادات محادثة، لا سجل) رغم وجود كل الكود. الآن:
+    • ملف وكيل نظيف v248+ → ترقيع معطّل تلقائياً (الملف يفعل كل شيء بنفسه).
+    • ملف وكيل قديم v247 → الترقيع يطبق مكوّناته كما كان مصمماً."""
+    la = _la()
+    if la is None:
+        _LOG.info("%s apply skipped — leroi_ai not loaded yet", MARK)
+        return False
+    ver = str(getattr(la, "AGENT_VERSION", ""))
+    nums = [int(x) for x in re.findall(r"\d+", ver)[:1]]
+    if nums and nums[0] >= 248:
+        _LOG.info("%s apply skipped — clean agent file %s (patch built-in)", MARK, ver)
+        return False
+    S = _make_settings(la)
+    try:
+        _wrap_gates(la, S)
+        la._parse_add_product = lambda t, _la=la: _parse_add_product_v248(_la, t)
+        la._V248_ENDPOINTS = _make_endpoints(la, S)
+        la._handle_message_core = _make_handle_message_core(la, S)
+        _LOG.info("%s patch applied on agent %s (rules-first + chat settings)", MARK, ver)
+        return True
+    except Exception as e:
+        _LOG.warning("%s patch apply failed (agent unaffected): %r", MARK, e)
+        return False

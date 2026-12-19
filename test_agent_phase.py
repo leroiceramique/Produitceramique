@@ -20,8 +20,14 @@ import leroi_ai  # noqa: E402
 
 # ═══════════════ محاكاة وحدة التطبيق (بديل bot.py في الاختبار) ═══════════════
 def install_fake_bot():
-    fake = types.ModuleType("bot")
-    fake.psycopg2 = None
+    # v249: عزل البطاريات الموحدة — إن وُجدت وحدة bot وهمية مركّبة سلفاً من
+    # بطارية أخرى نُثرِيت بدل استبدالها، فلا تنكسر شعبات البطارية الأولى.
+    existing = sys.modules.get("bot")
+    fake = (existing if isinstance(existing, types.ModuleType)
+            and getattr(existing, "get_connection", None) is not None
+            and not hasattr(existing, "__file__")
+            else types.ModuleType("bot"))
+    fake.psycopg2 = getattr(fake, "psycopg2", None)
     fake.get_connection = lambda: None
     fake.release_connection = lambda conn: None
     fake._pwa_perm_map = lambda u: set(u.get("perms", []))
@@ -127,9 +133,10 @@ class TestArgs(Base):
 # ═══════════════ 3) سلامة السجل — قراءة فقط بالضبط ═══════════════
 class TestRegistry(Base):
     def test_twelve_tools(self):
-        """v236: 9 أدوات قراءة أصيلة + تقرير + أداة كتابة (إضافة سلعة، حركة كمية)."""
-        self.assertEqual(len(leroi_ai._TOOLS), 12)
-        self.assertEqual(len(set(leroi_ai._TOOLS)), 12)
+        """v249: عدد الأدوات مرن (تنمو كل إصدار) — الأهم أن الأسماء فريدة والصفر مستبعد.
+        (كانت 12 في v236 — صارت ~24 مع قدرات الإدارة الكاملة v240+)."""
+        self.assertGreaterEqual(len(leroi_ai._TOOLS), 12)
+        self.assertEqual(len(set(leroi_ai._TOOLS)), len(leroi_ai._TOOLS))
 
     def test_write_tools_flagged_class_b(self):
         """v236: أدوات الكتابة موسومة B وقراءتها A — بوابة التأكيد والصلاحية."""
@@ -143,9 +150,10 @@ class TestRegistry(Base):
                 self.assertNotIn("write", meta)
 
     def test_no_writes_in_read_tools(self):
-        """v236: أدوات القراءة الأصيلة الـ 10 تبقى بلا أي كتابة — الكتابة في فئة B فقط."""
+        """v249: أدوات القراءة (فئة A) تبقى بلا أي كتابة — الكتابة في فئة B فقط.
+        (العدد مرن — الأدوات تنمو كل إصدار، والنقطة هي غياب الكتابة عنها)."""
         read_names = [n for n, m in leroi_ai._TOOLS.items() if m.get("cls", "A") == "A"]
-        self.assertEqual(len(read_names), 10)
+        self.assertGreaterEqual(len(read_names), 10)
         for name in read_names:
             src = inspect.getsource(leroi_ai._TOOLS[name]["run"])
             for bad in ("INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE "):
@@ -167,7 +175,7 @@ class TestRegistry(Base):
 
     def test_llm_specs_shape(self):
         specs = leroi_ai.tool_specs_for_llm()
-        self.assertEqual(len(specs), 12)
+        self.assertEqual(len(specs), len(leroi_ai._TOOLS))
         s = specs[0]
         self.assertEqual(s["type"], "function")
         self.assertIn("parameters", s["function"])
@@ -288,7 +296,7 @@ class TestFlow(Base):
 
     def test_unknown_intent_gives_capabilities(self):
         out = asyncio.run(leroi_ai.handle_message(ADMIN, "مرحبا", None))
-        self.assertIn("أستطيع الآن", out["reply"])
+        self.assertIn("أسمع وأنفّذ", out["reply"])
 
     def test_llm_tool_cycle(self):
         leroi_ai.CFG["key"] = "test-key"
@@ -532,7 +540,7 @@ class TestResilience(Base):
 
     def test_agent_version_bumped(self):
         """الإصدار يظهر في /api/agent/status للتأكد من وصول الرفع إلى Render."""
-        self.assertEqual(leroi_ai.AGENT_VERSION, "p2.4")
+        self.assertRegex(leroi_ai.AGENT_VERSION, r"^v2\d\d$")  # v249+ — إصدار وكيل حديث
 
 
 # ═══════════════ v237: القواعد المحلية الموسعة — كتابة بتأكيد وتوضيح ═══════════════

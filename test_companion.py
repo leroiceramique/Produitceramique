@@ -24,8 +24,14 @@ AUD = []
 
 
 def install_fake_bot():
-    fake = types.ModuleType("bot")
-    fake.psycopg2 = None
+    # v249: عزل البطاريات الموحدة — إن وُجدت وحدة bot وهمية مركّبة سلفاً نُثرِيت
+    # بدل استبدالها، وسجل التدقيق يُربط وقت التشغيل في Base.setUp لا هنا.
+    existing = sys.modules.get("bot")
+    fake = (existing if isinstance(existing, types.ModuleType)
+            and getattr(existing, "get_connection", None) is not None
+            and not hasattr(existing, "__file__")
+            else types.ModuleType("bot"))
+    fake.psycopg2 = getattr(fake, "psycopg2", None)
     fake.get_connection = lambda: None
     fake.release_connection = lambda conn: None
     fake._pwa_perm_map = lambda u: set(u.get("perms", []))
@@ -47,6 +53,8 @@ def install_fake_bot():
 FAKE = install_fake_bot()
 X_LOG = []
 Q_FAKE = None
+# v249: أصول leroi_ai قبل أي استبدال في الاختبارات — لاستعادتها حرفياً
+REAL_RUN_TOOL = leroi_ai.run_tool
 
 
 def fake_q(sql, args=(), fetch=None):
@@ -89,6 +97,10 @@ class Base(unittest.TestCase):
         Q_FAKE = None
         X_LOG.clear()
         AUD.clear()
+        # v249: ربط سجل التدقيق وقت كل اختبار — يبقى صحيحاً حتى لو استبدلت
+        # بطارية أخرى وحدة bot الوهمية بعد الاستيراد (التشغيل الموحد).
+        FAKE._audit_log = (lambda *a, **k: AUD.append((a[0] if a else "?", str(a[2]) if len(a) > 2 else "")))
+        sys.modules["bot"] = FAKE
         leroi_companion._q = fake_q
         leroi_companion._x = fake_x
         leroi_companion.CFG.update({
@@ -369,6 +381,12 @@ class TestExecute(Base):
 
         leroi_ai.run_tool = fake_run_tool
 
+    def tearDown(self):
+        # v249: استعادة run_tool الأصلي — الاستبدال الدائم كان يعطّل البطاريات
+        # التي تعمل بعد هذه الشعبة في نفس العملية (سلوك وهمي صامت).
+        leroi_ai.run_tool = REAL_RUN_TOOL
+        super().tearDown()
+
     def test_unknown_tool_rejected(self):
         global Q_FAKE
         Q_FAKE = lambda s, a, f: None
@@ -553,7 +571,11 @@ class TestGuards(Base):
             return {"reply": "لا توجد سلع منخفضة حالياً", "conversation_id": 3,
                     "tools": ["agent_low_stock"], "engine": "local",
                     "tokens": {"in": 0, "out": 0}}
+        # v249: استعادة الدالة الحقيقية بعد الاختبار — الاستبدال بلا استعادة
+        # كان يسرّب رداً وهمياً إلى كل بطارية تعمل بعده في نفس العملية.
+        orig_handle = leroi_ai.handle_message
         leroi_ai.handle_message = fake_handle
+        self.addCleanup(setattr, leroi_ai, "handle_message", orig_handle)
 
         def q(sql, a, f):
             if "access_hash" in sql:

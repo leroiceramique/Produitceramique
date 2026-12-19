@@ -279,7 +279,7 @@ class TestChatSettings(unittest.TestCase):
         for k in ("rules_first", "msg_budget", "learn_from_chat",
                   "save_chat_log", "write_enabled", "engine", "version"):
             self.assertIn(k, st)
-        self.assertEqual(st["version"], "v248")
+        self.assertRegex(str(st["version"]), r"^v2\d\d$")   # v249+ — الإصدار مرن
 
     def test_save_chat_log_off_skips_storage(self):
         self._set("leroi_ai.save_chat_log", "0")

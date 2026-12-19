@@ -112,7 +112,7 @@ except Exception:  # pragma: no cover
 _LOG = logging.getLogger("leroi_ai")
 MARKER = "[LEROI-AI-P1]"
 PHASE = "1+2"
-AGENT_VERSION = "v247"
+AGENT_VERSION = "v249"
 
 # ═══════════════ 1) التكوين من البيئة (تُقرأ مرة عند init) ═══════════════
 CFG = {
@@ -1102,15 +1102,18 @@ def _match_note(prods, mode):
 
 
 def _t_product_edit(a, user):
-    """تعديل بيانات سلعة قائمة (الاسم إلزامي، والموقع/السعر/حد التنبيه/Palette
+    """تعديل بيانات سلعة قائمة (الاسم إلزامي، والموقع/السعر/حد التنبيه/Palette/الفئة
     اختيارية — المُمرَّر فقط يتغير) — نفس قواعد التطبيق: دور إدارة + صلاحية
-    التعديل، منع تكرار الاسم، وسجل الحركة لا يُمس إطلاقاً."""
+    التعديل، منع تكرار الاسم، وسجل الحركة لا يُمس إطلاقاً.
+    v249: تحويل الفئة مدعوم — تُكتب في عمودها وتُتحقق قراءةً بعد الكتابة."""
     if not (_is_manager_role(user) and "edit_product" in _perm_set(user)):
         return {"ok": False, "error": "تعديل السلع للإدارة من ذوي صلاحية التعديل فقط"}
     pid = int(a["product_id"])
     name = str(a["name"]).strip()
-    cur = _q("SELECT id, name, location, selling_price, minimum_stock, palette_boxes "
-             "FROM products WHERE id = %s", (pid,), fetch="one")
+    has_cat_col = _products_has_category()
+    _cat_sel = ", category" if has_cat_col else ""
+    cur = _q("SELECT id, name, location, selling_price, minimum_stock, palette_boxes"
+             + _cat_sel + " FROM products WHERE id = %s", (pid,), fetch="one")
     if not cur:
         return {"ok": False, "error": "لا توجد سلعة بهذا المعرف"}
     if name != cur["name"]:
@@ -1118,6 +1121,14 @@ def _t_product_edit(a, user):
                  "AND id <> %s LIMIT 1", (name, pid), fetch="one")
         if dup:
             return {"ok": False, "error": "توجد سلعة أخرى بنفس الاسم — الأسماء فريدة"}
+    new_cat = None
+    if a.get("category") is not None:
+        if not has_cat_col:
+            return {"ok": False,
+                    "error": "تحويل الفئة غير متاح: جدول السلع بلا عمود فئة — فعّله من واجهة التطبيق أولاً"}
+        new_cat = _clean_name(str(a["category"]))[:60]
+        if not new_cat:
+            return {"ok": False, "error": "اسم الفئة فارغ بعد التنظيف — اكتب الفئة كما تظهر في المخزون"}
     sets, params = ["name = %s"], [name]
     if a.get("location") is not None:
         sets.append("location = %s")
@@ -1140,10 +1151,13 @@ def _t_product_edit(a, user):
             return {"ok": False, "error": "عدد علب Palette عدد صحيح موجب"}
         sets.append("palette_boxes = %s")
         params.append(pal)
+    if new_cat is not None:
+        sets.append("category = %s")
+        params.append(new_cat)
     params.append(pid)
     _x("UPDATE products SET " + ", ".join(sets) + " WHERE id = %s", tuple(params))
-    after = _q("SELECT id, name, location, selling_price, minimum_stock, palette_boxes "
-               "FROM products WHERE id = %s", (pid,), fetch="one")
+    after = _q("SELECT id, name, location, selling_price, minimum_stock, palette_boxes"
+               + _cat_sel + " FROM products WHERE id = %s", (pid,), fetch="one")
     verified = bool(after) and after["name"] == name
     # v246: التحقق يشمل كل حقل مرَّر فعلاً — لا نجاح على الاسم وحده
     if verified and a.get("location") is not None:
@@ -1158,10 +1172,17 @@ def _t_product_edit(a, user):
         verified = verified and int(after.get("minimum_stock") or 0) == int(a["minimum_stock"])
     if verified and a.get("palette") is not None:
         verified = verified and int(after.get("palette_boxes") or 0) == int(a["palette"])
+    if verified and new_cat is not None:
+        verified = verified and _category_matches(after, new_cat)
+    cat_msg = ""
+    if new_cat is not None:
+        old_cat = str((cur.get("category") if has_cat_col else None) or "").strip() or "بدون فئة"
+        cat_msg = " — الفئة: من «%s» إلى «%s»" % (old_cat, new_cat)
     return {"ok": verified, "verified": verified, "product": after,
             "old_name": cur["name"],
-            "message": ("تم تعديل السلعة والتحقق ✅ — «%s» أصبحت «%s»"
-                        % (cur["name"], name)) if verified
+            "category": ((after.get("category") if has_cat_col and after else None) or new_cat),
+            "message": ("تم تعديل السلعة والتحقق ✅ — «%s» أصبحت «%s»" % (cur["name"], name)
+                        + cat_msg) if verified
                        else "نُفذ التعديل لكن التحقق لم يكتمل — راجع واجهة التطبيق"}
 
 
@@ -1746,16 +1767,18 @@ _TOOLS = {
     # ── v240: قدرات التطبيق الكاملة — كلها مرآة لعمليات الواجهة الحقيقية ──
     "agent_product_edit": {
         "ar": "تعديل بيانات سلعة قائمة: الاسم إلزامي والموقع/السعر/حد التنبيه/Palette "
-              "اختيارية — للإدارة من ذوي صلاحية التعديل، كتابة بتأكيد",
+              "والفئة (تحويل السلعة من فئة إلى فئة) اختيارية — للإدارة من ذوي صلاحية التعديل، كتابة بتأكيد",
         "perm": "edit_product", "owner": False, "cls": "B", "write": True, "mgr": True,
         "ex": ["عدّل السلعة 12: الاسم paros blanc والموقع B2",
-               "غيّر سعر السلعة 7 إلى 1450"],
+               "غيّر سعر السلعة 7 إلى 1450",
+               "حوّل السلعة 12 إلى الفئة pierre"],
         "schema": {"product_id": (int, True, 1, 10 ** 9),
                    "name": (str, True, 2, 120),
                    "location": (str, False, 2, 120),
                    "price": (str, False, 1, 20),
                    "minimum_stock": (int, False, 0, 10 ** 6),
                    "palette": (int, False, 1, 10 ** 4),
+                   "category": (str, False, 0, 60),
                    "confirm": (bool, False, 0, 1)},
         "run": _t_product_edit,
     },
@@ -2292,7 +2315,7 @@ async def _llm(messages, tools):
     for p in provs:
         if _COOLDOWN.get(p["name"], 0) > time.time():
             continue
-        if (time.time() - t0) > float(CFG.get("msg_budget") or 75):
+        if (time.time() - t0) > _msg_budget():
             _LOG.warning("%s msg budget exhausted before %s → failover", MARKER, p["name"])
             break
         last_err = None
@@ -2383,6 +2406,13 @@ _SYSTEM_CORE = (
     "duplicate فاعرض الاسم الأصلي واقترح حركة كمية بدل نسخة ثانية.\n"
     "- التراجع والتصحيح ممكنان (agent_undo_movement وagent_stock_reconcile) — عند خطأ "
     "المستخدم اعرض ما سيُلغى بدقة واطلب تأكيداً.\n"
+    "- v249: تحويل الفئة أداة حقيقية (category في agent_product_edit): «حوّل السلعة كذا "
+    "إلى الفئة pierre» يمرر product_id وname وcategory=«pierre» — لا تعيد الفئة إلى الاسم أبداً.\n"
+    "- v249: أنت تتعلم من المحادثة: الاسم المنطوق يرتبط بالاسم الأصلي تلقائياً، ومعامل "
+    "palette الذي يجيب به المستخدم يُحفظ للسلعة، وتصحيحه «أقصد X وليس Y» يُسجّل — "
+    "وأخبره بأن التعلم لا يعدل بيانات المخزون أبداً.\n"
+    "- v249: السياق مسموح: «نفس السلعة/هذه/لها» تعود لآخر سلعة نوقشت، و«نفس الكمية» "
+    "تعيد آخر كمية — وإن لم يكن السياق واضحاً اسأل سؤالاً واحداً قصيراً.\n"
     "- الطلب الغامض: سؤال توضيح واحد لا أكثر. استدعاء البحث يمرر كلمات الاسم المميزة "
     "وليس الجملة كاملة، والفشل يعيد المحاولة بكلمة واحدة أقوى قبل أي إعلان.\n"
     "- الرد النهائي قابل للنطق دائماً: بلا جداول ولا رموز، والقوائم مرقّمة بأسطر قصيرة."
@@ -2523,12 +2553,57 @@ _LOCAL_INTENTS = (
 _PENDING = {}          # user_id → عملية كتابة بانتظار «نعم» أو اسم سلعة مطلوب
 _PENDING_TTL = 300     # ثواني — بعدها تُنسى العملية المعلقة تلقائياً
 
-_RX_YES = re.compile(r"^\s*(نعم|اجل|أجل|اكيد|أكيد|اوك|أوكي|ok|yes|نفذ|أكد|اكد|قبول|وافق)", re.I)
-_RX_NO = re.compile(r"^\s*(لا|لأ|الغاء|إلغاء|الغ|إلغ|الغي|إلغي|لا تنفذ|لا تضف|cancel|no)", re.I)
-_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف|أرجع|ارجع|رجّع|رجع|أعد|اعد|سجّل|سجل)"
-_OUT_VB = r"(?:أخرج|اخرج|اطرح|اسحب|نقص|انقص|احذف|حذف|قلل)"
+# v249: تأكيدات ورفوض بأكثر من صيغة — المهم هدف الجواب لا حرفيته
+_RX_YES = re.compile(r"^\s*(نعم|اجل|أجل|اكيد|أكيد|اوك|أوكي|ok|yes|نفذ|نفّذ|أكد|اكد|قبول|وافق|موافق|تم|تمام|أكمل|اكمل|ماشي|صافي|باش|ابدأ|أبدأ|دز|ابعت|أبعت)", re.I)
+_RX_NO = re.compile(r"^\s*(لا|لأ|الغاء|إلغاء|الغ|إلغ|الغي|إلغي|لا تنفذ|لا تنفّذ|لا تضف|وقف|توقف|سيبها|cancel|no)", re.I)
+# v249: أفعال الإضافة والإخراج بأكثر من صيغة دارجة — «وصلت/استلمنا/جبت/شري/بعت/صرف»
+_ADD_VB = r"(?:أضف|اضف|زيد|حط|أحط|ضيف|أرجع|ارجع|رجّع|رجع|أعد|اعد|سجّل|سجل|دخل|دخّل|دخلت|وصل|وصلت|وصلنا|توريد|استلم|استلمنا|استلمت|جبت|جاب|جابوا|شري|شرينا|عندي|عندنا|ادخل)"
+_OUT_VB = r"(?:أخرج|اخرج|خرج|خرجت|اطرح|اسحب|سحبت|سحبنا|صرف|صرفنا|نقص|انقص|نقصت|استهلك|استهلكنا|احذف|حذف|قلل|بعت|بيّعنا|بيعت)"
 _UNITS = r"(?:علب[ةه]?|قطع[ةه]?|وحد[ةه]?|وحدات|حب[ةه]?|حبات|كيلو|كيلوغرام|كغ|لتر|m2|م2|palette|pallets?|باليت|بلات)"
 _RX_PALU = re.compile(r"(\d+)\s*(?:palette|pallets?|باليت|بلات)", re.I)  # v245: عدد الـ palette المنطوق
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")  # v249: أرقام الصوت العربية-الهندية
+
+# v249: ذاكرة السياق لكل مستخدم — فهم «نفس السلعة/لها/نفس الكمية» من الرسائل السابقة
+_CTX = {}
+_CTX_TTL = 900          # ثواني — بعدها يُنسى السياق تلقائياً
+_RX_PRON = re.compile(r"^(?:ل[ـ]?)?(?:هذه|هذا|نفس(?:ها|ه)?|نفس\s*(?:ال)?سلع[ةه]?|السابق[ةه]?|السالفة|لكا نفس|لي نفس)$", re.I)
+_RX_SAMEQTY = re.compile(r"نفس\s*(?:الكمية|العدد|الواحدة)؟", re.I)
+
+
+def _ctx_set(uid, **kw):
+    """حدّث ذاكرة السياق — آخر سلعة وكمية واتجاه وفئة نوقشت مع هذا المستخدم."""
+    try:
+        c = _CTX.get(uid)
+        if not c or time.time() - c.get("ts", 0) > _CTX_TTL:
+            c = {"ts": time.time()}
+            _CTX[uid] = c
+        c.update(kw)
+        c["ts"] = time.time()
+    except Exception:
+        pass
+
+
+def _ctx_get(uid):
+    try:
+        c = _CTX.get(uid)
+        if not c or time.time() - c.get("ts", 0) > _CTX_TTL:
+            _CTX.pop(uid, None)
+            return {}
+        return dict(c)
+    except Exception:
+        return {}
+
+
+# v249: تجربة القواعد أولاً — النص غير المعروف يعيد None للنموذج (فهم حر) بدل المساعدة
+_RULES_TRY = {}          # user_id → قيد تجربة القواعد (يُنظَّف بعد كل محاولة)
+
+# v249: تحويل السلعة من فئة إلى فئة — أفعال عربية متعددة + ذكر الفئة إلزامياً
+_RX_CAT_VERB = re.compile(r"^\s*(?:حوّل|حول|انقل|نقل|دخّل|دخل|غيّر|غير|اجعل|أجعل|ضع|أضع)\s+", re.I)
+_RX_CAT_TGT = re.compile(r"(?:إلى|الى|في|فى|ضمن|لـ)\s*(?:الف[ئى]ة|ف[ئى]ة)\s+(.+)$", re.I)
+_RX_CAT_TGT2 = re.compile(r"ف[ئى]ة\s+(?:ال)?(?:سلع[ةه]|منتج)?\s*(.+?)\s+(?:إلى|الى|في|فى)\s+(.+)$", re.I)
+_RX_CATM_ANY = re.compile(r"(?:حوّل|حول|انقل|نقل|دخّل|دخل|غيّر|غير|اجعل|أجعل)[^\n]{0,80}(?:إلى|الى|في|فى|ضمن)\s*(?:الف[ئى]ة|ف[ئى]ة)", re.I)
+_RX_CATS = re.compile(r"(?:^|\s)(?:الفئات|قائمة\s*الفئات|شنو\s*الفئات|ما\s*الفئات|الفئات\s*(?:الموجودة|عندنا|المتاحة))", re.I)
+_RX_CATS_COUNT = re.compile(r"SELECT\s+DISTINCT", re.I)
 
 
 def _clean_name(s):
@@ -2579,7 +2654,13 @@ def _parse_add_product(t):
     qty = int(mq.group(1)) if mq else 0
     if pal_qty:
         qty = 0
-        rest = re.sub(r"\s+", " ", _RX_PALU.sub(" ", rest or "")).strip(" ؟؟.،!«»\"'-:")
+        # v249: انزع عبارة الـ palette بأمان — رقم الكمية المنطوق فقط ثم الكلمة
+        # الرمولة، بدون أكل أرقام القياس داخل الاسم (60/120 مثلاً).
+        rest = re.sub(r"(?:كمية\s*)?%d\s*(?:palette|pallets?|باليت|بلات)" % int(pal_qty),
+                      " ", rest or "", flags=re.I)
+        rest = re.sub(r"(?:^|\s)(?:palette|pallets?|باليت|بلات)(?=\s|$)",
+                      " ", rest or "", flags=re.I)
+        rest = re.sub(r"\s+", " ", rest or "").strip(" ؟؟.،!«»\"'-:")
     mc = re.search(r"ف[ئى]ة\s+(\S+)", t)
     cat = mc.group(1) if mc else ""
     if rest and cat:
@@ -2622,11 +2703,14 @@ async def _local_write_confirm(tool, args, user, label="", extra=None):
                    _qty_line, ask), [tool])
     if tool == "agent_add_product":
         cat = str(args.get("category") or "").strip()
+        _pqx = int((extra or {}).get("pal_qty") or 0)
+        _qty_line = ("%s palette — تُسأل عن معامل الـ palette بعد الإنشاء "
+                     "(لا تسجيل علباً أبداً)" % _pqx) if _pqx else str(args.get("quantity") or 0)
         return ("تأكيد قبل التنفيذ:\n• سلعة جديدة: %s%s\n• الكمية الابتدائية: %s\n"
                 "%s"
                 % (args.get("name"),
                    (" — الفئة: %s" % cat) if cat else "",
-                   args.get("quantity") or 0, ask), [tool])
+                   _qty_line, ask), [tool])
     # v243: رسالة تأكيد عامة لكل أدوات الكتابة الموسعة (تعديل/حذف/جرد/طلبات/فواتير)
     return ("تأكيد قبل التنفيذ:\n• %s\n%s" % (label or tool, ask), [tool])
 
@@ -2711,11 +2795,17 @@ async def _rule_help():
             "• «التعارضات» / «فحص أخطاء المخزون»\n"
             "✍️ الكتابة (بالتأكيد — قل: نعم)\n"
             "• «أضف 20 علبة إلى كذا» / «أخرج 5 من كذا» / «رجّع 10 من كذا»\n"
+            "• «وصلت 20 علبة كذا» / «استلمنا 10 من كذا» / «بعت 5 من كذا» — نفهم الصيغة كلها\n"
             "• «أضف سلعة جديدة motif chanel beige 30/90» — تسجيل بالاسم الأجنبي داخل فئته\n"
             "• «أضف سلعة كذا كمية 20» (سلعة جديدة)\n"
+            "• «حوّل السلعة كذا إلى الفئة كذا» — تحويل السلعة من فئة إلى فئة\n"
+            "• «الفئات» — قائمة الفئات الموجودة وعدد سلع كل فئة\n"
             "• «غيّر سعر كذا إلى 1450» / «غيّر اسم كذا إلى كذا» / «غيّر موقع كذا إلى B2»\n"
             "• «جرد السلعة كذا الكمية الفعلية 34»\n"
             "• «فاتورة للزبون يوسف: 10 كراتين من كذا بتجهيز أحمد»\n"
+            "🧠 التعلم من المحادثة\n"
+            "• «أقصد X وليس Y» — أربط الكلمة بالسلعة الصحيحة وأستعملها في أوامرك القادمة\n"
+            "• معامل الـ palette الذي تجيب به يُحفظ للسلعة ولا أسألك عنه ثانياً\n"
             "🗑️ الحذف والاسترجاع والتراجع\n"
             "• «احذف السلعة كذا» (حذف ناعم قابل للاسترجاع) / «استرجع السلعة كذا»\n"
             "• «تراجع» — إلغاء آخر حركة كأنها لم تُسجَّل / «ألغِ الحركة رقم 341»\n"
@@ -3052,9 +3142,173 @@ async def _rule_last_move(t, user):
                row.get("quantity"), row.get("product_name")), ["agent_last_movement"])
 
 
+# ═══════════════ v249: إعدادات المحادثة + بوابة «القواعد أولاً» + تحويل الفئات ═══════════════
+def _flag_on(key, default="1"):
+    return str(_get_setting(key, default)).strip().lower() not in ("0", "false", "no")
+
+
+def _rules_first_on():
+    return _flag_on("leroi_ai.rules_first", "1")
+
+
+def _learn_on():
+    return _flag_on("leroi_ai.learn_from_chat", "1")
+
+
+def _save_log_on():
+    return _flag_on("leroi_ai.save_chat_log", "1")
+
+
+def _msg_budget():
+    """مهلة النموذج لهذه الرسالة (ثوانٍ) — الإعداد من الخادم يسبق البيئة، وسقف 120ث.
+    الافتراضي 25ث: تجاوزها يعيد المستخدم رداً من القواعد المحلية فوراً بدل انتظار مهلة."""
+    try:
+        env_v = os.getenv("LEROI_AI_MSG_BUDGET", "").strip()
+        base = float(env_v) if env_v else 25.0
+        cfg_v = float(CFG.get("msg_budget") or 0)
+        if 0 < cfg_v < base:
+            base = cfg_v
+        v = float(_get_setting("leroi_ai.msg_budget", base))
+    except (TypeError, ValueError):
+        v = float(CFG.get("msg_budget") or 25)
+    if v > 120.0:
+        v = 120.0
+    if v <= 0:
+        v = 25.0
+    return v
+
+
+def _chat_settings_public():
+    """إعدادات محادثة Le Roi AI كما تُعرض في بطاقة الإعدادات (الويب والأندرويد معاً)."""
+    has_llm = bool(CFG.get("key") or CFG.get("gemini_key") or CFG.get("groq_key"))
+    return {"rules_first": _rules_first_on(), "msg_budget": int(_msg_budget()),
+            "learn_from_chat": _learn_on(), "save_chat_log": _save_log_on(),
+            "write_enabled": bool(CFG.get("write_enabled")),
+            "engine": "llm" if has_llm else "local",
+            "version": str(AGENT_VERSION)}
+
+
+def _norm_cat_name(cat):
+    """الفئة المنطوقة ← قيمة الفئة الحقيقية في القاعدة (موزيف → motif) — بلا تخمين:
+    ما لا يقابل فئة موجودة يمر كما قيله ليُعرض في التأكيد قبل أي كتابة."""
+    c = _clean_name(str(cat or ""))
+    if not c:
+        return ""
+    tok = c.split()[0]
+    real = _token_as_category(tok, _product_categories())
+    return real or c
+
+
+def _parse_cat_move(t):
+    """استخراج (اسم السلعة، الفئة الهدف) من أمر تحويل فئة — بأكثر من صيغة:
+    «حوّل السلعة chanel beige إلى الفئة pierre» / «نقل chanel beige من فئة motif
+    إلى pierre» / «غيّر فئة السلعة كذا إلى pierre». يعيد None إن لم يكن الأمر تحويل فئة."""
+    tt = str(t or "").strip()
+    if not _RX_CAT_VERB.search(tt):
+        return None
+    if not re.search(r"ف[ئى]ة|category", tt, re.I):
+        return None
+    # «غيّر فئة كذا إلى كذا» — الفئة المطلوبة تُذكر بعد فئة السلعة
+    m2 = _RX_CAT_TGT2.search(tt)
+    if m2 and not _RX_CAT_TGT.search(tt):
+        nm = _clean_name(m2.group(1))
+        tg = _clean_name(m2.group(2))
+        return (nm, tg) if nm and tg else None
+    m = _RX_CAT_TGT.search(tt)
+    if not m:
+        return None
+    tgt = _clean_name(m.group(1))
+    before = tt[:m.start()]
+    before = _RX_CAT_VERB.sub(" ", before)
+    before = re.sub(r"^\s*(?:ال)?(?:سلع[ةه]|منتج)\s+", " ", before, flags=re.I)
+    before = re.sub(r"\s+(?:من\s+)?(?:الف[ئى]ة|ف[ئى]ة)\s+\S+\s*$", " ", before)
+    before = _clean_name(before)
+    return (before, tgt) if before and tgt else None
+
+
+_RX_RQTY = re.compile(r"كم\s+بقي|كم\s+متبقي|كم\s+عندنا|كم\s+في|كم\s+فى|كم\s+الكمية|الرصيد|رصيد\s+السلع|شحال|قداه", re.I)
+_RX_RLOW = re.compile(r"نواقص|الناقص|منخفض|نفاد|قاربت|السلع\s+الضعيف", re.I)
+_RX_RMOVE = re.compile(r"سجل\s+الحرك[ةه]|حركات\s+السلع|حركة\s+المخزون|ملخص\s+(?:الحرك[ةه]|المخزون)|الإخراجات|الاخراجات|الإضافات", re.I)
+_RX_RPEND = re.compile(r"الطلبات?\s+المعلق[ةه]?|طلبات?\s+معلق[ةه]?")
+_RX_RAUDIT = re.compile(r"تدقيق|من\s+نفذ|من\s+قام|أحداث|احداث", re.I)
+_RX_RSTAT = re.compile(r"حالة\s+النظام|صحة\s+النظام", re.I)
+_RX_RINVOICE = re.compile(r"فاتورة|فواتير", re.I)
+
+
+def _rules_owns(t):
+    """كاشف محافظ: أمر مخزون معروف = تنفيذ محلي فوري بلا انتظار النموذج.
+    ما ليس أمراً معروفاً لا يُملك — يمر إلى النموذج (فهم حر) ثم للقواعد عند تعثره."""
+    s = str(t or "").strip()
+    if not s or _RX_STOPW.search(s):
+        return False
+    if _RX_PALU.search(s):
+        return True
+    if re.search(_ADD_VB, s) or re.search(_OUT_VB, s):
+        return True
+    if re.search(r"سلع[ةه]\s*جديد[ةه]?", s):
+        return True
+    if _RX_CATM_ANY.search(s) or _RX_CATS.search(s):
+        return True
+    if (_RX_HELP.search(s) or _RX_UNDO.search(s) or _RX_UNDO_ID.search(s)
+            or _RX_ARCH.search(s) or _RX_RESTORE.search(s) or _RX_EDPRICE.search(s)
+            or _RX_EDNAME.search(s) or _RX_EDOTHER.search(s) or _RX_RECON.search(s)
+            or _RX_DISMISS.search(s) or _RX_DECIDE.search(s) or _RX_SUPPLY.search(s)
+            or _RX_CONFLICTS.search(s) or _RX_WORKERS.search(s) or _RX_INVOICE.search(s)
+            or _RX_LASTMOVE.search(s)):
+        return True
+    if "تقرير" in s:
+        return True
+    return bool(_RX_RQTY.search(s) or _RX_RLOW.search(s) or _RX_RMOVE.search(s)
+                or _RX_RPEND.search(s) or _RX_RAUDIT.search(s)
+                or _RX_RSTAT.search(s) or _RX_RINVOICE.search(s))
+
+
+async def _rule_catmove(t, user):
+    """v249: تحويل سلعة من فئة إلى فئة — «حوّل السلعة كذا إلى الفئة كذا» /
+    «نقل كذا من فئة أ إلى فئة ب» / «غيّر فئة كذا إلى كذا» — ببوابة agent_product_edit
+    نفسها (صلاحية التعديل + تأكيد + تحقق بعد الكتابة)."""
+    pc = _parse_cat_move(t)
+    if not pc:
+        return None
+    name, cat = pc
+    prod, err, tools = await _rule_resolve(name, user)
+    if err:
+        return err, tools
+    cat = _norm_cat_name(cat)
+    row = _q("SELECT id, name, category FROM products WHERE id = %s", (int(prod["id"]),),
+             fetch="one") or {}
+    old_cat = str(row.get("category") or "").strip() or "بدون فئة"
+    _ctx_set(user.get("id") or 0, pid=int(prod["id"]), pname=str(prod.get("name") or ""),
+             cat=cat)
+    reply, t2 = await _local_write_confirm(
+        "agent_product_edit",
+        {"product_id": int(prod["id"]), "name": prod.get("name") or "", "category": cat},
+        user, "تحويل «%s» من الفئة «%s» إلى الفئة «%s»" % (prod.get("name"), old_cat, cat))
+    return reply, t2
+
+
+async def _rule_cats(t, user):
+    """v249: «الفئات» — قائمة الفئات الحقيقية من القاعدة مع عدد السلع في كل فئة."""
+    if not _RX_CATS.search(t):
+        return None
+    cats = _product_categories()
+    if not cats:
+        return ("لا توجد فئات مسجلة بعد — عمود الفئة غير مفعّل أو فارغ. "
+                "أضف سلعة بذكر فئتها («أضف سلعة جديدة motif كذا») وستظهر هنا."), []
+    lines = ["الفئات الموجودة في المخزون:"]
+    for c in cats[:20]:
+        n = _q("SELECT COUNT(*) AS n FROM products WHERE category = %s AND NOT COALESCE(archived, FALSE)",
+               (c,), fetch="one") or {}
+        lines.append("• %s — %s سلعة" % (c, int(n.get("n") or 0)))
+    lines.append("لتحويل سلعة بين الفئات قل: «حوّل السلعة كذا إلى الفئة كذا».")
+    return "\n".join(lines), []
+
+
 async def _rules_expanded(t, user):
-    """سلسلة القواعد الموسعة بالترتيب — أول مساعد يطابق يرد."""
-    for fn in (_rule_undo, _rule_archive, _rule_edit, _rule_reconcile,
+    """سلسلة القواعد الموسعة بالترتيب — أول مساعد يطابق يرد.
+    v249: تحويل الفئات وقائمة الفئات في السلسلة أيضاً."""
+    for fn in (_rule_undo, _rule_archive, _rule_edit, _rule_catmove, _rule_cats,
+               _rule_reconcile,
                _rule_pending_ops, _rule_conflicts, _rule_workers,
                _rule_invoice, _rule_movements, _rule_last_move):
         try:
@@ -3291,6 +3545,9 @@ async def _local_engine(text, user):
             if 1 <= idx <= len(pend["choices"]):
                 ch = pend["choices"][idx - 1]
                 _PENDING.pop(uid, None)
+                # v249: التعلم من الاختيار — السياق يتحدث بالسلعة المختارة
+                _ctx_set(uid, pid=int(ch["id"]), pname=str(ch.get("name") or ""),
+                         qty=int(pend["qty"]), dir=pend["direction"])
                 # v246: التعلم من الاختيار — النطق الذي قاله يرتبط باسمه الأصلي
                 _remember_correction(uid, str(pend.get("spoken") or ""),
                                      str(ch.get("name") or ""), scope="product", source="pick")
@@ -3354,6 +3611,16 @@ async def _local_engine(text, user):
         direction = "in"
     if mv:
         qty, name = mv
+        # v249: فهم السياق — «نفس السلعة/هذه/لها» تعود لآخر سلعة نوقشت، و
+        # «نفس الكمية» تعيد استخدام آخر كمية (لا رقم في الجملة)."
+        ctx = _ctx_get(uid)
+        if _RX_PRON.fullmatch(name.strip()):
+            if not ctx.get("pname"):
+                return ("أي سلعة تقصد؟ اذكر اسمها — أو قل اسم السلعة التي نوقشت آخر مرة.", [])
+            name = ctx["pname"]
+        if not re.search(r"\d", t) and _RX_SAMEQTY.search(t):
+            if int(ctx.get("qty") or 0) > 0:
+                qty = int(ctx["qty"])
         res = await _safe_tool("agent_search_products", {"q": name, "limit": 5}, user)
         if not res.get("ok"):
             return "تعذر البحث: " + str(res.get("error")), ["agent_search_products"]
@@ -3368,6 +3635,11 @@ async def _local_engine(text, user):
                 _args["palette_units"] = int(_mpu.group(1))
                 _args["quantity"] = int(_mpu.group(1))
                 _args["reason"] = "توريد %s palette عبر Le Roi AI" % _mpu.group(1)
+            # v249: التعلم من المحادثة — الاسم المنطوق يرتبط بالاسم الأصلي للسلعة
+            _remember_correction(uid, name, str(prods[0].get("name") or ""),
+                                 scope="product", source="move")
+            _ctx_set(uid, pid=int(prods[0]["id"]), pname=str(prods[0].get("name") or ""),
+                     qty=int(qty), dir=direction)
             return await _local_write_confirm(
                 "agent_stock_move", _args, user, prods[0].get("name") or name)
         if not prods:
@@ -3453,13 +3725,24 @@ async def _local_engine(text, user):
                 return ("حالة النظام:\n• قاعدة البيانات: %s\n• عدد السلع: %s\n• عدد الحركات: %s\n"
                         "• آخر عملية مسجلة: %s") % (res.get("database"), c.get("products", "—"),
                                                     c.get("transactions", "—"), c.get("last_audit", "—")), ["agent_system_status"]
-    # 6) البحث عن كمية سلعة
-    if re.search(r"كم|بقي|متبقي|رصيد|السلعة|عندنا", t):
+    # 6) البحث عن كمية سلعة — بأكثر من صيغة سؤال (كم بقي / شحال / قداه)
+    if re.search(r"كم|بقي|متبقي|رصيد|السلعة|عندنا|شحال|قداه", t):
         q = _extract_product_name(t)
         if q:
             res = await _safe_tool("agent_search_products", {"q": q, "limit": int(CFG.get("search_limit", 10))}, user)
+            if res.get("ok"):
+                _prods = res.get("products") or []
+                if len(_prods) == 1:
+                    _ctx_set(uid, pid=int(_prods[0]["id"]), pname=str(_prods[0].get("name") or ""))
             return _fmt_products(res) if res.get("ok") else "تعذر البحث: " + str(res.get("error")), ["agent_search_products"]
         return "أي سلعة تقصد؟ اكتب اسمها أو علامتها — مثال: «كم بقي من motif beige 30/90؟»", []
+    # v249: في تجربة القواعد أولاً — النص غير المعروف يعيد None للنموذج (فهم حر)
+    if _RULES_TRY.pop(uid, None) is not None:
+        return None, []
+    # v249: عملية معلقة + نص غير مفهوم → تذكير قصير — الطلب يستكمل حتى النهاية
+    # ولا يُنسى، والمستخدم يعرف دائماً ما ينتظر منه (نعم أو إلغاء).
+    if pend:
+        return ("التأكيد ما زال معلقاً — قل: نعم للتنفيذ، أو قل: إلغاء.", [])
     return await _rule_help()
 
 
@@ -3478,6 +3761,13 @@ def _db_get_or_create_conv(user_id, conv_id):
 
 
 def _db_add_msg(conv_id, role, content, tool_name=None, tin=0, tout=0):
+    # v249: بوابة «حفظ سجل المحادثة» — الإيقاف من بطاقة الإعدادات يوقف التخزين كلياً
+    if not _save_log_on():
+        return
+    return _db_add_msg_do(conv_id, role, content, tool_name=tool_name, tin=tin, tout=tout)
+
+
+def _db_add_msg_do(conv_id, role, content, tool_name=None, tin=0, tout=0):
     _x("INSERT INTO agent_messages (conversation_id, role, content, tool_name, tokens_in, tokens_out) "
        "VALUES (%s, %s, %s, %s, %s, %s)",
        (conv_id, role, mask_secrets(clean_text(content, 8000)), tool_name, int(tin), int(tout)))
@@ -3553,6 +3843,7 @@ async def _handle_message_core(user, text, conv_id=None):
     ok, why = gate if isinstance(gate, tuple) and len(gate) == 2 else (True, "")
     if not ok:
         raise AgentError(why)
+    text = str(text or "").translate(_AR_DIGITS)   # v249: أرقام الصوت العربية-الهندية
     text = clean_text(text, 2000)
     if not text:
         raise AgentError("الرسالة فارغة")
@@ -3596,6 +3887,37 @@ async def _handle_message_core(user, text, conv_id=None):
             return {"reply": reply, "conversation_id": conv_id or 0, "tools": used_tools,
                     "engine": "local", "provider": used_prov, "model": used_model,
                     "tokens": {"in": 0, "out": 0}}
+        # ═══ v249: القواعد أولاً — أمر مخزون معروف يُنفّذ محلياً فوراً بلا مهلة ═══
+        # والنص غير المعروف يعيد None فيمر إلى النموذج (فهم حر) ثم للقواعد عند تعثره.
+        if _rules_first_on() and _rules_owns(text):
+            loc_reply, loc_tools = None, []
+            _RULES_TRY[uid] = True
+            try:
+                loc_reply, loc_tools = await _local_engine(text, user)
+                loc_tools = [x for x in (loc_tools or []) if x]
+            except Exception as _re:
+                _LOG.warning("%s rules-first crashed → model path: %r", MARKER, _re)
+            finally:
+                _RULES_TRY.pop(uid, None)
+            if loc_reply:
+                _declined = False
+                try:
+                    if not loc_tools:
+                        _help_txt = await _rule_help()
+                        if loc_reply == _help_txt or "أي سلعة تقصد؟" in loc_reply:
+                            _declined = True
+                except Exception:
+                    _declined = False
+                if not _declined:
+                    if conv_id:
+                        await _run_soft(bot, _db_add_msg, conv_id, "agent", loc_reply)
+                        await _run_soft(bot, _db_usage_log, uid, conv_id, used_model,
+                                        "local", 0, 0)
+                        await _run_soft(bot, _db_touch_conv, conv_id)
+                    return {"reply": loc_reply, "conversation_id": conv_id or 0,
+                            "tools": used_tools + loc_tools, "engine": "local",
+                            "provider": "rules-first", "model": used_model,
+                            "tokens": {"in": 0, "out": 0}}
     msgs = [{"role": "system", "content": _system_prompt(user)}]
     hist = await _run_soft(bot, _db_history, conv_id, CFG["hist_msgs"], default=[]) if conv_id else []
     for h in hist or []:
@@ -3987,6 +4309,143 @@ async def _h_usage(request):
                   "budget_usd": float(_get_setting("leroi_ai.budget_usd", CFG["budget_usd"])),
                   "model": CFG["model"],
                   "engine": "llm" if (CFG["key"] or CFG["gemini_key"]) else "local"})
+
+
+# ═══════════════ v249: إعدادات محادثة Le Roi AI + سجلها القابل للتنزيل ═══════════════
+# تظهر في بطاقة «محادثة Le Roi AI» داخل الإعدادات — صفحة واحدة يخدمها الخادم
+# للويب وتطبيق الأندرويد معاً (الميزة واحدة في الطرفين — لا خدمة بلا أخرى).
+async def _h_chat_settings(request):
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request)
+    if err:
+        return err
+    pub = _chat_settings_public()
+    pub["can_edit"] = _is_owner_level(user)
+    return _json({"ok": True, "settings": pub})
+
+
+async def _h_chat_settings_save(request):
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request, owner=True)
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        return _json({"error": "جسم الطلب ليس JSON صالحاً"}, 400)
+    if not isinstance(body, dict):
+        return _json({"error": "جسم الطلب يجب أن يكون كائن JSON"}, 400)
+
+    def _flag(name, val):
+        _x("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+           "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+           (name, "1" if val else "0"))
+
+    changed = []
+    try:
+        if "rules_first" in body:
+            _flag("leroi_ai.rules_first", bool(body["rules_first"]))
+            changed.append("rules_first")
+        if "learn_from_chat" in body:
+            _flag("leroi_ai.learn_from_chat", bool(body["learn_from_chat"]))
+            changed.append("learn_from_chat")
+        if "save_chat_log" in body:
+            _flag("leroi_ai.save_chat_log", bool(body["save_chat_log"]))
+            changed.append("save_chat_log")
+        if "msg_budget" in body:
+            v = max(10, min(120, int(body["msg_budget"])))
+            _x("INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+               ("leroi_ai.msg_budget", str(v)))
+            changed.append("msg_budget")
+    except (TypeError, ValueError) as ex:
+        return _json({"error": "قيمة غير صالحة: %s" % ex}, 400)
+    _SET_CACHE["v"] = 0.0
+    return _json({"ok": True, "settings": _chat_settings_public(), "changed": changed})
+
+
+def _chat_export_text(groups, version):
+    """تنسيق سجل المحادثات نصاً عربياً مقروءاً — ملف قابل للحفظ على الجهاز."""
+    stamp = time.strftime("%Y-%m-%d %H:%M")
+    total = sum(len(g["messages"]) for g in groups)
+    out = ["سجل محادثات Le Roi AI — وكيل %s — صدر بتاريخ %s (بتوقيت الجزائر)"
+           % (version, stamp),
+           "عدد المحادثات: %s — عدد الرسائل: %s" % (len(groups), total),
+           "=" * 62]
+    role_lbl = {"user": "أنت", "agent": "Le Roi AI", "tool": "أداة", "assistant": "Le Roi AI"}
+    for g in groups:
+        c = g["conv"]
+        out.append("")
+        out.append("محادثة #%s «%s» — بدأت %s — الحالة: %s — %s رسالة"
+                   % (c.get("id"), c.get("title") or "بلا عنوان", c.get("ts") or "—",
+                      c.get("status") or "—", len(g["messages"])))
+        out.append("-" * 62)
+        for m in g["messages"]:
+            who = role_lbl.get(str(m.get("role")), str(m.get("role")))
+            tool = (" [%s]" % m["tool_name"]) if m.get("tool_name") else ""
+            out.append("[%s] %s%s:" % (m.get("ts") or "—", who, tool))
+            for ln in str(m.get("content") or "").splitlines() or [""]:
+                out.append("    " + ln)
+    out.append("")
+    out.append("=" * 62)
+    out.append("نهاية السجل — Le Roi Ceramique — سجل المحادثات قابل للحفظ على جهازك.")
+    return "\n".join(out)
+
+
+async def _h_chat_export(request):
+    """GET /api/agent/chat/export — تنزيل سجل المحادثات إلى الجهاز:
+    كل المحادثات أو محادثة واحدة (?cid=)، بصيغة txt (افتراضي) أو json."""
+    e = _guard_enabled()
+    if e:
+        return e
+    user, err = await _auth(request)
+    if err:
+        return err
+    uid = user.get("id") or 0
+    cid = (request.query.get("cid") or "").strip()
+    if cid:
+        row = _q("SELECT id, user_id, title, status, "
+                 "to_char(created_at AT TIME ZONE 'Africa/Algiers', "
+                 "'YYYY-MM-DD HH24:MI') AS ts FROM agent_conversations WHERE id = %s",
+                 (cid,), fetch="one")
+        if not row or (row["user_id"] != uid and not _is_owner_level(user)):
+            return _json({"error": "المحادثة غير موجودة أو ليست لك"}, 403)
+        convs = [row]
+    else:
+        convs = _q("SELECT id, user_id, title, status, "
+                   "to_char(created_at AT TIME ZONE 'Africa/Algiers', "
+                   "'YYYY-MM-DD HH24:MI') AS ts FROM agent_conversations "
+                   "WHERE user_id = %s ORDER BY last_at DESC LIMIT 50",
+                   (uid,), fetch="all") or []
+    groups = []
+    for c in convs:
+        msgs = _q("SELECT role, content, tool_name, "
+                  "to_char(created_at AT TIME ZONE 'Africa/Algiers', "
+                  "'YYYY-MM-DD HH24:MI') AS ts FROM agent_messages "
+                  "WHERE conversation_id = %s ORDER BY id ASC",
+                  (c["id"],), fetch="all") or []
+        groups.append({"conv": dict(c), "messages": msgs})
+    fmt = (request.query.get("format") or "txt").lower()
+    stamp = time.strftime("%Y%m%d-%H%M")
+    fname = "leroi-chat-%s-%s" % (cid if cid else "all", stamp)
+    from aiohttp import web
+    if fmt == "json":
+        body = json.dumps({"ok": True, "version": str(AGENT_VERSION),
+                           "exported_at": time.strftime("%Y-%m-%d %H:%M"),
+                           "conversations": groups},
+                          ensure_ascii=False, default=str, indent=1)
+        return web.Response(body=body.encode("utf-8"), content_type="application/json",
+                            headers={"Content-Disposition":
+                                     "attachment; filename=%s.json" % fname})
+    text = _chat_export_text(groups, str(AGENT_VERSION))
+    return web.Response(body=text.encode("utf-8"), content_type="text/plain",
+                        charset="utf-8",
+                        headers={"Content-Disposition":
+                                 "attachment; filename=%s.txt" % fname})
 
 
 # ═══════════════ v237: صفحة المساعد المستقلة — /assistant ═══════════════
@@ -4504,7 +4963,10 @@ def _category_matches(row, expected):
 
 def _remember_correction(uid, spoken, actual, scope="product", source="pick"):
     """تعلم تصحيح واحد (المنطوق ← الأصلي) في agent_corrections — تغذية المطابقة
-    الصوتية فقط: لا يعدل أي بيانات مخزون ولا أي قاعدة عمل أبداً."""
+    الصوتية فقط: لا يعدل أي بيانات مخزون ولا أي قاعدة عمل أبداً.
+    v249: بوابة «التعلم من المحادثة» — إيقافها من بطاقة الإعدادات يوقف الحفظ كلياً."""
+    if not _learn_on():
+        return
     try:
         sp = clean_text(str(spoken or ""), 120)
         ac = clean_text(str(actual or ""), 120)
@@ -4602,7 +5064,10 @@ async def handle_message(user, text, conv_id=None, channel=""):
 # ── الفهم والتعلم: تصحيحات صريحة + اقتراح تفسيرات بدل الرفض ──
 
 _RX_CORRECT = re.compile(
-    r"(?:أقصد|اقصد|أعني|اعني|المقصود)\s+(.+?)\s+(?:وليس|ليس|مش|مو|مشي)\s+(.+?)\s*[.!؟]*\s*$")
+    r"(?:أقصد|اقصد|أعني|اعني|المقصود)\s+(.+?)\s+(?:وليس|ليس|مش|مو|مشي|ماشي)\s+(.+?)\s*[.!؟]*\s*$")
+# v249: صيغ تصحيح إضافية — «X» يعني Y / X = Y
+_RX_CORRECT_EQ = re.compile(
+    r"^[«\"]?\s*(.{2,60}?)\s*[»\"]?\s*(?:=|يعني|معناها)\s*[«\"]?\s*(.{2,60}?)\s*[»\"]?\s*[.!؟]*$")
 _RX_ANALYZE = re.compile(r"حلل السجلات|حلّل السجلات|تحليل السجلات|راجع السجلات|تحليل الأخطاء|حلل الاخطاء")
 _RX_PREPARE = re.compile(r"جهز تحديث|جهّز تحديث|إعداد تحديث|اقترح تحديث|اقتراح تحديث")
 _RX_APPROVE_UPD = re.compile(r"وافق على التحديث رقم\s*(\d+)|أقر التحديث رقم\s*(\d+)")
@@ -4628,8 +5093,13 @@ async def _suggestions_for(name, user, limit=3):
 
 async def _rule_learn(t, user):
     """v246: التعلم الصريح من التصحيح — «أقصد X وليس Y» يُسجل في agent_corrections
-    ويدخل المطابقة الصوتية تلقائياً للأوامر القادمة. لا يعدل المخزون أبداً."""
+    ويدخل المطابقة الصوتية تلقائياً للأوامر القادمة. لا يعدل المخزون أبداً.
+    v249: صيغ إضافية — «X يعني Y» و«X = Y» كذلك تُسجّل تعلماً."""
     m = _RX_CORRECT.search(t)
+    if not m:
+        me = _RX_CORRECT_EQ.search(t)
+        if me:
+            m = me
     if not m:
         return None
     actual = m.group(1).strip()
@@ -5143,7 +5613,11 @@ def register_routes(app):
     app.router.add_get("/logs", _h_logs_page)
     app.router.add_get("/api/agent/version", _h_agent_version)
     app.router.add_get("/api/agent/update/file", _h_update_file)
-    _LOG.info("%s routes registered: 8 API + /assistant + /voice + /app/* + voice=%s + write tools=%s",
+    # v249: إعدادات محادثة Le Roi AI + سجلها القابل للتنزيل (الويب والأندرويد معاً)
+    app.router.add_get("/api/agent/chat/settings", _h_chat_settings)
+    app.router.add_post("/api/agent/chat/settings", _h_chat_settings_save)
+    app.router.add_get("/api/agent/chat/export", _h_chat_export)
+    _LOG.info("%s routes registered: 11 API + /assistant + /voice + /app/* + voice=%s + write tools=%s",
               MARKER, bool(CFG["gemini_key"]), CFG["write_enabled"])
     try:
         _start_probe()                                   # v238: مسبار الصحة
@@ -5430,6 +5904,91 @@ def _apply_mic_engine():
 _apply_mic_engine()
 
 
+# ═══════════════ v249: بطاقة «محادثة Le Roi AI» في لوحة الإعدادات ═══════════════
+# تُحقن في pwa.html وقت التقديم — نفس الصفحة يخدمها الخادم للويب وتطبيق الأندرويد
+# معاً: الميزة تظهر في الطرفين دائماً (لا خدمة بلا أخرى). التبديلات للمالك فقط،
+# وزر التنزيل للجميع — فشل الحقن لا يمس الصفحة أبداً.
+_CHAT_CARD_JS = """
+<script>
+(function(){
+"use strict";
+function leroiChatInit(){
+  try{
+    var menu=document.querySelector("#setPanel .spmenu");
+    var sec=document.getElementById("v-set");
+    if(!menu||!sec||document.getElementById("spLeroiChat"))return;
+    var b=document.createElement("button");
+    b.className="spitem";b.id="spLeroiChat";
+    b.innerHTML='<span class="spi">💬</span><span class="spt"><b>محادثة Le Roi AI</b><small>التعلم من المحادثة وسجلها القابل للتنزيل</small></span>';
+    var lg=document.getElementById("spLogout");
+    if(lg&&lg.parentNode===menu)menu.insertBefore(b,lg);else menu.appendChild(b);
+    var card=document.createElement("div");
+    card.className="card";card.id="leroiChatCard";card.style.display="none";
+    card.style.marginBottom="12px";
+    card.innerHTML='<p class="sect">💬 محادثة Le Roi AI — التعلم والسجل</p>'
+      +'<div id="leroiChatBody" style="font-size:13.5px;line-height:2">… جارٍ التحميل</div>';
+    sec.appendChild(card);
+    function tok(){try{return localStorage.getItem("ceram_sess")||""}catch(e){return ""}}
+    function req(path,opts){opts=opts||{};path=(window.CERAM_API_ROOT||"")+path;
+      var h=Object.assign({},opts.headers||{});var t=tok();if(t)h["X-Session-Token"]=t;
+      return fetch(path,Object.assign({credentials:"same-origin"},opts,{headers:h}))
+      .then(function(r){return r.json().then(function(d){return{ok:r.ok,status:r.status,d:d}})})}
+    function dl(f){var a=document.createElement("a");
+      a.href=(window.CERAM_API_ROOT||"")+"/api/agent/chat/export?format="+f;a.click()}
+    function render(st){
+      var can=!!st.can_edit;
+      var tg=function(id,label,desc,on){
+        return '<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line,#e5eaf0)">'
+        +'<div style="flex:1"><b>'+label+'</b><br><small style="color:var(--mut,#5b6b7b)">'+desc+'</small></div>'
+        +(can?'<button id="'+id+'" class="btn mini '+(on?'gold':'gray')+'">'+(on?'مفعّل ✓':'معطل')+'</button>'
+             :'<span class="badge '+(on?'g':'n')+'">'+(on?'مفعّل':'معطل')+'</span>')+'</div>'};
+      document.getElementById("leroiChatBody").innerHTML=
+        '<p style="margin:6px 0;color:var(--mut,#5b6b7b)">وكيل '+st.version+' — المحرك: '+(st.engine==="llm"?"ذكاء سحابي + قواعد":"قواعد محلية (بلا مهلة)")+'</p>'
+        +tg("lgRules","القواعد أولاً","أوامر المخزون المعروفة تُنفّذ فوراً بلا انتظار النموذج — بلا مهلة إطلاقاً",st.rules_first)
+        +tg("lgLearn","التعلم من المحادثة","أسماء السلع ومعاملات palette وتصحيحاتك تُحفظ ويُستعمل لاحقاً",st.learn_from_chat)
+        +tg("lgSave","حفظ سجل المحادثة","كل رسالة تُخزن في سجل قابل للمراجعة والتنزيل",st.save_chat_log)
+        +(can?'<div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line,#e5eaf0)"><div style="flex:1"><b>مهلة النموذج (ثانية)</b><br><small style="color:var(--mut,#5b6b7b)">بعدها يرد القواعد المحلية فوراً</small></div><input id="lgBudget" type="number" min="10" max="120" value="'+st.msg_budget+'" style="width:80px;border:1px solid var(--line,#cbd5e0);border-radius:8px;padding:6px"></div>\n'
+           +'<div class="row2" style="margin-top:10px"><button id="lgSaveBtn" class="btn mini gold">💾 حفظ الإعدادات</button><button id="lgLogs" class="btn mini gray">📄 سجل العمليات</button></div>':'')
+        +'<div class="row2" style="margin-top:10px"><button id="lgDlTxt" class="btn mini">⬇️ تنزيل السجل TXT</button><button id="lgDlJson" class="btn mini gray">⬇️ JSON</button></div>'
+        +'<p style="margin:8px 0 0;font-size:12px;color:var(--mut,#5b6b7b)">السجل يُبنى من محادثاتك المحفوظة ويُنزّل ملفاً على جهازك مباشرة.</p>';
+      if(can){
+        var cur=st;
+        ["lgRules","lgLearn","lgSave"].forEach(function(id,i){var el=document.getElementById(id);if(!el)return;
+          el.addEventListener("click",function(){
+            var keys={lgRules:"rules_first",lgLearn:"learn_from_chat",lgSave:"save_chat_log"};
+            var k=keys[id];var body={};body[k]=!cur[k];
+            el.disabled=true;
+            req("/api/agent/chat/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
+            .then(function(r){if(r.ok&&r.d&&r.d.ok){Object.assign(cur,r.d.settings);render(cur)}else{alert((r.d&&r.d.error)||"فشل الحفظ")}})
+            .catch(function(){alert("تعذر الاتصال")}).finally(function(){el.disabled=false})})});
+        var sb=document.getElementById("lgSaveBtn");
+        if(sb)sb.addEventListener("click",function(){
+          var v=parseInt(document.getElementById("lgBudget").value||"25",10);sb.disabled=true;
+          req("/api/agent/chat/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({msg_budget:v})})
+          .then(function(r){if(r.ok&&r.d&&r.d.ok){Object.assign(cur,r.d.settings);render(cur)}else{alert((r.d&&r.d.error)||"فشل الحفظ")}})
+          .catch(function(){alert("تعذر الاتصال")}).finally(function(){sb.disabled=false})});
+        var lb=document.getElementById("lgLogs");
+        if(lb)lb.addEventListener("click",function(){window.open((window.CERAM_API_ROOT||"")+"/logs","_blank")});
+      }
+      var t1=document.getElementById("lgDlTxt"),t2=document.getElementById("lgDlJson");
+      if(t1)t1.addEventListener("click",function(){dl("txt")});
+      if(t2)t2.addEventListener("click",function(){dl("json")});
+    }
+    b.addEventListener("click",function(){
+      try{if(typeof gotoSetCard==="function"){gotoSetCard("leroiChatCard",true)}}catch(e){}
+      req("/api/agent/chat/settings").then(function(r){
+        if(r.ok&&r.d&&r.d.ok)render(r.d.settings);
+        else document.getElementById("leroiChatBody").innerHTML="غير متاح الآن — الوكيل معطل أو الجلسة منتهية.";
+      }).catch(function(){document.getElementById("leroiChatBody").innerHTML="تعذر الاتصال بالخادم."})});
+  }catch(e){}
+}
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",leroiChatInit);
+else leroiChatInit();
+})();
+</script>
+"""
+
+
 def pwa_inject(html):
     """حقن واجهة الوكيل مرة واحدة بالضبط — يدعم bytes (خط الإنتاج الحقيقي
     يقرأ pwa.html بوضع rb) ونصاً، وأي شذوذ يعيد HTML كما هو بلا لمس.
@@ -5445,14 +6004,14 @@ def pwa_inject(html):
                     if n != 1:
                         _LOG.warning("%s pwa inject skipped (</body> x%s)", MARKER, n)
                     else:
-                        out = html.replace(eb, _PWA_SNIPPET.encode("utf-8") + eb, 1)
+                        out = html.replace(eb, (_PWA_SNIPPET + _CHAT_CARD_JS).encode("utf-8") + eb, 1)
             else:
                 if HTML_MARKER not in html:
                     n = html.count("</body>")
                     if n != 1:
                         _LOG.warning("%s pwa inject skipped (</body> x%s)", MARKER, n)
                     else:
-                        out = html.replace("</body>", _PWA_SNIPPET + "</body>", 1)
+                        out = html.replace("</body>", _PWA_SNIPPET + _CHAT_CARD_JS + "</body>", 1)
             # v236: طبقة Companion — من وحدتها نفسها (وسمها الخاص يمنع التكرار).
             # داخل بوابلة الوكيل المفعّل: تعطيل الوكيل يبقى HTML بلا لمس كما كان.
             if out:

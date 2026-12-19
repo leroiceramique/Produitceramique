@@ -1,1 +1,4 @@
-cf51263246a08d9300ce131e3807f67b650ce1f878fa6d1318d3f5cf00d25b1b  leroi_ai.py
+leroi_ai.py v249
+SHA256: beb918726ab2beb6cc0bef401270ef72bdac8b98b630883f8be58ff7beff27ae
+التاريخ (UTC): 2026-12-19 08:46
+ملاحظة: يُسجل نفس الهاش في سجل إصدارات الوكيل عند الإقلاع (agent_versions).
