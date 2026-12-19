@@ -7,9 +7,17 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -26,10 +34,17 @@ import androidx.core.content.ContextCompat
 import java.lang.ref.WeakReference
 import kotlin.concurrent.thread
 
-// v248 (parity): لم يعد التطبيق يخفي أي خدمة من صفحة الويب — كل المزايا والخدمات
-// تظهر على الويب وتطبيق الأندرويد معاً بلا استثناء (بطلب المالك الصريح):
-// ⚙️ الإعدادات (الملف الشخصي، الثيمات، التحديثات، محادثة Le Roi AI وسجلها القابل
-// للتنزيل، الأمان، التثبيت) كلها داخل التطبيق من نفس الصفحة التي يخدمها الخادم.
+// v251 (parity صوتي كامل): زر الميكروفون يعمل الآن داخل التطبيق فعلياً —
+// 1) جسر LeroiMic الأصلي: التعرف النظامي (ar-DZ ثم ar) يُشغَّل من صفحة Le Roi AI
+//    ويعيد النتيجة إلى الصفحة نفسها (window.leroiMicOnResult / leroiMicOnError) —
+//    هذا المسار الأول في محرك الميكروفون بالخادم، فلا يبقى المسار ميتاً كما كان.
+// 2) WebChromeClient.onPermissionRequest: يمنح الويب فيو الميكروفون فعلياً —
+//    فيعمل المسار الثاني (التسجيل ← الخادم ← /api/agent/voice) داخل التطبيق أيضاً.
+//    السبب الجذري سابقاً: WebChromeClient() الفارغ كان يرفض كل طلب إذن صامتاً
+//    رغم أن RECORD_AUDIO ممنوح للتطبيق — «له الصلاحية ولا يعمل» حرفياً.
+// 3) جسر LeroiTts: نطق ردود الوكيل صوتياً داخل التطبيق (speechSynthesis لا يعمل
+//    في WebView) بنفس نمط الفقاعة العائمة.
+// ولم يتغير شيء آخر: كل الخدمات تظهر في التطبيق كما في الويب (v248 parity).
 private const val JS_ALIGN_TOPBAR = "(function(){try{" +
         "var b=document.getElementById('btnSet');if(b){b.style.display='';}" +
         "var p=document.getElementById('setPanelWrap');if(p){p.style.display='';}" +
@@ -50,6 +65,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var passInput: EditText
     private lateinit var btnConnect: Button
     private lateinit var loginStatus: TextView
+
+    private val ui = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var nativeListening = false
+    private var nativeLangIndex = 0
+    private var nativeTimeout: Runnable? = null
+    private val NATIVE_LANGS = arrayOf("ar-DZ", "ar", "ar-SA")
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
+    private var pendingWebPermission: PermissionRequest? = null
 
     private val refreshReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -102,6 +129,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         instance = null
+        try { cancelNative() } catch (_: Exception) {}
+        try { recognizer?.destroy() } catch (_: Exception) {}
+        try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         web.destroy()
         super.onDestroy()
     }
@@ -116,6 +146,25 @@ class MainActivity : AppCompatActivity() {
         if (web.visibility == View.VISIBLE) {
             syncSessionToWeb()
             web.evaluateJavascript("location.reload();", null)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 200 && grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            // ربّع الموافقة المتأخرة: طلب إذن WebView معلّق بانتظار المستخدم
+            val req = pendingWebPermission
+            pendingWebPermission = null
+            if (req != null) {
+                try {
+                    val res = req.resources.filter { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                    if (res.isNotEmpty()) req.grant(res.toTypedArray()) else req.deny()
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -195,7 +244,30 @@ class MainActivity : AppCompatActivity() {
             userAgentString = "$userAgentString LeRoiAndroid/2.0"
         }
         CookieManager.getInstance().setAcceptCookie(true)
-        web.webChromeClient = WebChromeClient()
+        // v251: جسور الصوت — مسار المحرك الأول (نظامي) والنطق داخل التطبيق
+        web.addJavascriptInterface(MicBridge(), "LeroiMic")
+        web.addJavascriptInterface(TtsBridge(), "LeroiTts")
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                val req = request ?: return
+                runOnUiThread {
+                    val audio = req.resources.filter { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                    if (audio.isEmpty()) {
+                        try { req.deny() } catch (_: Exception) {}
+                        return@runOnUiThread
+                    }
+                    if (micGranted()) {
+                        try { req.grant(audio.toTypedArray()) } catch (_: Exception) {}
+                    } else {
+                        // إذن التطبيق غير ممنوح بعد: اطلبها ثم ربّع الموافقة عند العودة
+                        pendingWebPermission = req
+                        ActivityCompat.requestPermissions(
+                            this@MainActivity, arrayOf(Manifest.permission.RECORD_AUDIO), 200
+                        )
+                    }
+                }
+            }
+        }
         // v248 (parity): دعم التنزيل داخل التطبيق — سجل محادثات Le Roi AI وAPK التحديث
         // يُحفظان في مجلد التنزيلات مع كوكيز الجلسة نفسها، كما تماماً في متصفح الويب.
         web.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
@@ -261,6 +333,142 @@ class MainActivity : AppCompatActivity() {
         }
         if (!BubbleService.running) {
             try { startForegroundService(Intent(this, BubbleService::class.java)) } catch (_: Exception) {}
+        }
+        initTtsOnce()
+    }
+
+    // -------------------------------------------------------------- جسر الصوت الأصلي
+    // نفس محرك الفقاعة — الصفحة تستدعي LeroiMic.start() والنتيجة تعود للصفحة نفسها:
+    // window.leroiMicOnResult(النص) أو window.leroiMicOnError(الرمز) كما يتوقع محرك
+    // الميكروفون في الخادم (المسار 0 nativeStart قبل مسار الويب ومسار التسجيل).
+
+    private inner class MicBridge {
+        @JavascriptInterface
+        fun start() {
+            ui.post { startNativeRecognition() }
+        }
+
+        @JavascriptInterface
+        fun stop() {
+            ui.post { cancelNative() }
+        }
+
+        @JavascriptInterface
+        fun isReady(): Boolean = micGranted() && SpeechRecognizer.isRecognitionAvailable(this@MainActivity)
+    }
+
+    private inner class TtsBridge {
+        @JavascriptInterface
+        fun speak(text: String?) {
+            val t = (text ?: "").trim()
+            if (t.isEmpty()) return
+            ui.post {
+                if (!ttsReady) initTtsOnce()
+                val cut = if (t.length > 240) t.substring(0, 240) + "…" else t
+                try { tts?.speak(cut, TextToSpeech.QUEUE_FLUSH, null, "leroi_reply") } catch (_: Exception) {}
+            }
+        }
+
+        @JavascriptInterface
+        fun stop() {
+            ui.post { try { tts?.stop() } catch (_: Exception) {} }
+        }
+    }
+
+    private fun initTtsOnce() {
+        if (tts != null || ttsReady) return
+        try {
+            tts = TextToSpeech(this) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    try { tts?.language = java.util.Locale("ar", "DZ") } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun startNativeRecognition() {
+        if (nativeListening) return
+        if (!micGranted()) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 100)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            jsMicError("no-engine")
+            return
+        }
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            recognizer?.setRecognitionListener(nativeListener)
+        }
+        nativeListening = true
+        if (nativeLangIndex >= NATIVE_LANGS.size) nativeLangIndex = 0
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, NATIVE_LANGS[nativeLangIndex])
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERRED, NATIVE_LANGS[nativeLangIndex])
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+        try {
+            recognizer?.startListening(intent)
+            nativeTimeout = Runnable {
+                try { recognizer?.stopListening() } catch (_: Exception) {}
+            }
+            ui.postDelayed(nativeTimeout!!, 10000L)
+        } catch (_: Exception) {
+            nativeListening = false
+            jsMicError("no-engine")
+        }
+    }
+
+    private fun cancelNative() {
+        nativeListening = false
+        nativeTimeout?.let { ui.removeCallbacks(it) }
+        nativeTimeout = null
+        try { recognizer?.stopListening() } catch (_: Exception) {}
+    }
+
+    private fun jsMicResult(text: String) {
+        val safe = text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ").trim()
+        web.evaluateJavascript("try{window.leroiMicOnResult('$safe')}catch(e){}", null)
+    }
+
+    private fun jsMicError(code: String) {
+        web.evaluateJavascript("try{window.leroiMicOnError('$code')}catch(e){}", null)
+    }
+
+    private val nativeListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+        override fun onPartialResults(partialResults: Bundle?) {}
+
+        override fun onError(error: Int) {
+            nativeListening = false
+            nativeTimeout?.let { ui.removeCallbacks(it) }
+            nativeTimeout = null
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                    jsMicError("no-match")
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> jsMicError("permission")
+                // لغة غير مدعومة → جرّب اللغة التالية ثم المسار الأدنى في الصفحة يتكفل
+                12 -> { // SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED (API 29+)
+                    nativeLangIndex++
+                    if (nativeLangIndex < NATIVE_LANGS.size) startNativeRecognition() else jsMicError("no-match")
+                }
+                else -> jsMicError("engine")
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            nativeListening = false
+            nativeTimeout?.let { ui.removeCallbacks(it) }
+            nativeTimeout = null
+            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
+            if (!text.isNullOrEmpty()) jsMicResult(text) else jsMicError("no-match")
         }
     }
 }

@@ -36,11 +36,17 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Generate signing keystore (first run only)
+      - name: Restore signing keystore (same key as previous releases)
         env:
           KS_PASS: ${{ secrets.KS_PASS }}
         run: |
           mkdir -p android/keystore
+          # v251: المفتاح الثابت الملتزم (leroi.keystore.b64) هو مصدر الحقيقة —
+          # فكّه أولاً ليبقى التوقيع نفسه عبر كل الإصدارات (تثبيت فوق التثبيت بلا حذف).
+          if [ ! -f android/keystore/leroi.keystore ] && [ -f android/keystore/leroi.keystore.b64 ]; then
+            base64 -d android/keystore/leroi.keystore.b64 > android/keystore/leroi.keystore
+            echo "✅ مفتاح التوقيع الثابت مُستعاد من leroi.keystore.b64"
+          fi
           if [ ! -f android/keystore/leroi.keystore ]; then
             PASS="${KS_PASS:-leroi2024pass}"
             keytool -genkeypair -v \
@@ -58,7 +64,7 @@ jobs:
           OLD=$(python3 -c "import json;print(json.load(open('app_version.json')).get('versionCode',6))" 2>/dev/null || echo 6)
           NEW=$((OLD + 1))
           if [ "$NEW" -lt 7 ]; then NEW=7; fi
-          NAME="2.$((NEW - 7))"
+          NAME="${NEW}.0"
           echo "code=$NEW" >> "$GITHUB_OUTPUT"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
@@ -82,7 +88,7 @@ jobs:
           data['versionName'] = name
           data['apk'] = '/app/latest.apk'
           data['ok'] = True
-          data['notes'] = 'Android ' + name + ' — تطبيق أصلي بفقاعة صوتية كاملة'
+          data['notes'] = name + ' — جسر الميكروفون الأصلي داخل التطبيق (زر الميكروفون يعمل فعلياً) + إذن الصوت للويب فيو + نطق الردود بنظام الهاتف'
           json.dump(data, open('app_version.json','w'), ensure_ascii=False, indent=2)
           print(json.dumps(data, ensure_ascii=False)[:400])
           PY
@@ -93,11 +99,11 @@ jobs:
           name: LeRoi-APK
           path: android/app/build/outputs/apk/release/app-release.apk
 
-      - name: Commit keystore, APK and version file
+      - name: Commit APK and version file
         run: |
           git config user.name "leroi-actions"
           git config user.email "actions@users.noreply.github.com"
-          git add app_latest.apk app_version.json android/keystore/leroi.keystore
+          git add app_latest.apk app_version.json
           if git diff --cached --quiet; then
             echo "لا تغييرات — تخطٍ"
           else

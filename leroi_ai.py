@@ -6220,6 +6220,7 @@ var LANGS=["ar-DZ","ar","ar-SA","ar-EG"],LI=0;
 function ttsQuiet(){try{if(window.LeroiTts&&window.LeroiTts.stop)window.LeroiTts.stop()}catch(e){}
 try{if(("speechSynthesis" in window))speechSynthesis.cancel()}catch(e){}}
 function stopAll(){if(TIMER){clearTimeout(TIMER);TIMER=null}
+try{if(window.LeroiMic&&window.LeroiMic.stop)window.LeroiMic.stop()}catch(e){}
 if(REC&&REC._on){try{REC.stop()}catch(e){}REC=null}
 if(MREC&&MREC.state==="recording"){try{MREC.onstop=null;MREC.stop()}catch(e){}MREC=null}
 if(ASTREAM){try{ASTREAM.getTracks().forEach(function(t){t.stop()})}catch(e){}ASTREAM=null}
