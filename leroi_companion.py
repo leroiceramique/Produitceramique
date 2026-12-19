@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Le Roi Companion — المرحلة الثانية (M2): طبقة الأجهزة والجلسات على خادم الشركة.
-════════════════════════════════════════════════════════════════════
+════════════════════════════════════════════════════════════════
 نطاق هذه المرحلة (المجاني فقط — صفر تكلفة شهرية):
   • أجهزة مرتبطة بحساب معتمد: رمز اقتران أحادي الاستخدام من لوحة المالك،
     تسجيل جهاز، سرد، إبطال فوري — كل جهاز في قاعدة شركته حصراً.
@@ -14,7 +14,7 @@
   • نبض ذاتي مجاني يمنع نوم خدمة Render المجانية (خارج قاعدة البيانات كلياً).
   • فشل Companion لا يوقف البوت ولا الواجهة أبداً: كل نقطة محمية بtry/except.
 المصدر الوحيد للحقيقة في الجلسات: الخادم. الجهاز لا يقرر شيئاً.
-════════════════════════════════════════════════════════════════════"""
+════════════════════════════════════════════════════════════════"""
 import asyncio
 import hashlib
 import json
@@ -517,7 +517,7 @@ async def _execute_action(ctx, tool, args, op_key):
 
 def _b_class_reject():
     return _json({"ok": False, "error":
-                  "عمليات الكتابة (فئة B/C) مغلقة في هذه المرحلة — تُفعَّل بعد اختبارات "
+                  "عمليات الكتابة (فئة B/C) مغلقة في هذه المرحلة — تُفعّل بعد اختبارات "
                   "المرحلة الخامسة عبر COMPANION_EXEC_ENABLED=1"}, 403)
 
 
@@ -806,7 +806,7 @@ async def _h_execute(request):
         return _json({"ok": False, "error": str(ex)}, 400)
     except Exception as ex:
         _LOG.warning("%s execute route failed: %r", MARK, ex)
-        return _json({"ok": False, "error": "خلل غير متوقع في التنفيذ"}, 500)
+        return _json({"error": "خلل غير متوقع في التنفيذ"}, 500)
 
 
 async def _h_confirm(request):
@@ -1049,3 +1049,24 @@ def init(cfg=None):
     except Exception as e:
         _LOG.warning("%s init failed (companion disabled, app unaffected): %r", MARK, e)
         return False
+
+
+# ═══════════════ v248: ترقيع الوكيل — القواعد أولاً + إعدادات المحادثة وسجلها ═══════════════
+# الوحدة leroi_ai_v248_patch تُطبَّق على leroi_ai المحمّل (v247): القواعد أولاً
+# في أوامر المخزون بلا انتظار النموذج، إصلاح palette، مسارات الإعدادات والسجل،
+# وحقن بطاقة «محادثة Le Roi AI» في لوحة الإعدادات (الويب والأندرويد معاً).
+# تتوقف تلقائياً على الملف النظيف v248+، وفشلها لا يمس Companion ولا الوكيل.
+try:
+    from leroi_ai_v248_patch import apply_v248_patch as _v248_apply
+    from leroi_ai_v248_patch import add_v248_routes as _v248_add_routes
+    _v248_apply()
+    _orig_register_routes = register_routes
+
+    def register_routes(app):
+        _orig_register_routes(app)
+        try:
+            _v248_add_routes(app)
+        except Exception as _e248r:
+            _LOG.warning("%s v248 routes skipped: %r", MARK, _e248r)
+except Exception as _e248:
+    _LOG.warning("%s v248 patch skipped (agent unaffected): %r", MARK, _e248)
