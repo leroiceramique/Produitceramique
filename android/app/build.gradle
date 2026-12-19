@@ -10,8 +10,10 @@ def ksPass = (ksPassEnv != null && !ksPassEnv.isEmpty()) ? ksPassEnv : "leroi202
 def ksAlias = "leroi"
 
 // ==== الإصدار: سير العمل يمرر -PversionCode/-PversionName ويزيد الرقم تلقائياً مع كل بناء ====
-def vCode = (project.findProperty("versionCode") ?: "8").toString().toInt()
-def vName = (project.findProperty("versionName") ?: "2.1").toString()
+// v251: toInteger() بدل toInt() — Groovy في Gradle 8.5 لا يعرف toInt() على String
+// وكان يفشل تقييم الملف كله في أول تشغيل حقيقي لسير البناء ( evidence: run 50498689654).
+def vCode = ((project.findProperty("versionCode") ?: "8").toString()).toInteger()
+def vName = ((project.findProperty("versionName") ?: "2.1").toString())
 
 android {
     namespace 'com.leroi.ceramique'
