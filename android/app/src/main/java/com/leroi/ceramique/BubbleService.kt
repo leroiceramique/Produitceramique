@@ -26,6 +26,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -87,6 +88,18 @@ class BubbleService : Service() {
         }
         initTts()
         showBubble()
+    }
+
+    /** v251: تهيئة النطق — كانت تُستدعى في onCreate بلا تعريف ففشل الترجمة */
+    private fun initTts() {
+        try {
+            tts = TextToSpeech(this) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    try { tts?.language = Locale("ar", "DZ") } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

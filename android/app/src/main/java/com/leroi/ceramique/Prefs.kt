@@ -38,6 +38,9 @@ object Prefs {
     fun hasSavedLogin(ctx: Context): Boolean =
         serverUrl(ctx).isNotEmpty() && get(ctx, USERNAME).isNotEmpty() && get(ctx, PASSWORD).isNotEmpty()
 
+    /** v251: قراءة جلسة الويب المحفوظة — كانت تُستدعى في MainActivity بلا تعريف */
+    fun getSession(ctx: Context): String = get(ctx, SESSION)
+
     fun lastUpdateCheck(ctx: Context): Long = p(ctx).getLong("lastUpdateCheck", 0L)
 
     fun setLastUpdateCheck(ctx: Context, t: Long) {
