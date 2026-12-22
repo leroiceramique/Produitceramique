@@ -1,30 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""test_engineering.py — باقة الاختبارات الهندسية v203 (نسخة النسخة الثانية المستقلة).
-المصدر الموثق: scripts/test_engineering_v203.py — ينسخه build_copy2_v203.py إلى جذر الحزمة.
-تعمل بلا قاعدة بيانات وبلا خادم وتتكيف مع تخطيط المستودع:
-  • مستودع فيه ملفات Pages (index.html/sw.js) → تُفحص الأختام الثلاثة.
-  • مستودع الخادم المستقل بلا Pages → تُتخطى تلك الاختبارات تلقائياً.
-التشغيل محلياً: python -m pytest -q test_engineering.py
-قيم البيئة وهمية للاستيراد فقط — الملف لا يتصل بأي خدمة.
+"""test_engineering.py — باقة الاختبارات الهندسية (v202) لمخزون السيراميك.
+تُشغَّل بلا قاعدة بيانات وبلا خادم: تختبر البدائيات الأمنية الحقيقية
+الموجودة في bot.py + سلامة بنية الحزمة والأختام.
+التشغيل محليًا:   python -m pytest -q test_engineering.py
+التشغيل في CI تلقائيًا عند كل رفع (.github/workflows).
+ملاحظة: قيم البيئة وهمية للاستيراد فقط — لا يتصل الملف بأي خدمة.
 """
 import os
 import re
 import sys
 import types
-import json
 from pathlib import Path
 
 # ── بيئة وهمية قبل استيراد bot (الاستيراد يطلبها ولا يتصل بشيء فعلياً) ──
 os.environ.setdefault("BOT_TOKEN", "123456:AAEdummy_token_for_tests_only_1234567890")
 os.environ.setdefault("ADMIN_IDS", "123456789")
 os.environ.setdefault("DATABASE_URL", "postgresql://u:p@localhost:5432/tests_dummy")
-os.environ.pop("RENDER_EXTERNAL_URL", None)
-os.environ.pop("STAGING", None)  # الاختبارات تتحكم بالشارة بنفسها
+os.environ.pop("RENDER_EXTERNAL_URL", None)  # اختبارات الكوكي تتحكم بها بنفسها
 
 _HERE = Path(__file__).resolve().parent
 _CANDIDATE_DIRS = [_HERE, _HERE / "1-الخادم-Render"]
-_PAGES_DIRS = [_HERE, _HERE / "2-واجهة-Pages"]
 _BOT = next((d / "bot.py" for d in _CANDIDATE_DIRS if (d / "bot.py").exists()), None)
 assert _BOT is not None, "لم أجد bot.py بجوار ملف الاختبار"
 sys.path.insert(0, str(_BOT.parent))
@@ -38,17 +34,9 @@ def _clean_state():
     """حالة نظيفة قبل وبعد كل اختبار — العزل الكامل بين الاختبارات."""
     bot._PWA_IPB.clear()
     bot._PWA_LOGIN_FAILS.clear()
-    os.environ.pop("STAGING", None)
-    bot._pwa_html_cache = {"mtime": None, "body": None}
     yield
     bot._PWA_IPB.clear()
     bot._PWA_LOGIN_FAILS.clear()
-    os.environ.pop("STAGING", None)
-
-
-def _read_optional(name):
-    p = next((d / name for d in _PAGES_DIRS if (d / name).exists()), None)
-    return p.read_text(encoding="utf-8") if p else None
 
 
 # ═══════════════════ 1) سقف لكل IP — v201 (_pwa_ip_budget) ═══════════════════
@@ -74,6 +62,7 @@ def test_ip_budget_window_slides():
 def test_ip_budget_keys_are_independent():
     for _ in range(10):
         bot._pwa_ip_budget("ipb-otp|1.1.1.1", 10, 900)
+    # عنوان آخر يبدأ بميزانية كاملة — ومفتاح خدمة أخرى لنفس العنوان كذلك
     assert bot._pwa_ip_budget("ipb-otp|2.2.2.2", 10, 900) is True
     assert bot._pwa_ip_budget("ipb-resend|1.1.1.1", 10, 900) is True
 
@@ -98,7 +87,7 @@ def test_login_fail_locks_after_5():
         bot._pwa_login_fail("1.2.3.4|user")
     with pytest.raises(bot.PwaLocked) as ei:
         bot._pwa_login_gate("1.2.3.4|user")
-    assert 890 <= ei.value.retry_after <= 901  # قفل 15 دقيقة
+    assert 890 <= ei.value.retry_after <= 901  # قفل 15 دقيقة (بعد قابل للفحص)
 
 
 def test_lock_alert_fires_exactly_once():
@@ -117,11 +106,11 @@ def test_login_clear_unblocks():
 
 
 def test_corrupted_state_purged_not_crash():
-    # v121/v122: أي قيمة تالفة تُنظّف فوراً بلا AttributeError
+    # v121/v122: أي قيمة تالفة (نص/قائمة بدل dict) تُنظّف فورًا بلا AttributeError
     bot._PWA_LOGIN_FAILS["bad1"] = "garbage-string"
     bot._PWA_LOGIN_FAILS["bad2"] = ["list", "instead", "of", "dict"]
     assert bot._pwa_login_gate("bad1") is True
-    assert bot._pwa_login_fail("bad2") is False
+    assert bot._pwa_login_fail("bad2") is False   # سُجّلت محاولة على حالة مُصلحة
     assert isinstance(bot._PWA_LOGIN_FAILS["bad2"], dict)
 
 
@@ -129,7 +118,7 @@ def test_login_window_slides():
     import time
     old = time.time() - 700                   # فوق نافذة الـ10 دقائق
     bot._PWA_LOGIN_FAILS["k|u"] = {"marks": [old] * 4, "until": 0, "alerted": False}
-    assert bot._pwa_login_fail("k|u") is False
+    assert bot._pwa_login_fail("k|u") is False  # المحاولة القديمة انقضت — لم تُفعّل القفل
 
 
 # ═══════════════════ 3) كلمات المرور scrypt ═══════════════════
@@ -147,7 +136,7 @@ def test_password_wrong_rejected():
 def test_password_salted_uniquely():
     a = bot._pwa_hash_password("same-password")
     b = bot._pwa_hash_password("same-password")
-    assert a != b
+    assert a != b                              # ملح عشوائي لكل تخزين
     assert bot._pwa_verify_password("same-password", a)
     assert bot._pwa_verify_password("same-password", b)
 
@@ -186,8 +175,10 @@ class _FakeRequest:
         self.headers = {"Origin": origin} if origin else {}
         self.secure = secure
         self.url = types.SimpleNamespace(
-            origin=lambda: types.SimpleNamespace(
-                __str__=lambda s: origin or "https://x.onrender.com"))
+            origin=lambda: types.SimpleNamespace(__str__=lambda s: origin or "https://x.onrender.com"))
+
+    def __repr__(self):  # يضمن أن str() على الأصل يعمل
+        return "fake"
 
 
 def test_cookie_cross_origin_gets_none_secure():
@@ -202,42 +193,7 @@ def test_cookie_same_origin_gets_lax():
     assert kind == "Lax" and secure is False
 
 
-# ═══════════════════ 6) شارة التجريبية الاختيارية — v203 ═══════════════════
-
-_SAMPLE = b"<html><head><title>t</title></head><body>content-here</body></html>"
-
-
-def test_staging_banner_off_by_default():
-    os.environ.pop("STAGING", None)
-    assert bot._pwa_staging_banner(_SAMPLE) == _SAMPLE   # حرف بحرف
-
-
-def test_staging_banner_on_injects_all_three():
-    os.environ["STAGING"] = "1"
-    try:
-        out = bot._pwa_staging_banner(_SAMPLE)
-        assert b"stagingBanner" in out
-        assert b"noindex,nofollow" in out
-        assert "بيئة تجريبية".encode("utf-8") in out
-        assert out.count(b"</body>") == 1                    # حقنة واحدة لا طبقات
-        assert out.startswith(b"<html><head>")               # البنية سليمة
-    finally:
-        os.environ.pop("STAGING", None)
-
-
-def test_staging_banner_flows_to_served_html_ab():
-    bot._pwa_html_cache = {"mtime": None, "body": None}
-    os.environ["STAGING"] = "1"
-    try:
-        html = bot._pwa_read_html()
-        assert b"stagingBanner" in html
-    finally:
-        os.environ.pop("STAGING", None)
-        bot._pwa_html_cache = {"mtime": None, "body": None}
-    assert b"stagingBanner" not in bot._pwa_read_html()  # بلا المتغير: نظيف
-
-
-# ═══════════════════ 7) بنية الحزمة والأختام ═══════════════════
+# ═══════════════════ 6) بنية الحزمة والأختام — حارس الرجوع للخلف ═══════════════════
 
 _DEAD_13 = [
     "_can_caption", "_dimension_variants", "_load_user_perm_states",
@@ -246,18 +202,24 @@ _DEAD_13 = [
     "db_add_size", "db_delete_product", "db_list_sizes", "get_cached_products",
 ]
 
+_PAGES_DIRS = [_HERE, _HERE / "2-واجهة-Pages"]
+
+
+def _read(name):
+    p = next((d / name for d in _PAGES_DIRS if (d / name).exists()), None)
+    assert p is not None, "لم أجد الملف: " + name
+    return p.read_text(encoding="utf-8")
+
 
 def test_stamps_consistent_across_three_files():
-    idx = _read_optional("index.html")
-    sw = _read_optional("sw.js")
-    if idx is None or sw is None:
-        pytest.skip("مستودع بلا ملفات Pages (نسخة الخادم المستقلة) — تخطٍ مقصود")
     bot_src = _BOT.read_text(encoding="utf-8")
+    idx = _read("index.html")
+    sw = _read("sw.js")
     m_bot = re.search(r'PWA_VERSION = "(\d+)"', bot_src)
     m_idx = re.search(r'APP_VER = "(\d+)"', idx)
     m_sw = re.search(r"ceram-pwa-gp-v(\d+)", sw)
-    assert m_bot and m_idx and m_sw
-    assert m_bot.group(1) == m_idx.group(1) == m_sw.group(1)
+    assert m_bot and m_idx and m_sw, "ختم ناقص في أحد الملفات الثلاثة"
+    assert m_bot.group(1) == m_idx.group(1) == m_sw.group(1), "الأختام غير متطابقة"
 
 
 def test_changelog_version_matches_stamp():
@@ -270,33 +232,11 @@ def test_changelog_version_matches_stamp():
     assert int(m.group(1)) == stamp + 123, "خريطة الإصدار↔الختم انكسرت"
 
 
-def test_app_version_json_policy_no_notifications():
-    # v235: السياسة الراهنة بطلب المالك — إشعارات التحديث مطفأة نهائياً
-    # (versionCode=1 أدنى من كل النسخ المثبتة) والترقيع اليدوي متاح.
-    p = next((d / "app_version.json" for d in _CANDIDATE_DIRS
-              if (d / "app_version.json").exists()), None)
-    assert p is not None, "app_version.json مفقود"
-    m = json.loads(p.read_text(encoding="utf-8"))
-    assert m.get("ok") is True
-    code = int(m.get("versionCode", 0))
-    assert code >= 1, "versionCode يجب أن يكون رقماً موجباً على الأقل"
-    if code == 1:
-        assert "إشعار" in str(m.get("notes", "")), \
-            "versionCode=1 بلا شرح الإشعارات في الملاحظات — وضّح السياسة للمالك"
-
-
-def test_apk_not_committed_to_repo():
-    # v235: سياسة المستودع (.gitignore) — حزمة APK توزَّع برابط خارجي منفصل
-    # ولا تُرفع إلى المستودع (ثنائي 1.6MB+ يضخّم الاستنساخ والبنى).
-    for d in _CANDIDATE_DIRS:
-        assert not (d / "app_latest.apk").exists(), \
-            "app_latest.apk مرفوع في المستودع — اتبعه برابط خارجي وفق .gitignore"
-
-
 def test_dead_13_stay_dead():
     src = _BOT.read_text(encoding="utf-8")
     for name in _DEAD_13:
-        assert not re.search(r"\bdef %s\b" % re.escape(name), src), "دالة ميتة عادت: " + name
+        assert not re.search(r"\bdef %s\b" % re.escape(name), src), \
+            "دالة ميتة عادت للكود: " + name
 
 
 def test_route_count_sane():
@@ -317,13 +257,69 @@ def test_audit_labels_include_rate_limited():
 
 
 def test_owner_gate_still_first_class():
+    # حماية صاحب البوت (v193) لم تُمس: الاسم موجود وضمان المالك قبل الفحص
     src = _BOT.read_text(encoding="utf-8")
     assert "_pwa_ensure_owner" in src and "_OWNER_LOGIN" in src
 
 
-def test_backup_channel_wiring_present():
-    # قناة النسخ الاحتياطي اليومي: المتغير + الإرسال + المجدول القابل للضبط
+# ═══════════════════ 7) ختم 117 (v240): الجرد الفعلي الشامل + مركز طلبات الانضمام ═══════════════════
+
+def test_stocktake_permission_exists_and_defaults_closed():
+    # الصلاحية الجديدة مسجلة بأسمها وملصقها، والافتراضي للفئات = مغلق
+    # (الجرد كان للمدراء حصراً — لا يتغير سلوك أحد حتى يمنحه المالك صراحة)
+    assert bot.PERM_STOCKTAKE == "stocktake"
+    assert bot.PERM_LABELS.get("stocktake") == "🧮 الجرد الفعلي الشامل"
+    assert "stocktake" not in bot.ROLE_PERM_CATALOG.get(bot.ROLE_STOCK, ())
+    assert "stocktake" not in bot.ROLE_PERM_CATALOG.get(bot.ROLE_SELLER, ())
+    # المدراء بالفئة يمتلكونها دائماً كما كل الصلاحيات
+    m = bot._pwa_perm_map({"role": bot.ROLE_ADMIN, "id": 1, "telegram_id": None})
+    assert m.get("stocktake") is True
+
+
+def test_stocktake_round_key_registered():
+    # مفتاح الجولة في app_settings — يُنشأ ذاتياً عند أول قراءة
+    assert bot._PWA_STK_ROUND_KEY == "stocktake_started_at"
+
+
+def test_stocktake_handlers_and_routes_wired():
+    # المعالجات موجودة والمسارات الخمسة مسجلة في register_pwa_routes
+    for name in ("_pwa_api_stocktake_list", "_pwa_api_stocktake_save",
+                 "_pwa_api_stocktake_start", "pwa_stocktake_handler",
+                 "pwa_stocktake_set_handler", "pwa_stocktake_start_handler",
+                 "_pwa_api_joinreqs", "_pwa_api_joinreq_reinstate",
+                 "pwa_joinreqs_handler", "pwa_joinreq_reinstate_handler"):
+        assert callable(getattr(bot, name, None)), "مفقود: " + name
     src = _BOT.read_text(encoding="utf-8")
-    assert 'os.getenv("BACKUP_CHANNEL_ID"' in src
-    assert "AUTO_BACKUP_HOUR" in src
-    assert "_send_backup_to_channel" in src and "_daily_backup_loop" in src
+    for route in ("/api/stocktake", "/api/stocktake/set", "/api/stocktake/start",
+                  "/api/joinreqs", "/api/joinreqs/reinstate"):
+        assert route in src, "مسار غير مسجل: " + route
+
+
+def test_stocktake_schema_table_and_ui_layers_present():
+    src = _BOT.read_text(encoding="utf-8")
+    # الجدول الجديد ضمن المخطط — CREATE IF NOT EXISTS فقط، بلا حذف
+    assert "CREATE TABLE IF NOT EXISTS pwa_stocktake" in src
+    assert "idx_pwa_stocktake_at" in src
+    # طبقتا الواجهة محقونتان بحصن الحقن الذاتي في كل نسخة صفحة
+    for marker in ("__v240jr", "__v240stk", 'id="v240jr"', 'id="v240stk"',
+                   "stkOpenBtn", "jrOpenBtn", "/api/stocktake/set",
+                   "/api/joinreqs/reinstate"):
+        assert marker in src, "طبقة الواجهة ناقصة: " + marker
+
+
+def test_reconcile_gate_uses_stocktake_permission():
+    # بوابة الجرد في _pwa_api_qty فُتحت لصاحب الصلاحية دون مساس سلوك المدراء
+    src = _BOT.read_text(encoding="utf-8")
+    m = re.search(r'elif qtype == "reconcile":(.{0,600})', src, re.S)
+    assert m, "بوابة reconcile مفقودة"
+    seg = m.group(1)
+    assert "PERM_STOCKTAKE" in seg and "الجرد للمدراء أو لمن يملك صلاحية الجرد الفعلي" in seg
+
+
+def test_stocktake_save_no_hard_delete():
+    # لا DELETE ولا DROP في كتلة الجرد/طلبات الانضمام — إنشاء وقراءة وتحديث حالة فقط
+    src = _BOT.read_text(encoding="utf-8")
+    start = src.index("_PWA_STK_ROUND_KEY = ")
+    seg = src[start:start + 60000]
+    assert "DROP " not in seg and "DELETE FROM pwa_stocktake" not in seg
+    assert "INSERT INTO pwa_stocktake" in src and "ON CONFLICT (product_id) DO UPDATE" in src

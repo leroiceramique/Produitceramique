@@ -581,8 +581,8 @@ AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
 AI_API_BASE = os.getenv("AI_API_BASE", "https://api.z.ai/api/paas/v4").strip().rstrip("/")
 AI_MODEL = os.getenv("AI_MODEL", "glm-4.5-flash").strip()
 # ── v33: دخول بحساب Google (OAuth مجاني) ──
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip().strip('"').strip("'").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip().strip('"').strip("'").strip()
 GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "").strip()  # يُضبط يدوياً للاختبار المحلي؛ على Render يُشتق من RENDER_EXTERNAL_URL
 GOOGLE_TOKEN_URL = os.getenv("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token")  # قابل للتوجيه في الاختبار
 IMAP_HOST = os.getenv("IMAP_HOST", "")  # e.g. imap.gmail.com
@@ -639,6 +639,10 @@ def _init_low_stock_ids():
 #  DATABASE_URLS ما زالت مدعومة للتوافق لكن يُستخدم الرابط الأول فقط.
 #  عند فشل حقيقي: إشعار فوري للمالك + الطابور الأوفلاين يحمي العمليات،
 #  وعند الإقلاع على قاعدة فارغة: استعادة تلقائية من آخر نسخة متاحة.
+#  v252: عودة التبديل التلقائي بشكل اختياري — DATABASE_URL_BACKUP قاعدة
+#  احتياطية تنام مثل الأساسية (صفر نبضات عليها) ولا تُستخدم إلا عند فشل
+#  حقيقي، مع زرع مخطط واستعادة ذاتية وإشعارات، والعودة يدوية /dbswitch 0.
+#  بلا هذا المتغير: السلوك مطابق لـ v87 حرفياً (قاعدة واحدة).
 
 _pool = None
 _active_db_index = 0
@@ -666,7 +670,9 @@ def _mark_db_down():
 
 def _init_db_urls():
     """Parse DATABASE_URLS (comma-separated) or fall back to DATABASE_URL.
-    Sets _db_urls list and validates at least one URL exists."""
+    Sets _db_urls list and validates at least one URL exists.
+    v252: DATABASE_URL_BACKUP (إن وُجدت) تُلحَق بعد الأساسية (بحد أقصى عملياً اثنتان).
+    الاستدعاء المتكرر آمن: لا يعيد الفهرس النشط للبداية إن كان صالحاً."""
     global _db_urls, _active_db_index
     raw = os.getenv("DATABASE_URLS", "").strip()
     if raw:
@@ -676,10 +682,15 @@ def _init_db_urls():
         single = os.getenv("DATABASE_URL", "").strip()
         if single:
             _db_urls = [single]
+    # v252: قاعدة احتياطية اختيارية — تُستخدم تلقائياً فقط عند فشل الأساسية
+    _backup = os.getenv("DATABASE_URL_BACKUP", "").strip()
+    if _backup and _backup not in _db_urls:
+        _db_urls.append(_backup)
     if not _db_urls:
         raise RuntimeError("DATABASE_URL or DATABASE_URLS is not set.")
-    _active_db_index = 0
-    logging.info("[DB] Initialized with " + str(len(_db_urls)) + " database URL(s). Active: #1")
+    if _active_db_index >= len(_db_urls):
+        _active_db_index = 0
+    logging.info("[DB] Initialized with " + str(len(_db_urls)) + " database URL(s). Active: #" + str(_active_db_index + 1))
 
 
 def get_active_db_url():
@@ -840,6 +851,10 @@ def get_connection():
         return conn
     except Exception as e:
         _mark_db_down()
+        # v252: فشل الأساسية نهائياً → تحول تلقائي واحد لقاعدة الاحتياط إن وُجدت.
+        # بلا احتياطية أو نحن عليها أصلاً → نفس سلوك v87 (رفع الخطأ + طابور أوفلاين).
+        if _try_failover_to_backup(last_err, e):
+            return get_connection()
         raise RuntimeError(
             "No database connection available: " + str(last_err) + " / " + str(e)
         )
@@ -858,6 +873,160 @@ def release_connection(conn):
                 conn.close()
             except Exception:
                 pass
+
+
+# ─────────────────────────────────────────────
+#  v252 — FAILOVER: قاعدة احتياطية تلقائية (اختيارية)
+# ─────────────────────────────────────────────
+#  DATABASE_URL_BACKUP = رابط قاعدة ثانية (مشروع Neon ثانٍ مثلاً — حصة
+#  مستقلة 100 CU-h). القواعد:
+#  • الاحتياطية نائمة مثل الأساسية — صفر نبضات عليها (تحترم Scale-to-Zero).
+#  • التحويل التلقائي فقط عند فشل حقيقي للأساسية (لا تخمين ولا فحص استباقي).
+#  • عند التحويل: زرع المخطط (CREATE TABLE IF NOT EXISTS — آمن) + استعادة
+#    تلقائية من آخر نسخة إن كانت الاحتياطية فارغة + إشعار تلغرام للمالك.
+#  • لاصق: لا عودة تلقائية — العمليات المكتوبة على الاحتياطية غير موجودة
+#    في الأساسية، فالعودة يدوية فقط: استيراد النسخة في الأساسية ثم /dbswitch 0.
+#  • فحص عودة الأساسية: استعلام واحد كل DB_PRIMARY_PROBE_HOURS (افتراضي 6
+#    ساعات، ≈2-3 CU-h شهرياً) للإشعار فقط — لا تبديل تلقائي أبداً.
+#  بلا DATABASE_URL_BACKUP: السلوك مطابق لـ v87 حرفياً (قاعدة واحدة).
+_failover_lock = threading.Lock()
+_failover_notice_pending = False
+_failover_from_label = ""
+_failover_restore_note = ""
+_primary_back_notice_pending = False
+_last_primary_probe = 0.0
+_PRIMARY_PROBE_HOURS = 6
+try:
+    _PRIMARY_PROBE_HOURS = max(1, int(float(os.getenv("DB_PRIMARY_PROBE_HOURS", "6").strip() or 6)))
+except Exception:
+    pass
+_PRIMARY_PROBE_SEC = _PRIMARY_PROBE_HOURS * 3600
+
+
+def _mask_db_url(u):
+    """إخفاء كلمة مرور رابط القاعدة قبل عرضه في السجلات أو رسائل تلغرام."""
+    try:
+        return re.sub(r"://([^:@/]+):([^@]+)@", r"://\1:***@", str(u or ""))
+    except Exception:
+        return "<db-url>"
+
+
+def _check_url_alive(url):
+    """فحص حي لمرة واحدة لرابط قاعدة — اتصال + SELECT 1 بمهلة قصيرة."""
+    try:
+        _cn = psycopg2.connect(url, connect_timeout=10, keepalives=1,
+                               keepalives_idle=30, keepalives_interval=10,
+                               keepalives_count=3)
+        try:
+            _cu = _cn.cursor()
+            _cu.execute("SELECT 1")
+            _cu.close()
+            _cn.close()
+            return True
+        except Exception:
+            try:
+                _cn.close()
+            except Exception:
+                pass
+            return False
+    except Exception:
+        return False
+
+
+def _probe_primary_alive():
+    """فحص خفيف لعودة الأساسية — يُستدعى من حلقة keep-alive فقط ونحن على الاحتياطية."""
+    if not _db_urls:
+        return False
+    return _check_url_alive(_db_urls[0])
+
+
+def _try_failover_to_backup(primary_err=None, recreate_err=None):
+    """v252: التحويل التلقائي الواحد لقاعدة الاحتياط عند فشل الأساسية نهائياً.
+    يعود True فقط إذا نجح التبديل والفحص الحي للاحتياطية.
+    • يُستدعى من get_connection بعد فشل المحاولات الثلاث + إعادة بناء Pool.
+    • محمي بقفل — خيط واحد ينفذ التحويل والبقية تتعامل مع الـPool الجديد.
+    • بلا احتياطية (DATABASE_URL_BACKUP فارغ) أو نحن على الاحتياطية: False."""
+    global _active_db_index, _failover_notice_pending, _failover_from_label
+    global _failover_restore_note, _db_down_alert_pending
+    if _active_db_index != 0 or len(_db_urls) < 2:
+        return False
+    with _failover_lock:
+        if _active_db_index != 0:   # خيط آخر أنجز التحويل للتو
+            return True
+        backup_url = _db_urls[1]
+        logging.warning("[DB][v252] Primary DB down ("
+                        + str(primary_err)[:120] + ") — trying backup...")
+        try:
+            init_pool(url=backup_url)
+        except Exception as _fe:
+            logging.error("[DB][v252] backup pool failed: " + str(_fe)[:150])
+            return False
+        # فحص حي سريع للاحتياطية قبل الاعتماد عليها
+        try:
+            conn = _pool_getconn_wait()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    cur.execute("SET statement_timeout = 15000")
+                    cur.execute("SET lock_timeout = 8000")
+                    cur.execute("SET idle_in_transaction_session_timeout = 30000")
+                    cur.execute("SET TIME ZONE 'Africa/Algiers'")
+            except Exception:
+                try:
+                    _pool.putconn(conn, close=True)
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                raise
+            release_connection(conn)
+        except Exception as _be:
+            logging.error("[DB][v252] backup alive-check failed: " + str(_be)[:150])
+            return False
+        _active_db_index = 1
+        # زرع المخطط + البذور — init_db(conn=...) مصممة لهذا منذ v85
+        # (عبارة عبارة بعزل: العبارة السامة تُسجل وتُتخطى والبقية حية)
+        try:
+            _bc = _pool.getconn()
+            try:
+                init_db(conn=_bc)
+                try:
+                    _bc.commit()
+                except Exception:
+                    pass
+            finally:
+                _pool.putconn(_bc)
+        except Exception as _ibe:
+            logging.warning("[DB][v252] backup schema bootstrap warning: " + str(_ibe)[:150])
+        # استعادة تلقائية إن كانت الاحتياطية فارغة ونسخة متاحة (نفس منطق الإقلاع)
+        _restore_note = ""
+        try:
+            _bc = _pool.getconn()
+            _empty = False
+            try:
+                _cu = _bc.cursor()
+                _cu.execute("SELECT COUNT(*) FROM products")
+                _empty = (_cu.fetchone()[0] == 0)
+                _cu.close()
+                _bc.commit()
+            finally:
+                _pool.putconn(_bc)
+            if _empty:
+                _src = _restore_source_chain()   # v253: الذاكرة → القرص → السحابة
+                if _src and len(_src.get("products", [])) > 0:
+                    db_import_backup(_src)   # يعمل على الشغالة الآن = الاحتياطية
+                    _restore_note = ("\n♻️ الاحتياطية كانت فارغة — استُعيدت آخر نسخة: "
+                                     + str(len(_src.get("products", []))) + " سلعة ("
+                                     + str(_src.get("date", "?"))[:16] + ")")
+        except Exception as _re:
+            logging.warning("[DB][v252] backup auto-restore warning: " + str(_re)[:150])
+        _failover_from_label = _mask_db_url(_db_urls[0])
+        _failover_restore_note = _restore_note
+        _failover_notice_pending = True
+        _db_down_alert_pending = False   # القاعدة متاحة الآن عبر الاحتياطية — لا إنذار هبوط
+        logging.warning("[DB][v252] FAILOVER ACTIVE — now on backup DB" + _restore_note)
+        return True
 
 # ═══════════════════════════════════════════════════════════
 #  OFFLINE MODE + SYNC SYSTEM
@@ -2453,14 +2622,14 @@ def _db_v180_user_dep_tables():
         release_connection(conn)
 
 
-def _db_v57_restore_user_deps(cur, data):
+def _db_v57_restore_user_deps(cur, data, strict=True, deps_override=None):
     """v57: استعادة عامة لكل جداول FK→users الموجودة في النسخة
     (التشات، المصروفات، الصلاحيات، OTP، تذكر الدخول...). حذف users أعلاه
     مسحها بالـ CASCADE فتُعاد هنا بترتيب توبولوجي بينها (المجموعة قبل رسائلها)،
     مع تقاطع الأعمدة مع المخطط الفعلي (لا يُسقط جدول أحدث/أقدم) وsavepoint
-    لكل جدول (سطر شاذ يُتخطى ولا يُسقط الاستيراد) وتصفير تسلسلات id.
-    يعيد عدد الصفوف المستعادة إجمالاً."""
-    deps = data.get("user_deps")
+    لكل جدول (وفي الوضع الصارم strict=True يُرفع الخطأ للتراجع الذري الكامل)
+    وتصفير تسلسلات id. يعيد عدد الصفوف المستعادة إجمالاً."""
+    deps = deps_override if deps_override is not None else data.get("user_deps")
     if not isinstance(deps, dict):
         return 0
     deps = {k: v for k, v in deps.items() if isinstance(v, list) and v}
@@ -2468,12 +2637,14 @@ def _db_v57_restore_user_deps(cur, data):
         return 0
     # ترتيب توبولوجي من قيود المخطط: الطفل يُدرج بعد الأب الذي يشير إليه
     _order = sorted(deps.keys())
+    cur.execute("SAVEPOINT sv_dep_topo")
     try:
         cur.execute("SELECT conrelid::regclass::text, confrelid::regclass::text "
                     "FROM pg_constraint WHERE contype = 'f'")
         _norm = lambda x: str(x).replace('"', '').split('.')[-1]
         _pairs = [(_norm(a), _norm(b)) for a, b in cur.fetchall()
                   if _norm(a) in deps and _norm(b) in deps and _norm(a) != _norm(b)]
+        cur.execute("RELEASE SAVEPOINT sv_dep_topo")
         if _pairs:
             _indeg = {t: 0 for t in deps}
             _adj = {t: [] for t in deps}
@@ -2491,54 +2662,79 @@ def _db_v57_restore_user_deps(cur, data):
                         _q.append(_n)
             _order += [t for t in sorted(deps) if t not in _order]
     except Exception as _fk_err:
+        cur.execute("ROLLBACK TO SAVEPOINT sv_dep_topo")
         logging.warning("[BACKUP][v57] ترتيب توبولوجي فشل — أبجدي: " + str(_fk_err))
     total = 0
+    _failed = []
     for _t in _order:
         rows = deps.get(_t) or []
         _sv = "sv_dep_" + "".join(c if c.isalnum() else "_" for c in _t)[:40]
+        cur.execute("SAVEPOINT " + _sv + "_prep")
         try:
             cur.execute("SELECT column_name FROM information_schema.columns "
                         "WHERE table_schema='public' AND table_name=%s", (_t,))
             _cols = {r[0] for r in cur.fetchall()}
-            if not _cols:
+            cur.execute("RELEASE SAVEPOINT " + _sv + "_prep")
+        except Exception as _ce:
+            cur.execute("ROLLBACK TO SAVEPOINT " + _sv + "_prep")
+            logging.warning("[BACKUP][v57] جدول " + _t + ": فشل تجهيز — " + str(_ce))
+            if strict:
+                raise RuntimeError("فشل تجهيز جدول تابع " + _t + ": " + str(_ce)[:200])
+            continue
+        if not _cols:
+            if strict and rows:
+                _failed.append((_t, len(rows), "الجدول غير موجود في المخطط"))
+            continue
+        _bad_in_t = [i for i, r in enumerate(rows) if not isinstance(r, dict)]
+        if _bad_in_t:
+            if strict:
+                raise ValueError("صفوف غير صالحة (ليست dict) في جدول " + _t + ": " + str(len(_bad_in_t)))
+            rows = [r for r in rows if isinstance(r, dict)]
+            if not rows:
                 continue
-            _keys = [k for k in rows[0].keys() if k in _cols]
-            if not _keys:
-                continue
-            _colsql = ", ".join('"' + k + '"' for k in _keys)
-            _ph = ", ".join(["%s"] * len(_keys))
-            cur.execute("SAVEPOINT " + _sv)
-            try:
-                # v193: دمج إضافي — لا DELETE نهائياً: الكلمات والجلسات والتشات
-                # والمصروفات والصلاحيات القائمة لا تُمس، والناقص يُستكمل من النسخة
-                cur.executemany('INSERT INTO "' + _t + '" (' + _colsql + ') VALUES (' + _ph + ') '
-                                'ON CONFLICT DO NOTHING',
-                                [tuple(r.get(k) for k in _keys) for r in rows])
-                total += len(rows)
-            except Exception as _te:
-                cur.execute("ROLLBACK TO SAVEPOINT " + _sv)
-                logging.warning("[BACKUP][v57] جدول " + _t + ": تخطي " + str(len(rows)) + " صف — " + str(_te))
+        _keys = [k for k in rows[0].keys() if k in _cols]
+        if not _keys:
+            if strict and rows:
+                _failed.append((_t, len(rows), "لا توجد أعمدة مشتركة مع المخطط"))
+            continue
+        _colsql = ", ".join('"' + k.replace('"', '') + '"' for k in _keys)
+        _ph = ", ".join(["%s"] * len(_keys))
+        cur.execute("SAVEPOINT " + _sv)
+        try:
+            # v193: دمج إضافي — لا DELETE نهائياً: الكلمات والجلسات والتشات
+            # والمصروفات والصلاحيات القائمة لا تُمس، والناقص يُستكمل من النسخة
+            cur.executemany('INSERT INTO "' + _t + '" (' + _colsql + ') VALUES (' + _ph + ') '
+                            'ON CONFLICT DO NOTHING',
+                            [tuple(r.get(k) for k in _keys) for r in rows])
             cur.execute("RELEASE SAVEPOINT " + _sv)
-            # ── v57: تصفير التسلسل داخل savepoint خاص — أي خطأ هنا (عمود id
-            # غائب كما جرى مع notification_reads) كان يجهض المعاملة كلها
-            # بصمت ويُسقط كل الجداول التالية، لأن except: pass يبتلع الخطأ
-            # دون تراجع عن حالة الإجهاد في PostgreSQL.
+            total += len(rows)
+        except Exception as _te:
+            cur.execute("ROLLBACK TO SAVEPOINT " + _sv)
+            logging.warning("[BACKUP][v57] جدول " + _t + ": تخطي " + str(len(rows)) + " صف — " + str(_te))
+            if strict:
+                raise RuntimeError("فشل استعادة جدول تابع " + _t + " (" + str(len(rows)) + " صف): " + str(_te)[:200])
+            _failed.append((_t, len(rows), str(_te)[:120]))
+        # ── v57: تصفير التسلسل داخل savepoint خاص — أي خطأ هنا (عمود id
+        # غائب كما جرى مع notification_reads) كان يجهض المعاملة كلها
+        # بصمت ويُسقط كل الجداول التالية، لأن except: pass يبتلع الخطأ
+        # دون تراجع عن حالة الإجهاد في PostgreSQL.
+        try:
+            cur.execute("SAVEPOINT " + _sv + "_seq")
             try:
-                cur.execute("SAVEPOINT " + _sv + "_seq")
-                try:
-                    cur.execute("SELECT pg_get_serial_sequence(%s, 'id')", (_t,))
-                    _seq = cur.fetchone()[0]
-                    if _seq and "id" in _cols:
-                        cur.execute('SELECT COALESCE(MAX(id), 0) FROM "' + _t + '"')
-                        _mx = cur.fetchone()[0] or 0
-                        cur.execute("SELECT setval(%s, %s, %s)", (_seq, _mx if _mx > 0 else 1, _mx > 0))
-                except Exception:
-                    cur.execute("ROLLBACK TO SAVEPOINT " + _sv + "_seq")
+                cur.execute("SELECT pg_get_serial_sequence(%s, 'id')", (_t,))
+                _seq = cur.fetchone()[0]
+                if _seq and "id" in _cols:
+                    cur.execute('SELECT COALESCE(MAX(id), 0) FROM "' + _t + '"')
+                    _mx = cur.fetchone()[0] or 0
+                    cur.execute("SELECT setval(%s, %s, %s)", (_seq, _mx if _mx > 0 else 1, _mx > 0))
                 cur.execute("RELEASE SAVEPOINT " + _sv + "_seq")
             except Exception:
-                pass
-        except Exception as _ce:
-            logging.warning("[BACKUP][v57] جدول " + _t + ": فشل تجهيز — " + str(_ce))
+                cur.execute("ROLLBACK TO SAVEPOINT " + _sv + "_seq")
+        except Exception:
+            pass
+    if strict and _failed:
+        raise RuntimeError("تعذر استعادة جداول تابعة دون فقدان بيانات: " +
+                           ", ".join(f"{t} ({n}: {r})" for t, n, r in _failed))
     return total
 
 
@@ -2643,27 +2839,77 @@ def db_export_backup():
         release_connection(conn)
 
 
-def _v180_pwa_table_insert(cur, table, rows, restored_uids, null_link=False):
+def _v180_pwa_table_insert(cur, table, rows, restored_uids, null_link=False, remap_fn=None,
+                           strict=True, require_user=False):
     """v180: إدخال صفوف جداول المصادقة من النسخة مع حماية الروابط.
 
-    pwa_auth/pwa_sessions: user_id إلزامي (FK) — الصف الذي لا مستخدم له في
-    القاعدة المستعادة يُتخطى (وإلا رفض قيد FK يُسقط الاستيراد كله).
+    pwa_auth/pwa_sessions: user_id إلزامي (FK) — لا تُستورد جلسة أو صلاحية
+    دون وجود المستخدم المرتبط بها. في الوضع الصارم strict=True يُرفع خطأ
+    ليتراجع الاستيراد ذرياً بدل التجاهل الصامت.
     pwa_registrations: user_id يجوز أن يصير NULL (سلوك ON DELETE SET NULL نفسه).
-    أسماء الأعمدة تؤخذ من ملف النسخة نفسه فتطابق مخطط القاعدة دائماً.
+    أسماء الأعمدة تُقاطع مع مخطط القاعدة الفعلي.
+    ختم 115: remap_fn — مراجع الحسابات المدموجة تتبع الناجي تلقائياً.
     """
     _n = 0
-    for _r in rows or []:
-        _cols = list(_r.keys())
+    if not rows:
+        return 0
+    _live_cols = None
+    cur.execute("SAVEPOINT v180_cols_check")
+    try:
+        cur.execute("SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema='public' AND table_name=%s", (table,))
+        _live_cols = {r[0] for r in cur.fetchall()}
+        cur.execute("RELEASE SAVEPOINT v180_cols_check")
+    except Exception as _ce:
+        cur.execute("ROLLBACK TO SAVEPOINT v180_cols_check")
+        if strict:
+            raise RuntimeError("تعذر فحص أعمدة جدول " + table + ": " + str(_ce)[:160])
+        return 0
+    if not _live_cols:
+        if strict and rows:
+            raise RuntimeError("جدول المصادقة غير موجود في المخطط: " + table)
+        return 0
+    _sv = "v180_ins_" + "".join(c if c.isalnum() else "_" for c in table)[:32]
+    for _idx, _r in enumerate(rows or []):
+        if not isinstance(_r, dict):
+            if strict:
+                raise ValueError(f"صف غير صالح في جدول {table} (الموضع {_idx}): ليس dict")
+            continue
+        _cols = [c for c in _r.keys() if c in _live_cols]
+        if not _cols:
+            if strict:
+                raise ValueError(f"صف بلا أعمدة متطابقة في جدول {table} (الموضع {_idx})")
+            continue
         _vals = [_r.get(_c) for _c in _cols]
-        if "user_id" in _cols and _r.get("user_id") not in restored_uids:
-            if not null_link:
-                continue
-            _vals[_cols.index("user_id")] = None
-        cur.execute(
-            "INSERT INTO " + table + " (" + ", ".join(_cols) + ") "
-            "VALUES (" + ", ".join(["%s"] * len(_cols)) + ") ON CONFLICT DO NOTHING",
-            _vals)
-        _n += 1
+        if require_user and ("user_id" not in _cols or _r.get("user_id") is None):
+            raise ValueError(f"رفض استيراد صف في {table} (الموضع {_idx}) بدون user_id مرتبط بمستخدم موجود")
+        if "user_id" in _cols:
+            _rid = _r.get("user_id")
+            if remap_fn is not None and _rid is not None:
+                _rid = remap_fn(_rid)
+                _vals[_cols.index("user_id")] = _rid
+            if _rid not in restored_uids:
+                if require_user:
+                    raise ValueError(f"رفض استيراد صف في {table} (الموضع {_idx}): المستخدم #{_rid} غير موجود في users")
+                if not null_link:
+                    if strict:
+                        raise ValueError(f"رفض استيراد صف في {table} (الموضع {_idx}): المستخدم #{_rid} غير موجود في users")
+                    continue
+                _vals[_cols.index("user_id")] = None
+        _colsql = ", ".join('"' + c.replace('"', '') + '"' for c in _cols)
+        cur.execute("SAVEPOINT " + _sv)
+        try:
+            cur.execute(
+                "INSERT INTO " + table + " (" + _colsql + ") "
+                "VALUES (" + ", ".join(["%s"] * len(_cols)) + ") ON CONFLICT DO NOTHING",
+                _vals)
+            cur.execute("RELEASE SAVEPOINT " + _sv)
+            _n += 1
+        except Exception as _ins_err:
+            cur.execute("ROLLBACK TO SAVEPOINT " + _sv)
+            logging.warning("[IMPORT][v180] تخطي صف في " + table + ": " + str(_ins_err)[:120])
+            if strict:
+                raise RuntimeError(f"فشل إدراج صف في {table} (الموضع {_idx}): " + str(_ins_err)[:200])
     return _n
 
 
@@ -2697,7 +2943,7 @@ def _inventory_category_summary(rows):
                      for k in ("motif", "12060", "plante", "parquet", "pierre", "other"))
 
 
-def db_import_backup(data):
+def db_import_backup(data, strict=True):
     """Restore data from a backup dict. Returns summary string.
 
     Uses executemany for bulk inserts — much faster than row-by-row.
@@ -2720,7 +2966,38 @@ def db_import_backup(data):
          كمية صفر بدل فشل FK.
       4) تفريغ أسماء المستخدمين المكررة قبل الفهرس الفريد الجزئي.
     الاستيراد يبقى ذريًا: أي فشل غير متوقع = rollback كامل بلا ضرر.
+    strict=True (افتراضي): أي صف تالف أو فشل إدراج يرفع خطأ ويتراجع ذرياً.
     """
+    if not isinstance(data, dict):
+        raise ValueError("ملف النسخة الاحتياطية ليس قاموس JSON صالحاً.")
+    if strict:
+        _req_id_tables = ("users", "products", "transactions", "invoices",
+                          "invoice_items", "extraction_requests",
+                          "incoming_orders", "pending_deliveries")
+        for _tn in _req_id_tables:
+            _tv = data.get(_tn)
+            if _tv is None:
+                continue
+            if not isinstance(_tv, list):
+                raise ValueError(f"حقل {_tn} في النسخة الاحتياطية ليس قائمة صالحة.")
+            for _i, _row in enumerate(_tv):
+                if not isinstance(_row, dict):
+                    raise ValueError(f"صف غير صالح في جدول {_tn} (الموضع {_i}): ليس كائناً.")
+                if _row.get("id") is None:
+                    raise ValueError(f"صف بدون معرّف id في جدول {_tn} (الموضع {_i}).")
+                if _tn == "invoice_items" and _row.get("invoice_id") is None:
+                    raise ValueError(f"عنصر فاتورة بدون invoice_id (الموضع {_i}).")
+        for _atn in ("pwa_auth", "pwa_sessions", "pwa_registrations"):
+            _atv = data.get(_atn)
+            if _atv is None:
+                continue
+            if not isinstance(_atv, list):
+                raise ValueError(f"حقل {_atn} في النسخة الاحتياطية ليس قائمة صالحة.")
+            for _i, _row in enumerate(_atv):
+                if not isinstance(_row, dict):
+                    raise ValueError(f"صف غير صالح في جدول {_atn} (الموضع {_i}): ليس كائناً.")
+                if _atn in ("pwa_auth", "pwa_sessions") and _row.get("user_id") is None:
+                    raise ValueError(f"صف في جدول {_atn} بدون user_id (الموضع {_i}) — لا تُستورد جلسة أو كلمة دخول بلا مستخدم.")
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -2737,6 +3014,27 @@ def db_import_backup(data):
                     except Exception:
                         _saved_pwa[_t] = []
                 _cur2.close()
+            # ── ختم 115: عدّ «الموجود مسبقاً» قبل الاستبدال — للتقرير ──
+            _pre_counts = {}
+            for _t in ("products", "transactions", "invoices", "invoice_items",
+                       "extraction_requests", "incoming_orders", "pending_deliveries"):
+                try:
+                    cur.execute("SAVEPOINT pre115_" + _t)
+                    cur.execute("SELECT COUNT(*) FROM " + _t)
+                    _pre_counts[_t] = cur.fetchone()[0]
+                    cur.execute("RELEASE SAVEPOINT pre115_" + _t)
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT pre115_" + _t)
+                    _pre_counts[_t] = "?"
+            try:
+                cur.execute("SAVEPOINT pre115_users")
+                cur.execute("SELECT COUNT(*) FROM users")
+                _pre_counts["users"] = cur.fetchone()[0]
+                cur.execute("RELEASE SAVEPOINT pre115_users")
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT pre115_users")
+                _pre_counts["users"] = "?"
+
             # ── DELETE in reverse dependency order ──
             cur.execute("DELETE FROM invoice_items")
             cur.execute("DELETE FROM invoices")
@@ -2759,21 +3057,64 @@ def db_import_backup(data):
             # Deduplicate by telegram_id BEFORE inserting: a duplicated/corrupted backup
             # must never create two accounts for the same person.
             users = data.get("users", [])
-            _remap = {}           # v87.1: معرف مكرر (خاسر) → معرف الناجي
+            if not isinstance(users, list):
+                users = []
+            # ختم 113-إصلاح: صفوف تالفة أو بلا معرّف تُتخطى بأمان بدل KeyError
+            # يُسقط الاستيراد كله (ملفات ناقصة أو محرّرة يدوياً).
+            users = [u for u in users
+                     if isinstance(u, dict) and u.get("id") is not None]
+            _remap = {}           # v87.1: معرف مكرر داخل النسخة → الناجي داخل النسخة
+            _remap_to_live = {}   # تدقيق نهائي: معرف النسخة → معرّف حي نهائي (لا يُعبر بعده أبداً)
+            _remap_id_alloc = {}  # تدقيق نهائي: معرف النسخة المتعارض مع id حي → معرّف جديد مخصص
             _canonical_ids = set()
             _used_usernames = set()
+            # ختم 115: عدّادات تقرير الاستيراد — مهما كان شكل النسخة
+            _n_usr_new = 0
+            _n_mg_tg = 0
+            _n_mg_em = 0
+            _n_mg_id = 0
+            _mg_pairs_em = []
+            _prod_dups = 0
             if users:
+                # ختم 113-إصلاح: فك التكرار بعقلية «نفس تليجرام = نفس الشخص» فقط.
+                # القديم كان يطوي كل صفوف telegram_id=NULL (حسابات جوجل/باسورد
+                # بلا تليجرام) في صف واحد لأنها كلها مفتاح dict واحد (None) —
+                # فيفقد حسابات حقيقية كاملة ويوحّد أشخاصاً مختلفين وترفض
+                # transactions_user_id_fkey مراجع المعرفات المطوية. الآن كل صف
+                # بلا تليجرام كائن قائم بذاته، ونفس حساب جوجل المكرر يُوحَّد
+                # بالبريد (نفس البريد = نفس حساب جوجل = نفس الشخص).
                 _seen = {}
+                _seen_email = {}
                 for u in users:
-                    _seen[u["telegram_id"]] = u  # last occurrence wins (freshest state)
+                    _tg = u.get("telegram_id")
+                    if _tg is not None:
+                        _seen[_tg] = u  # last occurrence wins (freshest state)
+                    else:
+                        _em = u.get("email")
+                        _em_k = str(_em).strip().lower() if _em else ""
+                        if _em_k:
+                            _prev = _seen_email.get(_em_k)
+                            if _prev is not None:
+                                _seen.pop(("none", str(_prev.get("id"))), None)
+                            _seen_email[_em_k] = u
+                        _seen[("none", str(u.get("id")))] = u
                 users = list(_seen.values())
                 _canonical_ids = {u["id"] for u in users}
                 # v87.1: كل معرف ضاع بفك التكرار يُربط بحساب نفس الشخص الناجي
-                for u in data.get("users", []):
-                    if u["id"] not in _canonical_ids and u["id"] not in _remap:
-                        _surv = _seen.get(u["telegram_id"])
-                        if _surv is not None:
-                            _remap[u["id"]] = _surv["id"]
+                # (نفس تليجرام، أو نفس بريد جوجل لصفوف بلا تليجرام — ختم 113)
+                for u in data.get("users", []) or []:
+                    if not isinstance(u, dict):
+                        continue
+                    _uid = u.get("id")
+                    if _uid is None or _uid in _canonical_ids or _uid in _remap:
+                        continue
+                    _tg = u.get("telegram_id")
+                    _surv = _seen.get(_tg) if _tg is not None else None
+                    if _surv is None and _tg is None:
+                        _em = u.get("email")
+                        _surv = _seen_email.get(str(_em).strip().lower()) if _em else None
+                    if _surv is not None and _surv.get("id") is not None:
+                        _remap[_uid] = _surv["id"]
                 # v193: دمج إضافي واعٍ بالمخطط — الأعمدة من القاعدة نفسها
                 # (البريد والحظر والتحقق والثيم كانت تسقط في كل استيراد
                 # فينقطع الدخول بجوجل ويصير الجميع بلا بريد):
@@ -2788,24 +3129,189 @@ def db_import_backup(data):
                           "created_at", "can_extract", "first_name"] \
                          + [c for c in ("email", "banned", "identity_verified",
                                         "theme", "theme_mode") if c in _live_ucols]
-                cur.execute("SELECT telegram_id FROM users")
-                _live_tg = {r[0] for r in cur.fetchall()}
+                cur.execute("SELECT telegram_id, id FROM users")
+                _live_tg_rows = cur.fetchall()
+                _live_tg = {r[0] for r in _live_tg_rows}
+                # ختم 112-إصلاح2: خريطة الحيّين telegram_id → المعرف الفعلي —
+                # لحالة «التوأم الحي»: نفس الشخص حي بمعرّف مختلف عن نسخته
+                # (مثلاً ‎#68 في النسخة و‎#12 في القاعدة) فتُعاد مراجع
+                # العمليات والفواتير للمعرّف القديم إلى الحساب الحي بدل رفض
+                # transactions_user_id_fkey وإسقاط الاستيراد كله.
+                _live_id_by_tg = {r[0]: r[1] for r in _live_tg_rows
+                                  if r[0] is not None}
                 cur.execute("SELECT lower(username) FROM users WHERE username IS NOT NULL")
                 _live_names = {r[0] for r in cur.fetchall()}
+                # ══ ختم 115: دمج واعٍ بالهوية — البريد والمعرف والتلغرام كلها مطابقات ══
+                # تطوير ختم 112-إصلاح: بريد النسخة الذي يحمله مستخدم حي لم يعد
+                # «تعارضاً يُفرَّغ» — نفس البريد = نفس الشخص (طلب المالك: اسمح
+                # بدمج حساب المالك والمستخدمين أثناء الاستيراد) فيُدمَج الحسابان:
+                # بيانات النسخة تُستكمل في الحساب الحي، ومراجع معرف النسخة تُربط
+                # بالحساب الحي، وكلمة الدخول والجلسات تتبعان الدمج تلقائياً أدناه.
+                # وبريد محجوز داخل هذه الدفعة نفسها يبقى يُفرَّغ كما في ختم 112
+                # لحماية فهرس users_email_uniq (بلاغ: Key (email)=(...) already exists).
+                _live_id_by_email = {}
+                if "email" in _live_ucols:
+                    cur.execute("SELECT lower(email), id FROM users WHERE email IS NOT NULL")
+                    _live_id_by_email = {r[0]: r[1] for r in cur.fetchall()}
+                _live_emails = set(_live_id_by_email.keys())
+                cur.execute("SELECT id, role FROM users")
+                _live_ids = set()
+                _live_role = {}
+                for _r in cur.fetchall():
+                    _live_ids.add(_r[0])
+                    _live_role[_r[0]] = _r[1]
+                _used_emails = set()      # بريدات هذه الدفعة (تعويض COALESCE أو إدراج)
+                _dropped_emails = 0       # عدّاد المحميَّات لسجل الإقلاع
                 rows = []
                 for u in users:
-                    if u.get("telegram_id") in _live_tg:
+                    if (u.get("telegram_id") is not None
+                            and u.get("telegram_id") in _live_tg):
+                        # ختم 112-إصلاح2: التوأم الحي — الصف في النسخة يحمل
+                        # telegram_id موجود حياً بمعرّف آخر؛ مراجع معرّفه القديم
+                        # (transactions/invoices/...) تُوجَّه للحساب الحي — وإلا
+                        # رفض FK «Key (user_id)=(x) is not present in users».
+                        _live_id = _live_id_by_tg.get(u.get("telegram_id"))
+                        if (_live_id is not None and u["id"] != _live_id
+                                and u["id"] not in _remap_to_live):
+                            _remap_to_live[u["id"]] = _live_id
                         # v193: موجود حياً — استكمال الناقص فقط، لا مساس بالقائم
+                        # (telegram_id = None يذهب لمسار الإدراج: لا يوثق أنه
+                        # نفس صف حي، والمطابقة بـ = NULL لا تصيب شيئاً أصلاً).
                         _sets, _vals = [], []
                         for _c in ("email", "first_name", "can_extract"):
                             if _c in _live_ucols and u.get(_c) is not None:
+                                if _c == "email":
+                                    # ختم 112-إصلاح: لا يُملأ بريد محجوز لحساب حي
+                                    # آخر أو مصادَر له في هذه الدفعة — وإلا رفض
+                                    # users_email_uniq يُسقط الاستيراد كله.
+                                    _v_l = str(u.get("email")).strip().lower()
+                                    if _v_l in _live_emails or _v_l in _used_emails:
+                                        _dropped_emails += 1
+                                        continue
+                                    _used_emails.add(_v_l)
                                 _sets.append(_c + " = COALESCE(" + _c + ", %s)")
                                 _vals.append(u.get(_c))
                         if _sets:
                             cur.execute(
                                 "UPDATE users SET " + ", ".join(_sets)
                                 + " WHERE telegram_id = %s", _vals + [u["telegram_id"]])
+                        # ختم 115: اسم الدخول القديم يعود إن كان الحي بلا اسم —
+                        # ولا يُمس اسم حساب حي موجود إطلاقاً
+                        _un115 = _normalize_username(u.get("username"))
+                        if (_un115 and "username" in _live_ucols
+                                and _un115.lower() not in _live_names
+                                and _un115.lower() not in _used_usernames):
+                            cur.execute("UPDATE users SET username = COALESCE(username, %s) "
+                                        "WHERE id = %s AND username IS NULL",
+                                        (_un115, _live_id))
+                            _used_usernames.add(_un115.lower())
+                        # ختم 115: حساب المالك المزروع على قاعدة جديدة (اسم الدخول
+                        # الثابت _OWNER_LOGIN والاسم الافتراضي «المالك» وكلمة المرور
+                        # الثابتة) يستكمل هويته الحقيقية من النسخة — دمج حساب المالك
+                        # كما طلبه صاحب البوت صراحةً. أي حساب حي آخر لا يُمس إلا بـ COALESCE.
+                        cur.execute("SAVEPOINT owner_un_115")
+                        try:
+                            cur.execute("SELECT username FROM users WHERE id = %s", (_live_id,))
+                            _lv_un = cur.fetchone()
+                            cur.execute("RELEASE SAVEPOINT owner_un_115")
+                        except Exception:
+                            cur.execute("ROLLBACK TO SAVEPOINT owner_un_115")
+                            _lv_un = None
+                        if _lv_un and str(_lv_un[0] or "").strip().lower() \
+                                == str(_OWNER_LOGIN).strip().lower():
+                            for _c in ("first_name", "can_extract", "role"):
+                                if _c in _live_ucols and u.get(_c) is not None:
+                                    cur.execute("UPDATE users SET " + _c
+                                                + " = %s WHERE id = %s",
+                                                (u.get(_c), _live_id))
+                        _n_mg_tg += 1
                         continue
+                    # ── ختم 115: نفس البريد = نفس الشخص — دمج وإن اختلف التلغرام ──
+                    _em_l = str(u.get("email")).strip().lower() if u.get("email") else ""
+                    if _em_l and _em_l in _live_id_by_email:
+                        _live_eid = _live_id_by_email[_em_l]
+                        if (u.get("id") is not None and u.get("id") != _live_eid
+                                and u.get("id") not in _remap_to_live):
+                            _remap_to_live[u["id"]] = _live_eid
+                        _sets, _vals = [], []
+                        _un115 = _normalize_username(u.get("username"))
+                        if (_un115 and "username" in _live_ucols
+                                and _un115.lower() not in _live_names
+                                and _un115.lower() not in _used_usernames):
+                            _sets.append("username = COALESCE(username, %s)")
+                            _vals.append(_un115)
+                            _used_usernames.add(_un115.lower())
+                        for _c in ("first_name", "can_extract"):
+                            if _c in _live_ucols and u.get(_c) is not None:
+                                _sets.append(_c + " = COALESCE(" + _c + ", %s)")
+                                _vals.append(u.get(_c))
+                        # الدور يُستعاد من النسخة فقط إن كان الحي على الفئة الافتراضية —
+                        # لا تنخفض صلاحية حساب حي أبداً بصف نسخة
+                        if (str(_live_role.get(_live_eid)) == "customer"
+                                and u.get("role") and "role" in _live_ucols):
+                            _sets.append("role = %s")
+                            _vals.append(u.get("role"))
+                        if _sets:
+                            cur.execute("UPDATE users SET " + ", ".join(_sets)
+                                        + " WHERE id = %s", _vals + [_live_eid])
+                        _n_mg_em += 1
+                        _mg_pairs_em.append((u.get("id"), _live_eid))
+                        _used_emails.add(_em_l)
+                        continue
+                    # ── ختم 115 + تدقيق نهائي: تعارض المعرف الحي ──
+                    # إذا كان id موجوداً حياً: نتحقق إن كان نفس الشخص فعلاً
+                    # (نفس username غير فارغ مع telegram_id=None لكليهما، أو نفس
+                    # telegram_id/email — وكلاهما يُطابق أعلاه أصلاً). إن كان
+                    # شخصاً مختلفاً (مثلاً المالك المزروع id=1 مع مستخدم النسخة id=1)
+                    # لا ندمجهما ولا نفقد الحساب، بل نُخصّص له معرّفاً جديداً من
+                    # التسلسل ونربط كل مراجع معرّفه القديم به عبر _remap!
+                    _target_id = u["id"]
+                    if _target_id is not None and _target_id in _live_ids:
+                        _same_person = False
+                        _lv_info = _live_by_id.get(_target_id) if "_live_by_id" in locals() else None
+                        if _lv_info is None:
+                            cur.execute("SELECT telegram_id, lower(email), lower(username) FROM users WHERE id = %s", (_target_id,))
+                            _lv_info = cur.fetchone()
+                        _b_tg = u.get("telegram_id")
+                        _b_em = str(u.get("email")).strip().lower() if u.get("email") else ""
+                        _b_un = (_normalize_username(u.get("username")) or "").lower()
+                        if _lv_info is not None:
+                            _l_tg, _l_em, _l_un = _lv_info[0], (_lv_info[1] or ""), (_lv_info[2] or "")
+                            if _b_tg is None and _l_tg is None and not _b_em and not _l_em and _b_un and _b_un == _l_un:
+                                _same_person = True
+                            elif _b_tg is None and _l_tg is None and not _b_em and not _l_em and not _b_un and not _l_un:
+                                _same_person = True
+                        if _same_person:
+                            _sets, _vals = [], []
+                            for _c in ("email", "first_name", "can_extract"):
+                                if _c in _live_ucols and u.get(_c) is not None:
+                                    if _c == "email":
+                                        _v_l = str(u.get("email")).strip().lower()
+                                        if _v_l in _live_emails or _v_l in _used_emails:
+                                            _dropped_emails += 1
+                                            continue
+                                        _used_emails.add(_v_l)
+                                    _sets.append(_c + " = COALESCE(" + _c + ", %s)")
+                                    _vals.append(u.get(_c))
+                            if _sets:
+                                cur.execute("UPDATE users SET " + ", ".join(_sets)
+                                            + " WHERE id = %s", _vals + [_target_id])
+                            _n_mg_id += 1
+                            continue
+                        # شخص مختلف يحمل نفس المعرّف — خصّص معرّفاً جديداً ولا تفقد الحساب
+                        cur.execute("SELECT GREATEST((SELECT COALESCE(MAX(id), 1) FROM users), %s)",
+                                    (max((x["id"] for x in users if isinstance(x.get("id"), int)), default=1),))
+                        _base_max = cur.fetchone()[0] or 1
+                        cur.execute("SELECT setval('users_id_seq', GREATEST(COALESCE((SELECT last_value FROM users_id_seq), 1), %s))",
+                                    (_base_max,))
+                        cur.execute("SELECT nextval('users_id_seq')")
+                        _new_uid = cur.fetchone()[0]
+                        while _new_uid in _live_ids or _new_uid in _canonical_ids:
+                            cur.execute("SELECT nextval('users_id_seq')")
+                            _new_uid = cur.fetchone()[0]
+                        _remap_id_alloc[_target_id] = _new_uid
+                        _target_id = _new_uid
+                        _canonical_ids.add(_new_uid)
                     _un = _normalize_username(u.get("username"))
                     if _un:
                         if _un.lower() in _used_usernames:
@@ -2816,7 +3322,22 @@ def db_import_backup(data):
                             _used_usernames.add(_un.lower())
                     _uvals = []
                     for _c in _ucols:
-                        _v = u.get(_c)
+                        if _c == "id":
+                            _v = _target_id
+                        elif _c == "username":
+                            _v = _un
+                        else:
+                            _v = u.get(_c)
+                        if _c == "email" and _v is not None:
+                            # ختم 112-إصلاح: بريد محجوز لمستخدم حي أو مكرر داخل
+                            # النسخة → الصف يُدرَج بلا بريد ولا يُسقط الاستيراد
+                            # (ON CONFLICT (id) لا يغطي users_email_uniq).
+                            _v_l = str(_v).strip().lower()
+                            if _v_l in _live_emails or _v_l in _used_emails:
+                                _v = None
+                                _dropped_emails += 1
+                            else:
+                                _used_emails.add(_v_l)
                         if _v is None:
                             _v = {"role": "customer", "active": True,
                                   "can_extract": False, "banned": False,
@@ -2828,18 +3349,76 @@ def db_import_backup(data):
                         "INSERT INTO users (" + ", ".join(_ucols) + ") "
                         "VALUES (" + ", ".join(["%s"] * len(_ucols)) + ") "
                         "ON CONFLICT (id) DO NOTHING", rows)
-                max_uid = max(u["id"] for u in users)
-                cur.execute("SELECT setval('users_id_seq', %s)", (max_uid,))
+                    _n_usr_new = len(rows)
+                _canonical_ids |= _live_ids
+                # ختم 115: التسلسل لا يُخفَض أبداً — أعلى معرف حي أو مستورد
+                cur.execute("SELECT setval('users_id_seq', GREATEST("
+                            "(SELECT COALESCE(MAX(id), 1) FROM users), %s))",
+                            (max(u["id"] for u in users),))
+                if _dropped_emails:
+                    logging.info("[IMPORT][ختم 115] تجاوز " + str(_dropped_emails)
+                                 + " بريداً محجوزاً داخل دفعة النسخة نفسها — "
+                                 "الصفوف أُدرجت بلا بريد بدل فشل الاستيراد")
+                if _n_mg_em or _n_mg_id:
+                    logging.info("[IMPORT][ختم 115] دُمِج " + str(_n_mg_em)
+                                 + " حساباً بالبريد و" + str(_n_mg_id)
+                                 + " بالمعرف في حسابات حية — دون حذف أي حساب ودون فقدان بيانات")
 
             # ── Import products ──
             products = data.get("products", [])
+            if not isinstance(products, list):
+                products = []
+            products = [p for p in products
+                        if isinstance(p, dict) and p.get("id") is not None]
+            # ختم 115: فهرس lower(name) الفريد على السلع — النسخة القديمة المصدَّرة
+            # من قاعدة بلا هذا الفهرس قد تحمل اسمين متطابقين (أو متطابقين بعد
+            # التوحيد)، وكانت تُسقط الاستيراد كله برفض idx_products_name_uniq.
+            # لكل اسم يُبقى الصف الأنسب (الحي أولاً ثم الأعلى كمية) وتُخطَّى
+            # البقية داخل تقرير الاستيراد — لا فشل ولا فقدان اسم.
+            if products:
+                _seen_pid = set()
+                _by_name = {}
+                _kept = []
+                for _p in products:
+                    _pid = _p.get("id")
+                    if _pid in _seen_pid:
+                        _prod_dups += 1
+                        continue
+                    _seen_pid.add(_pid)
+                    _nm = str(_p.get("name") or "").strip().lower()
+                    if not _nm:
+                        _kept.append(_p)
+                        continue
+                    _cur = _by_name.get(_nm)
+                    if _cur is None:
+                        _by_name[_nm] = _p
+                        _kept.append(_p)
+                    else:
+                        _cur_arch = bool(_cur.get("archived", False))
+                        _p_arch = bool(_p.get("archived", False))
+                        _better = (_cur_arch and not _p_arch) or (
+                            _cur_arch == _p_arch
+                            and (_p.get("quantity") or 0) > (_cur.get("quantity") or 0))
+                        if _better:
+                            _kept[_kept.index(_cur)] = _p
+                            _by_name[_nm] = _p
+                        _prod_dups += 1
+                if _prod_dups:
+                    logging.warning("[IMPORT][ختم 115] فُكّ تكرار " + str(_prod_dups)
+                                    + " صف سلع داخل النسخة (معرف مكرر أو اسم مكرر) "
+                                    "— أُبقي الأنسب لكل اسم بدل رفض idx_products_name_uniq")
+                products = _kept
             if products:
                 # v81: حفظ حالة archived في الاستيراد — قديماً كانت المحذوفات
                 # تعود حية بعد أي استعادة/تبديل قاعدة (ظهور/اختفاء مخالف للواقع)
                 rows = [
-                    (p["id"], p["name"], p["quantity"], p.get("location", ""),
-                     p.get("minimum_stock", 5), p.get("created_at"),
-                     p.get("selling_price", 0), bool(p.get("archived", False)))
+                    (p["id"], str(p.get("name") or ("سلعة #" + str(p["id"]))),
+                     0 if p.get("quantity") is None else p.get("quantity"),
+                     p.get("location") or "",
+                     5 if p.get("minimum_stock") is None else p.get("minimum_stock"),
+                     p.get("created_at"),
+                     0 if p.get("selling_price") is None else p.get("selling_price"),
+                     bool(p.get("archived", False)))
                     for p in products
                 ]
                 cur.executemany("""
@@ -2855,22 +3434,47 @@ def db_import_backup(data):
             # (لا حساب لها في النسخة نهائياً) ومراجع المنتجات الميتة —
             # تُنشأ لها سجلات اصطناعية أدناه بدل أن يفشل الاستيراد كله.
             transactions = data.get("transactions", [])
-            invoices = data.get("invoices", [])
-            invoice_items = data.get("invoice_items", [])
-            ext_reqs = data.get("extraction_requests", [])
-            inc_orders = data.get("incoming_orders", [])
-            pend_delivs = data.get("pending_deliveries", [])
+            if not isinstance(transactions, list):
+                transactions = []
+            # ختم 115: فك تكرار op_key داخل النسخة نفسها — الفهرس الفريد الجزئي
+            # كان يرفض الاستيراد كله لو حصل تكرار (نسخ مدموجة من قاعدتين)،
+            # وصف بلا معرف يُتخطى بأمان كما في ختم 113.
+            _tx115 = []
+            _seen_op = set()
+            for _t in transactions:
+                if not isinstance(_t, dict) or _t.get("id") is None:
+                    continue
+                _ok = _t.get("op_key")
+                if _ok:
+                    _ok = str(_ok)
+                    if _ok in _seen_op:
+                        continue
+                    _seen_op.add(_ok)
+                _tx115.append(_t)
+            transactions = _tx115
+            invoices = [x for x in (data.get("invoices") if isinstance(data.get("invoices"), list) else []) if isinstance(x, dict) and x.get("id") is not None]
+            invoice_items = [x for x in (data.get("invoice_items") if isinstance(data.get("invoice_items"), list) else []) if isinstance(x, dict) and x.get("id") is not None]
+            ext_reqs = [x for x in (data.get("extraction_requests") if isinstance(data.get("extraction_requests"), list) else []) if isinstance(x, dict) and x.get("id") is not None]
+            inc_orders = [x for x in (data.get("incoming_orders") if isinstance(data.get("incoming_orders"), list) else []) if isinstance(x, dict) and x.get("id") is not None]
+            pend_delivs = [x for x in (data.get("pending_deliveries") if isinstance(data.get("pending_deliveries"), list) else []) if isinstance(x, dict) and x.get("id") is not None]
 
             _orphan_uids = set()
             _orphan_pids = set()
 
             def _ref_uid(v):
-                """معرف مستخدم: مكرر → الناجي؛ يتيم → يُحصر للstub؛ سليم → كما هو."""
+                """معرف مستخدم: فك تكرار داخل النسخة ← مطابقة حي نهائية (_remap_to_live)
+                ← تخصيص معرّف جديد عند تعارض id (_remap_id_alloc) — بلا عبور خاطئ
+                من معرّف حي إلى مستخدم آخر."""
                 if v is None:
                     return None
-                _m = _remap.get(v)
-                if _m is not None:
-                    return _m
+                _seen_r = set()
+                while v in _remap and v not in _seen_r:
+                    _seen_r.add(v)
+                    v = _remap[v]
+                if v in _remap_to_live:
+                    v = _remap_to_live[v]
+                elif v in _remap_id_alloc:
+                    v = _remap_id_alloc[v]
                 if v not in _canonical_ids:
                     _orphan_uids.add(v)
                 return v
@@ -2884,34 +3488,42 @@ def db_import_backup(data):
                 return v
 
             tx_rows = [
-                (t["id"], _ref_pid(t["product_id"]), t["type"], t["quantity"],
+                (t["id"], _ref_pid(t.get("product_id")), t.get("type") or "",
+                 0 if t.get("quantity") is None else t.get("quantity"),
                  _ref_uid(t.get("user_id")), t.get("date"), t.get("reason"))
                 for t in transactions
             ]
             inv_rows = [
-                (inv["id"], inv["customer_name"], _ref_uid(inv.get("worker_id")), _ref_uid(inv.get("admin_id")),
-                 inv.get("total_amount", 0), inv.get("status", "approved"),
+                (inv["id"], inv.get("customer_name") or "", _ref_uid(inv.get("worker_id")), _ref_uid(inv.get("admin_id")),
+                 0 if inv.get("total_amount") is None else inv.get("total_amount"), inv.get("status") or "approved",
                  inv.get("created_at"), inv.get("approved_at"))
                 for inv in invoices
             ]
             ii_rows = [
-                (ii["id"], ii["invoice_id"], _ref_pid(ii.get("product_id")), ii["product_name"],
-                 ii["quantity"], ii.get("unit_price", 0), ii.get("subtotal", 0))
+                (ii["id"], ii.get("invoice_id"), _ref_pid(ii.get("product_id")), ii.get("product_name") or "",
+                 0 if ii.get("quantity") is None else ii.get("quantity"),
+                 0 if ii.get("unit_price") is None else ii.get("unit_price"),
+                 0 if ii.get("subtotal") is None else ii.get("subtotal"))
                 for ii in invoice_items
+                if ii.get("invoice_id") is not None
             ]
             er_rows = [
-                (er["id"], _ref_pid(er["product_id"]), er["quantity"], _ref_uid(er.get("requester_id")),
-                 er.get("status", "pending"), er.get("created_at"), er.get("processed_at"))
+                (er["id"], _ref_pid(er.get("product_id")),
+                 0 if er.get("quantity") is None else er.get("quantity"),
+                 _ref_uid(er.get("requester_id")),
+                 er.get("status") or "pending", er.get("created_at"), er.get("processed_at"))
                 for er in ext_reqs
             ]
             io_rows = [
-                (io["id"], _ref_uid(io.get("requester_id")), io["product_name"], io["quantity"],
-                 io.get("status", "pending"), io.get("photo_file_id"),
+                (io["id"], _ref_uid(io.get("requester_id")), io.get("product_name") or "",
+                 0 if io.get("quantity") is None else io.get("quantity"),
+                 io.get("status") or "pending", io.get("photo_file_id"),
                  io.get("created_at"), io.get("completed_at"))
                 for io in inc_orders
             ]
             pd_rows = [
-                (pd["id"], _ref_uid(pd.get("user_id")), _ref_pid(pd["product_id"]), pd.get("pending_qty", 0),
+                (pd["id"], _ref_uid(pd.get("user_id")), _ref_pid(pd.get("product_id")),
+                 0 if pd.get("pending_qty") is None else pd.get("pending_qty"),
                  pd.get("created_at"), pd.get("fulfilled_at"))
                 for pd in pend_delivs
             ]
@@ -3001,6 +3613,120 @@ def db_import_backup(data):
         cur = conn.cursor()  # v57: المؤشر الأصلي أُغلق مع نهاية with-block — مؤشر جديد على نفس المعاملة، والدلالة والذرّية كما هما
         cur.execute("SELECT id FROM users")
         _restored_uids = set(_r[0] for _r in cur.fetchall())
+        # ══ ختم 113-إصلاح: إعادة ربط مراجع user_deps + حسابات مسترجعة لليتائم ══
+        # جداول user_deps (المصروفات/التشات/الصلاحيات/OTP...) تُدرج بمعرفاتها
+        # الأصلية بلا إعادة ربط: أي معرف أُوحد بفك التكرار أو بالتوأم الحي لم
+        # يُدرج صفه في users فترفض قيود FK صفوفه — والجدول كله يُتخطى بصمت
+        # عبر SAVEPOINT (فقدان بيانات كامل دون أي إشعار). تُعاد الربط هنا لكل
+        # عمود FK→users فعلي في المخطط، ويُنشأ حساب مسترجع لأي معرف يتيم قبل
+        # الإدراج، وتُحدَّث _restored_uids قبل جداول المصادقة فتنجو جلساتها
+        # وكلماتها أيضاً بدل تخطيها.
+        _user_fk_cols = set()
+        cur.execute("SAVEPOINT fk_query_113")
+        try:
+            cur.execute(
+                "SELECT conrelid::regclass::text, a.attname "
+                "FROM pg_constraint c "
+                "JOIN pg_attribute a ON a.attrelid = c.conrelid "
+                " AND a.attnum = ANY (c.conkey) "
+                "WHERE c.contype = 'f' AND c.confrelid = 'users'::regclass")
+            for _r in cur.fetchall():
+                _user_fk_cols.add((str(_r[0]).replace('"', "").split(".")[-1], _r[1]))
+            cur.execute("RELEASE SAVEPOINT fk_query_113")
+        except Exception as _fkq_err:
+            cur.execute("ROLLBACK TO SAVEPOINT fk_query_113")
+            logging.warning("[IMPORT][ختم 113-إصلاح] فحص أعمدة FK→users فشل — قائمة احتياطية: "
+                            + str(_fkq_err)[:120])
+        if not _user_fk_cols:
+            _user_fk_cols = {(t, c) for t in ("transactions", "invoices", "extraction_requests",
+                                             "incoming_orders", "pending_deliveries",
+                                             "expenses", "expenses_v2")
+                             for c in ("user_id", "worker_id", "admin_id", "requester_id")}
+
+        def _res113(v):
+            """سلسلة إعادة الربط كاملة (فك التكرار ← حي نهائي ← تخصيص معرّف جديد) — تدقيق نهائي."""
+            _seen113 = set()
+            while v is not None and v in _remap and v not in _seen113:
+                _seen113.add(v)
+                v = _remap[v]
+            if v in _remap_to_live:
+                return _remap_to_live[v]
+            if v in _remap_id_alloc:
+                return _remap_id_alloc[v]
+            return v
+
+        _deps_src = data.get("user_deps")
+        _deps_remapped = {}
+        _deps_orphans = set()
+        _deps_relinked = 0
+        if isinstance(_deps_src, dict):
+            try:
+                for _t, _trows in _deps_src.items():
+                    if not isinstance(_trows, list):
+                        if strict and _trows is not None:
+                            raise ValueError(f"جدول user_deps.{_t} ليس قائمة صالحة")
+                        continue
+                    _new_rows = []
+                    for _r in _trows:
+                        if not isinstance(_r, dict):
+                            if strict:
+                                raise ValueError(f"صف غير صالح في user_deps.{_t}: ليس dict")
+                            continue
+                        _rc = dict(_r)
+                        for _k in list(_rc.keys()):
+                            if (_t, _k) not in _user_fk_cols:
+                                continue
+                            _v0 = _rc.get(_k)
+                            _v1 = _res113(_v0)
+                            if _v1 != _v0:
+                                _rc[_k] = _v1
+                                _deps_relinked += 1
+                            if _v1 is not None and _v1 not in _restored_uids:
+                                _deps_orphans.add(_v1)
+                        _new_rows.append(_rc)
+                    _deps_remapped[_t] = _new_rows
+            except (ValueError, RuntimeError):
+                raise
+            except Exception as _deps_walk_err:
+                logging.warning("[IMPORT][ختم 113-إصلاح] فحص مراجع user_deps فشل جزئياً: "
+                                + str(_deps_walk_err)[:120])
+                if strict:
+                    raise RuntimeError("فشل فحص مراجع user_deps: " + str(_deps_walk_err)[:160])
+        for _oid in sorted(_deps_orphans,
+                           key=lambda x: (0, x, "") if isinstance(x, int) else (1, 0, str(x))):
+            cur.execute("SAVEPOINT dep_stub_113")
+            try:
+                cur.execute(
+                    "INSERT INTO users (id, telegram_id, username, first_name, role, active, created_at) "
+                    "VALUES (%s, %s, NULL, %s, 'customer', TRUE, NOW()) "
+                    "ON CONFLICT (id) DO NOTHING",
+                    (_oid, -int(_oid) if isinstance(_oid, int) else None,
+                     "سجل مسترجع #"))
+                _restored_uids.add(_oid)
+                cur.execute("RELEASE SAVEPOINT dep_stub_113")
+            except Exception as _stub_err:
+                cur.execute("ROLLBACK TO SAVEPOINT dep_stub_113")
+                logging.warning("[IMPORT][ختم 113-إصلاح] حساب مسترجع #" + str(_oid)
+                                + " فشل — صفوفه اليتيمة ستُتخطى لا تُسقط الاستيراد: "
+                                + str(_stub_err)[:120])
+                if strict:
+                    raise RuntimeError("فشل إنشاء حساب مسترجع #" + str(_oid) + ": " + str(_stub_err)[:160])
+        if _deps_orphans:
+            cur.execute("SAVEPOINT dep_seq_113")
+            try:
+                _mx113 = max((_oid for _oid in _deps_orphans if isinstance(_oid, int)),
+                             default=None)
+                if _mx113 is not None:
+                    cur.execute("SELECT setval('users_id_seq', GREATEST("
+                                "(SELECT COALESCE(MAX(id), 1) FROM users), %s))", (_mx113,))
+                cur.execute("RELEASE SAVEPOINT dep_seq_113")
+            except Exception as _seq_err:
+                cur.execute("ROLLBACK TO SAVEPOINT dep_seq_113")
+                logging.warning("[IMPORT][ختم 113-إصلاح] setval بعد الحسابات المسترجعة فشل: "
+                                + str(_seq_err)[:120])
+        if _deps_relinked:
+            logging.info("[IMPORT][ختم 113-إصلاح] أُعيد ربط " + str(_deps_relinked)
+                         + " مرجع مستخدم في جداول user_deps لحساباتها الموحدة")
         _pwa_auth_src = data.get("pwa_auth")
         _pwa_sess_src = data.get("pwa_sessions")
         _pwa_regs_src = data.get("pwa_registrations")
@@ -3009,10 +3735,116 @@ def db_import_backup(data):
             _pwa_auth_src = _saved_pwa.get("pwa_auth") or []
             _pwa_sess_src = _saved_pwa.get("pwa_sessions") or []
             _pwa_regs_src = _saved_pwa.get("pwa_registrations") or []
-        _pwa_auth_n = _v180_pwa_table_insert(cur, "pwa_auth", _pwa_auth_src, _restored_uids)
-        _pwa_sess_n = _v180_pwa_table_insert(cur, "pwa_sessions", _pwa_sess_src, _restored_uids)
-        _pwa_regs_n = _v180_pwa_table_insert(cur, "pwa_registrations", _pwa_regs_src, _restored_uids, null_link=True)
-        _deps_n = _db_v57_restore_user_deps(cur, data)  # v57: كل جداول users الديناميكية
+        # ── ختم 115: دمج كلمات الدخول (pwa_auth) بوعي — المفتاح الأساسي هو
+        # user_id فلا يتجاوز صفان لنفس المستخدم، وON CONFLICT DO NOTHING كان
+        # يهمل كلمة مرور النسخة بهدوء ويترك زرع القاعدة الجديدة. القواعد:
+        #  • صف النسخة لمستخدم بلا دخول حي → يُدرج (كلمة مروره الأصلية تعود)
+        #  • صف الحي يبقى هو السيد — لا تُمس كلمة مرور حساب موجود
+        #  • الاستثناء المطلوب من المالك: المستخدم الحي هو زرع المالك الثابت
+        #    (_OWNER_LOGIN) من إقلاع قاعدة جديدة وصف النسخة يحمل دخول حقيقي
+        #    مختلف → يُستبدل فتعود بيانات الدخول الأصلية (دمج حساب المالك)
+        _pwa_auth_rows = [r for r in (_pwa_auth_src or []) if isinstance(r, dict)]
+        _pwa_auth_moved = 0
+        _pwa_auth_kept = 0
+        _pwa_auth_real = 0
+        if _pwa_auth_rows:
+            _live_auth = {}
+            _live_auth_cols = set()
+            cur.execute("SAVEPOINT pa_live_115")
+            try:
+                cur.execute("SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema='public' AND table_name='pwa_auth'")
+                _live_auth_cols = {r[0] for r in cur.fetchall()}
+                if _live_auth_cols:
+                    cur.execute("SELECT user_id, lower(username) FROM pwa_auth")
+                    _live_auth = {r[0]: r[1] for r in cur.fetchall()}
+                cur.execute("RELEASE SAVEPOINT pa_live_115")
+            except Exception as _pa_live_err:
+                cur.execute("ROLLBACK TO SAVEPOINT pa_live_115")
+                if strict:
+                    raise RuntimeError("تعذر فحص جدول pwa_auth: " + str(_pa_live_err)[:160])
+            for _r in _pwa_auth_rows:
+                if _live_auth_cols:
+                    _cols_a = [c for c in _r.keys() if c in _live_auth_cols]
+                else:
+                    _cols_a = list(_r.keys())
+                if "user_id" not in _cols_a or _r.get("user_id") is None:
+                    if strict:
+                        raise ValueError("رفض استيراد صف pwa_auth بدون user_id")
+                    continue
+                _vals_a = [_r.get(_c) for _c in _cols_a]
+                _rid = _res113(_r.get("user_id"))
+                if _rid is None:
+                    if strict:
+                        raise ValueError("رفض استيراد صف pwa_auth بمعرف user_id فارغ بعد إعادة الربط")
+                    continue
+                _vals_a[_cols_a.index("user_id")] = _rid
+                if _rid not in _restored_uids:
+                    if strict:
+                        raise ValueError(f"رفض استيراد كلمة دخول (pwa_auth) للمستخدم #{_rid}: المستخدم غير موجود")
+                    continue
+                _colsql_a = ", ".join('"' + c.replace('"', '') + '"' for c in _cols_a)
+                _lu = _live_auth.get(_rid)
+                _iu = str(_r.get("username") or "").strip().lower()
+                if _lu and _iu and _lu != _iu:
+                    if _lu == str(_OWNER_LOGIN).lower():
+                        # الحي زرع المالك الثابت — دخول النسخة الحقيقي أنسب (دمج المالك)
+                        cur.execute("SAVEPOINT pa_owner_115")
+                        try:
+                            cur.execute(
+                                "INSERT INTO pwa_auth (" + _colsql_a + ") "
+                                "VALUES (" + ", ".join(["%s"] * len(_cols_a)) + ") "
+                                "ON CONFLICT (user_id) DO UPDATE SET "
+                                "username = EXCLUDED.username, pass_hash = EXCLUDED.pass_hash",
+                                _vals_a)
+                            cur.execute("RELEASE SAVEPOINT pa_owner_115")
+                            _live_auth[_rid] = _iu
+                            _pwa_auth_moved += 1
+                            _pwa_auth_real += 1
+                        except Exception as _pa_err:
+                            cur.execute("ROLLBACK TO SAVEPOINT pa_owner_115")
+                            logging.warning("[IMPORT][ختم 115] استبدال دخول المالك الثابت فشل — يبقى الدخول الثابت: "
+                                            + str(_pa_err)[:120])
+                            if strict:
+                                raise RuntimeError("فشل تحديث دخول المالك في pwa_auth: " + str(_pa_err)[:160])
+                    else:
+                        _pwa_auth_kept += 1
+                    continue
+                cur.execute("SAVEPOINT pa_row_115")
+                try:
+                    cur.execute(
+                        "INSERT INTO pwa_auth (" + _colsql_a + ") "
+                        "VALUES (" + ", ".join(["%s"] * len(_cols_a)) + ") "
+                        "ON CONFLICT DO NOTHING", _vals_a)
+                    cur.execute("RELEASE SAVEPOINT pa_row_115")
+                    _pwa_auth_moved += 1
+                    _live_auth[_rid] = _iu
+                except Exception as _pa2_err:
+                    cur.execute("ROLLBACK TO SAVEPOINT pa_row_115")
+                    logging.warning("[IMPORT][ختم 115] صف دخول مستخدم #" + str(_rid)
+                                    + " فشل — يُتخطى ولا يُسقط الاستيراد: " + str(_pa2_err)[:120])
+                    if strict:
+                        raise RuntimeError(f"فشل إدراج صف pwa_auth للمستخدم #{_rid}: " + str(_pa2_err)[:160])
+        _pwa_auth_n = _pwa_auth_moved
+        _pwa_sess_n = _v180_pwa_table_insert(cur, "pwa_sessions", _pwa_sess_src,
+                                             _restored_uids, remap_fn=_res113,
+                                             strict=strict, require_user=True)
+        _pwa_regs_n = _v180_pwa_table_insert(cur, "pwa_registrations", _pwa_regs_src,
+                                             _restored_uids, null_link=True, remap_fn=_res113,
+                                             strict=strict, require_user=False)
+        _deps_n = _db_v57_restore_user_deps(cur, data, strict=strict, deps_override=_deps_remapped)  # v57: كل جداول users الديناميكية
+
+        # ── ختم 115: عدّ «بعد الاستيراد» للتقرير ──
+        _post_counts = {}
+        for _t in ("products", "transactions", "invoices", "users"):
+            try:
+                cur.execute("SAVEPOINT post115_" + _t)
+                cur.execute("SELECT COUNT(*) FROM " + _t)
+                _post_counts[_t] = cur.fetchone()[0]
+                cur.execute("RELEASE SAVEPOINT post115_" + _t)
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT post115_" + _t)
+                _post_counts[_t] = "?"
 
         conn.commit()
 
@@ -3021,6 +3853,27 @@ def db_import_backup(data):
             "  السلع: " + str(len(products)) + "\n"
             "  العمليات: " + str(len(transactions)))
         summary += "\n  🛡 حماية v193: المستخدمون والجلسات دُمِجوا دون أي مساس — لا خروج قسري ولا فقدان دخول."
+        # ── ختم 115: تقرير الاستيراد التفصيلي (قبل/بعد + مضاف/مدموج/موجود) ──
+        summary += ("\n  📊 المستخدمون: مضاف " + str(_n_usr_new)
+                    + " · مدموج " + str(_n_mg_tg + _n_mg_em + _n_mg_id)
+                    + " (تليجرام " + str(_n_mg_tg) + " · بريد " + str(_n_mg_em)
+                    + " · معرف " + str(_n_mg_id) + ")")
+        if _pwa_auth_kept:
+            summary += "\n  🔐 كلمات دخول موجودة بقيت كما هي: " + str(_pwa_auth_kept)
+        if _pwa_auth_real:
+            summary += "\n  👑 دخول المالك الثابت استُبدل بدخول النسخة الحقيقي (دمج حساب المالك)"
+        if _prod_dups:
+            summary += ("\n  🧮 صفوف سلع مكررة داخل النسخة تُخطّت: " + str(_prod_dups)
+                        + " — أُبقي الأنسب لكل اسم")
+        if _pre_counts:
+            summary += ("\n  🧾 قبل ← بعد: سلع " + str(_pre_counts.get("products", "?"))
+                        + " ← " + str(_post_counts.get("products", "?"))
+                        + " · عمليات " + str(_pre_counts.get("transactions", "?"))
+                        + " ← " + str(_post_counts.get("transactions", "?"))
+                        + " · فواتير " + str(_pre_counts.get("invoices", "?"))
+                        + " ← " + str(_post_counts.get("invoices", "?"))
+                        + " · مستخدمون " + str(_pre_counts.get("users", "?"))
+                        + " ← " + str(_post_counts.get("users", "?")))
         if _pwa_auth_n > 0:
             summary += "\n  🔐 كلمات الدخول المستعادة: " + str(_pwa_auth_n)
         if _pwa_sess_n > 0:
@@ -3052,6 +3905,12 @@ def db_import_backup(data):
         if _orphan_pids:
             summary += ("\n  🧩 مراجع سلع ميتة حصلت على سلعة مسترجعة مؤرشفة: "
                         + str(len(_orphan_pids)))
+        if _deps_relinked:
+            summary += ("\n  🔁 مراجع جداول المستخدمين الديناميكية أعيد ربطها بحساباتها الموحدة: "
+                        + str(_deps_relinked))
+        if _deps_orphans:
+            summary += ("\n  🧩 حسابات مسترجعة إضافية لمراجع جداول المستخدمين: "
+                        + str(len(_deps_orphans)))
         # (v80) قفل حلقة العجز بعد الاستيراد: كمية سالبة مستوردة بلا طلب معلق تُسجل فوراً
         try:
             _sync_sum = sync_all_pending_deficits()
@@ -4365,6 +5224,10 @@ PERM_LOW_STOCK    = "low_stock"     # 📊 المخزون المنخفض
 PERM_PENDING      = "pending"       # 🔴 الطلبات المعلقة
 PERM_EXPENSES     = "expenses"      # 💰 المصروفات (v106)
 PERM_USERS        = "users"         # ⚙️ نظام المستخدمين (v107 — تُمنح لكل مستخدم على حدة)
+# v240 (ختم 117): الجرد الفعلي الشامل — صلاحية مستقلة تُدار من مصفوفة الفئات
+# ومن صلاحيات كل مستخدم على حدة، كبقية الصلاحيات تماماً. الافتراضي: المدراء
+# فقط (كما كان الجرد حرفياً) — ومنحها لفئة أو مستخدم يفتح له واجهة الجرد الشامل.
+PERM_STOCKTAKE    = "stocktake"     # 🧮 الجرد الفعلي الشامل (v240)
 PERM_RED_ALERT    = "red_alert"     # 🚨 الإنذار الأحمر (v141 — تذكير المخزون، قرار المدير لكل مستخدم)
 
 PERM_LABELS = {
@@ -4381,6 +5244,7 @@ PERM_LABELS = {
     PERM_PENDING:      "🔴 الطلبات المعلقة",
     PERM_EXPENSES:     "💰 المصروفات",
     PERM_USERS:        "⚙️ نظام المستخدمين",
+    PERM_STOCKTAKE:    "🧮 الجرد الفعلي الشامل",
     PERM_RED_ALERT:    "🚨 الإنذار الأحمر — تذكير المخزون",
 }
 
@@ -7958,9 +8822,15 @@ async def callback_merge_confirm_handler(update, context):
     if not keep or not src or int(keep["id"]) == int(src_id):
         await _safe_edit(query, "⚠️ أحد الحسابين غير موجود أو غير صالح للدمج.")
         return
-    if src.get("role") == "admin" or _protected_account(src.get("telegram_id")) \
-            or keep.get("role") == "admin" or _protected_account(keep.get("telegram_id")):
-        await query.answer("🛡️ الدمج مع حساب محمي/إداري غير مسموح.", show_alert=True)
+    # ختم 115: بطلب المالك — الدمج مع الحسابات المحمية/الإدارية أصبح متاحاً
+    # لصاحب البوت مباشرة (يريد دمج حسابه المزروع تلقائياً على قاعدة جديدة
+    # في حسابه الحقيقي القادم من النسخة)، وللإدارة كما كان على الحسابات العادية.
+    # حساب تليجرام حقيقي لا يُحذف أبداً — يُوقف ويُوسم merged_into فقط.
+    _merge_touches_protected = (
+        src.get("role") == "admin" or _protected_account(src.get("telegram_id"))
+        or keep.get("role") == "admin" or _protected_account(keep.get("telegram_id")))
+    if _merge_touches_protected and not is_owner(query.from_user.id):
+        await query.answer("🛡️ الدمج مع حساب محمي/إداري متاح لصاحب البوت فقط.", show_alert=True)
         return
     await query.answer()
     kn, kex = _merge_candidate_label(keep)
@@ -8002,7 +8872,9 @@ async def callback_merge_go_handler(update, context):
         return
     await query.answer("… جارٍ الدمج")
     try:
-        counts = await asyncio.to_thread(_merge_two_users, int(keep["id"]), int(src_id), False)
+        # ختم 115: الدمج مع الحسابات المحمية/الإدارية متاح لصاحب البوت فقط
+        counts = await asyncio.to_thread(_merge_two_users, int(keep["id"]), int(src_id),
+                                         False, is_owner(caller_id))
     except Exception as e:
         logging.error("[MERGE] failed keep=%s src=%s: %s", keep["id"], src_id, e)
         await _safe_edit(query, "⚠️ فشل الدمج: " + _esc_h(str(e))[:200])
@@ -8284,6 +9156,149 @@ async def _pre_import_safety_snapshot(context):
         logging.error("[BACKUP] Pre-import snapshot failed: " + str(_e))
 
 
+# ═══ ختم 116: النسخة المعلقة للاستيراد تنجو من إعادة التشغيل ومسح الحالة ═══
+# كانت context.user_data وحدها تحمل بيانات النسخة بين «استلم الملف» و«تأكيد
+# استيراد» — أي إعادة نشر/إعادة تشغيل (Render) أو أي ضغطة تنظف الحالة بين
+# الخطوتين، أو زر قديم من رسالة سابقة، كانت تعطي «لا يوجد بيانات للاستيراد»
+# رغم أن الملف وصل بنجاح. الآن ثلاث طبقات استرداد بالترتيب:
+#   1) مخزن عام بالعملية _PEND_RESTORES (لا يمسّه تنظيف user_data)
+#   2) ملف قرص /tmp/ceram_pending_restore_<uid>.json (ينجو restart العملية)
+#   3) فهرس ceram_pending_restore في القاعدة يحفظ file_id تيليجرام فقط —
+#      فيعاد جلب الملف من تلغرام نفسه حتى بعد إعادة نشر كاملة (تُمسح /tmp)
+_PEND_RESTORES = {}
+
+
+def _pending_restore_disk_path(user_id):
+    return "/tmp/ceram_pending_restore_" + str(int(user_id)) + ".json"
+
+
+def _pending_restore_db_save(user_id, file_id, file_name):
+    """ختم 116: حفظ file_id للنسخة المعلقة في القاعدة (سطر واحد صغير) —
+    الفشل غير مؤثر إطلاقاً (الطبقتان الأخريان تكفيان غالباً)."""
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS ceram_pending_restore ("
+                    "user_id BIGINT PRIMARY KEY, file_id TEXT NOT NULL, "
+                    "file_name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+                cur.execute(
+                    "INSERT INTO ceram_pending_restore (user_id, file_id, file_name) "
+                    "VALUES (%s, %s, %s) "
+                    "ON CONFLICT (user_id) DO UPDATE SET file_id = EXCLUDED.file_id, "
+                    "file_name = EXCLUDED.file_name, created_at = now()",
+                    (int(user_id), str(file_id), str(file_name or "")))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            release_connection(conn)
+    except Exception as _e:
+        logging.warning("[BACKUP][ختم 116] حفظ فهرس النسخة المعلقة في القاعدة فشل (غير مؤثر): " + str(_e)[:120])
+
+
+def _pending_restore_db_load(user_id):
+    """ختم 116: (file_id, file_name) للنسخة المعلقة أو None."""
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT file_id, file_name FROM ceram_pending_restore "
+                    "WHERE user_id = %s", (int(user_id),))
+                _row = cur.fetchone()
+            return (str(_row[0]), str(_row[1] or "")) if _row else None
+        finally:
+            release_connection(conn)
+    except Exception:
+        return None
+
+
+def _pending_restore_db_delete(user_id):
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM ceram_pending_restore WHERE user_id = %s",
+                            (int(user_id),))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        finally:
+            release_connection(conn)
+    except Exception:
+        pass
+
+
+def _pending_restore_cleanup(user_id):
+    """ختم 116: مسح كل طبقات النسخة المعلقة بعد نجاح الاستيراد أو الإلغاء."""
+    try:
+        _PEND_RESTORES.pop(int(user_id), None)
+    except Exception:
+        pass
+    try:
+        os.remove(_pending_restore_disk_path(user_id))
+    except Exception:
+        pass
+    _pending_restore_db_delete(user_id)
+
+
+def _pending_restore_cache(user_id, data):
+    """ختم 116: إيداع النسخة في الطبقتين السريعتين (ذاكرة عامة + قرص)."""
+    try:
+        _PEND_RESTORES[int(user_id)] = {"data": data, "at": time.time()}
+    except Exception:
+        pass
+    try:
+        with open(_pending_restore_disk_path(user_id), "w", encoding="utf-8") as _fh:
+            json.dump(data, _fh, ensure_ascii=False, default=str)
+    except Exception as _e:
+        logging.warning("[BACKUP][ختم 116] حفظ النسخة المعلقة على القرص فشل: " + str(_e)[:120])
+
+
+async def _pending_restore_recover(user_id, bot=None):
+    """ختم 116: استرداد النسخة المعلقة من الطبقات الثلاث — dict أو None.
+    الطبقة الثالثة تعيد تنزيل الملف من تلغرام عبر file_id المحفوظ بالقاعدة
+    (معرّف الملف في تلغرام ثابت يعبر عمليات إعادة التشغيل وإعادة النشر)."""
+    # 1) الذاكرة العامة
+    try:
+        _e = _PEND_RESTORES.get(int(user_id))
+        if _e and isinstance(_e.get("data"), dict) and "products" in _e["data"]:
+            return _e["data"]
+    except Exception:
+        pass
+    # 2) القرص
+    try:
+        _p = _pending_restore_disk_path(user_id)
+        if os.path.exists(_p):
+            with open(_p, "r", encoding="utf-8") as _fh:
+                _d = json.load(_fh)
+            if isinstance(_d, dict) and "products" in _d:
+                try:
+                    _PEND_RESTORES[int(user_id)] = {"data": _d, "at": time.time()}
+                except Exception:
+                    pass
+                return _d
+    except Exception:
+        pass
+    # 3) تلغرام عبر file_id من القاعدة
+    _row = _pending_restore_db_load(user_id)
+    if _row and bot is not None:
+        try:
+            _file = await bot.get_file(_row[0])
+            _raw = await _file.download_as_bytearray()
+            _d = json.loads(bytes(_raw).decode("utf-8-sig"))
+            if isinstance(_d, dict) and "products" in _d:
+                _pending_restore_cache(user_id, _d)
+                logging.info("[BACKUP][ختم 116] استُرجعت النسخة المعلقة من تلغرام (file_id) بعد إعادة التشغيل — user " + str(user_id))
+                return _d
+        except Exception as _e:
+            logging.warning("[BACKUP][ختم 116] إعادة جلب النسخة من تلغرام فشلت: " + str(_e)[:140])
+    return None
+
+
 async def handle_backup_document(update, context):
     """Admin sends a backup .json file to restore data."""
     # v205: المستند قد يصل كمنشور قناة (الملف أُرسل إلى قناة النسخ
@@ -8297,37 +9312,64 @@ async def handle_backup_document(update, context):
     if not update.message.document:
         return
     file_name = update.message.document.file_name or ""
-    if not file_name.endswith(".json"):
+    if not file_name.lower().endswith(".json"):
         return
+    # ختم 115: تشخيص صريح لكل سبب رفض — لا رسالة عامة تخفي السبب،
+    # وفصل كامل بين فشل التنزيل (حد 20MB من تلغرام) وفشل القراءة (JSON
+    # تالف) وفشل الصحة (حقل products مفقود) — ولا شيء منها خطأ قاعدة.
     try:
         file = await update.message.document.get_file()
         raw = await file.download_as_bytearray()
-        data = json.loads(bytes(raw).decode("utf-8"))
-        if "products" not in data:
-            await update.message.reply_text("❌ ملف غير صالح.")
-            return
-        context.user_data["restore_data"] = data
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("⚠️ تأكيد استيراد", callback_data="restore_confirm"),
-             InlineKeyboardButton("❌ إلغاء", callback_data="restore_cancel")],
-        ])
-        prod_count = len(data.get("products", []))
-        tx_count = len(data.get("transactions", []))
-        inv_count = len(data.get("invoices", []))
-        confirm_msg = (
-            "⚠️ تأكيد استيراد البيانات:\n\n"
-            "📦 السلع: " + str(prod_count) + "\n"
-            "📜 العمليات: " + str(tx_count) + "\n"
-        )
-        if inv_count > 0:
-            confirm_msg += "🧾 الفواتير: " + str(inv_count) + "\n"
-        confirm_msg += "\n\U0001f534 \u062a\u0646\u0628\u064a\u0647: \u0633\u064a\u062a\u0645 \u062d\u0630\u0641 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u062d\u0627\u0644\u064a\u0629 \u0648\u0627\u0633\u062a\u0628\u062f\u0627\u0644\u0647\u0627!"
-        await update.message.reply_text(
-            confirm_msg,
-            reply_markup=keyboard,
-        )
     except Exception as e:
-        await update.message.reply_text("\u274c \u0641\u0634\u0644 \u0642\u0631\u0627\u0621\u0629 \u0627\u0644\u0645\u0644\u0641: " + str(e))
+        _es = str(e)
+        if "too big" in _es.lower() or "too large" in _es.lower():
+            await update.message.reply_text(
+                "❌ تلغرام يمنع البوت من تنزيل الملفات الأكبر من 20MB.\n"
+                "📂 الحل: افتح التطبيق ← ⚙️ الإعدادات ← 💾 النسخ الاحتياطي ← "
+                "«⬆️ استيراد نسخة من ملف» وارفع النسخة هناك مباشرة "
+                "(بلا حد 20MB وبلا تيليجرام).")
+            return
+        await update.message.reply_text("❌ فشل تنزيل الملف من تلغرام: " + _es[:160])
+        return
+    try:
+        data = json.loads(bytes(raw).decode("utf-8-sig"))
+    except Exception as e:
+        await update.message.reply_text(
+            "❌ الملف ليس JSON سليماً — غالباً انقطع أثناء النسخ أو حُفظ ناقصاً. "
+            "التفصيل: " + str(e)[:140])
+        return
+    if not isinstance(data, dict) or "products" not in data:
+        await update.message.reply_text(
+            "❌ الملف ليس ملف نسخة احتياطية صالحاً (حقل products مفقود) — "
+            "تأكد أنك ترفع ملف backup_*.json المُصدَّر من البوت نفسه.")
+        return
+    context.user_data["restore_data"] = data
+    # ختم 116: طبقتا النجاة الإضافيتان + فهرس file_id بالقاعدة —
+    # الضغطة بعد restart/إعادة نشر تسترد النسخة تلقائياً بدل «لا يوجد بيانات»
+    _pending_restore_cache(update.effective_user.id, data)
+    _pending_restore_db_save(update.effective_user.id,
+                             update.message.document.file_id, file_name)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚠️ تأكيد استيراد", callback_data="restore_confirm"),
+         InlineKeyboardButton("❌ إلغاء", callback_data="restore_cancel")],
+    ])
+    prod_count = len(data.get("products", []))
+    tx_count = len(data.get("transactions", []))
+    inv_count = len(data.get("invoices", []))
+    confirm_msg = (
+        "⚠️ تأكيد استيراد البيانات:\n\n"
+        "📦 السلع: " + str(prod_count) + "\n"
+        "📜 العمليات: " + str(tx_count) + "\n"
+    )
+    if inv_count > 0:
+        confirm_msg += "🧾 الفواتير: " + str(inv_count) + "\n"
+    confirm_msg += "\n\U0001f534 \u062a\u0646\u0628\u064a\u0647: \u0633\u064a\u062a\u0645 \u062d\u0630\u0641 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u062d\u0627\u0644\u064a\u0629 \u0648\u0627\u0633\u062a\u0628\u062f\u0627\u0644\u0647\u0627!"
+    confirm_msg += ("\n🤝 المستخدمون لا يُحذفون — الحسابات الموجودة تُدمَج مع نسختها تلقائياً "
+                    "(نفس التلغرام/البريد/المعرف) وتعود كلمات الدخول والجلسات.")
+    await update.message.reply_text(
+        confirm_msg,
+        reply_markup=keyboard,
+    )
 
 
 async def callback_restore_handler(update, context):
@@ -8336,8 +9378,21 @@ async def callback_restore_handler(update, context):
     data = query.data
     if data == "restore_confirm":
         restore_data = context.user_data.get("restore_data")
+        _recovered = False
         if not restore_data:
-            await query.edit_message_text("\u274c \u0644\u0627 \u064a\u0648\u062c\u062f \u0628\u064a\u0627\u0646\u0627\u062a \u0644\u0644\u0627\u0633\u062a\u064a\u0631\u0627\u062f.")
+            # ختم 116: الحالة المفقودة (restart/إعادة نشر/زر قديم/تنظيف الحالة)
+            # تُسترد تلقائياً من الذاكرة العامة ← القرص ← تلغرام (file_id)
+            restore_data = await _pending_restore_recover(query.from_user.id,
+                                                          context.bot)
+            _recovered = restore_data is not None
+        if not restore_data:
+            await query.edit_message_text(
+                "❌ لا توجد نسخة معلقة للاستيراد الآن.\n\n"
+                "السبب الأشهر: ضُغط زر من رسالة قديمة بعد إعادة نشر/تشغيل الخدمة "
+                "قبل تسجيل هذه النسخة في الفهرس الدائم.\n"
+                "✅ الحل: أعد إرسال ملف النسخة (backup_*.json) هنا ثم اضغط "
+                "«⚠️ تأكيد استيراد» فوراً — ومن ختم 116 ينجو الزر من إعادة "
+                "التشغيل ويسترجع النسخة تلقائياً إن كانت معلقة.")
             return
         if not is_owner(query.from_user.id):
             await _safe_edit(query, "🔐 الاستعادة الكاملة متاحة لصاحب البوت فقط.")
@@ -8345,11 +9400,21 @@ async def callback_restore_handler(update, context):
             return
         await _pre_import_safety_snapshot(context)
         try:
-            result = db_import_backup(restore_data)
-            await query.edit_message_text(result)
+            result = await asyncio.to_thread(db_import_backup, restore_data)
+            if _recovered:
+                result = ("♻️ استُرجعت النسخة المعلقة تلقائياً بعد إعادة التشغيل (ختم 116).\n\n"
+                          + result)
+            await query.edit_message_text(str(result)[:4000])
+            # ختم 116: النجاح وحده يمسح النسخة المعلقة من الطبقات الثلاث
+            _pending_restore_cleanup(query.from_user.id)
+            context.user_data.pop("restore_data", None)
         except Exception as e:
-            await query.edit_message_text("\u274c \u0641\u0634\u0644 \u0627\u0644\u0627\u0633\u062a\u064a\u0631\u0627\u062f: " + str(e))
-        context.user_data.pop("restore_data", None)
+            # ختم 116: الفشل يُبقي النسخة معلقة — إعادة الضغط تحاول مجدداً
+            # بلا إعادة إرسال ملف قد يبلغ 20MB
+            await query.edit_message_text(
+                "❌ فشل الاستيراد: " + str(e)[:600]
+                + "\n\n💾 النسخة ما زالت محفوظة معلقة — أعد الضغط على "
+                  "«⚠️ تأكيد استيراد» للمحاولة مجدداً، أو اضغط «❌ إلغاء».")
         try:
             await _send_themed(context.bot, query.message.chat_id, "\U0001f4e6 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629:", reply_markup=get_admin_keyboard())
         except Exception:
@@ -8357,6 +9422,7 @@ async def callback_restore_handler(update, context):
     elif data == "restore_cancel":
         await query.edit_message_text("\u274c \u062a\u0645 \u0625\u0644\u063a\u0627\u0621 \u0627\u0633\u062a\u064a\u0631\u0627\u062f \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a.")
         context.user_data.pop("restore_data", None)
+        _pending_restore_cleanup(query.from_user.id)  # ختم 116: مسح الطبقات الثلاث
         try:
             await _send_themed(context.bot, query.message.chat_id, "\U0001f4e6 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629:", reply_markup=get_admin_keyboard())
         except Exception:
@@ -13019,6 +14085,51 @@ def _freeze_watchdog():
     threading.Thread(target=_run, daemon=True, name="freeze-watchdog").start()
 
 
+async def _empty_db_restore_watchdog(bot):
+    """ختم 114: حارس الاستعادة الذاتية — الستعادة ليست حدث إقلاع فقط.
+    إذا بقيت القاعدة فارغة (0 سلعة) يعيد المحاولة كل 15 دقيقة بالسلسلة الكاملة:
+    الذاكرة ← القرص ← Supabase ← نسخة القناة المثبتة. يغطي كل حالات فشل
+    الإقلاع المؤقتة: DNS لم يكن جاهزاً، SUPABASE_URL أُصلح لاحقاً في Render،
+    البوت أُضيف للقناة بعد الإقلاع، النسخة الأولى وصلت بعد بدء التشغيل…
+    لا يمس قاعدة غير فارغة إطلاقاً — يشتغل فقط على الفراغ الكامل."""
+    while True:
+        try:
+            await asyncio.sleep(900)
+            _conn = get_connection()
+            _empty = False
+            try:
+                with _conn.cursor() as _cur:
+                    _cur.execute("SELECT COUNT(*) FROM products")
+                    _empty = (_cur.fetchone()[0] == 0)
+                _conn.commit()
+            finally:
+                release_connection(_conn)
+            if not _empty:
+                continue
+            _src = await asyncio.to_thread(_restore_source_chain)
+            if not _src or len(_src.get("products", [])) == 0:
+                continue
+            _summary = await asyncio.to_thread(db_import_backup, _src)
+            _nprod = len(_src.get("products", []))
+            logging.warning("[BACKUP][ختم 114] حارس الاستعادة: قاعدة كانت فارغة فاستُعيدت نسخة ("
+                            + str(_nprod) + " سلعة): " + str(_summary)[:120])
+            for _aid in (list(OWNER_IDS)[:3] or list(ADMIN_IDS)[:3]):
+                try:
+                    await bot.send_message(
+                        chat_id=_aid,
+                        text=("♻️ حارس الاستعادة الذاتية (ختم 114)\n\n"
+                              "كانت قاعدة البيانات فارغة فاستُعيدت آخر نسخة متاحة تلقائياً:\n"
+                              "📦 السلع: " + str(_nprod) + "\n"
+                              "📅 تاريخ النسخة: " + str(_src.get("date", "?"))[:16] + "\n\n"
+                              "المستخدمون وكلمات الدخول وروابط Google والجلسات المحفوظة عادت مع النسخة."))
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as _e:
+            logging.warning("[BACKUP][ختم 114] watchdog cycle failed: " + str(_e)[:140])
+
+
 async def _on_app_post_init(application):
     """Start background tasks after the app is initialized (works for both webhook and polling)."""
     # v76: تنبيه التوقف غير النظيف — لو العلم كان 0 عند الإقلاع فالتشغيل السابق مات قسرياً (تجمد/قتل/كراش)
@@ -13041,6 +14152,7 @@ async def _on_app_post_init(application):
     asyncio.create_task(_offline_retry_loop(application.bot))
     asyncio.create_task(_oil_monitor_loop(application.bot))
     asyncio.create_task(_daily_backup_loop(application.bot))   # ختم 105: كل الأنماط
+    asyncio.create_task(_empty_db_restore_watchdog(application.bot))   # ختم 114: استعادة ذاتية دائمة
     _freeze_watchdog()  # v72: حارس التجمّد الذاتي — ريستارت تلقائي عند أي تجمّد
     asyncio.create_task(_loop_heartbeat_task())  # v72: نبضة الحلقة للحارس
     logging.info("[BOT] Offline retry task started via post_init")
@@ -13048,6 +14160,8 @@ async def _on_app_post_init(application):
     logging.info("[BOT] Oil monitor task started via post_init")
     logging.info("[BOT] Daily auto-backup task started via post_init "
                  "(ختم 105: يعمل في webhook وpolling والمحلي على حد سواء)")
+    logging.info("[BOT] استعادة ذاتية دائمة (ختم 114): حارس فارغ القاعدة كل 15 دقيقة — "
+                 "الذاكرة ← القرص ← Supabase ← نسخة القناة المثبتة")
 
 
 def build_application():
@@ -13177,11 +14291,297 @@ def build_application():
     app.add_handler(CommandHandler("webpass", webpass_command))
     app.add_handler(CommandHandler("audit", audit_command))
     app.add_handler(CommandHandler("errors", errors_command))  # v76: سجل الأخطاء الحي — المالك فقط
+    app.add_handler(CommandHandler("dbstatus", dbstatus_command))  # v252: حالة القواعد — المالك فقط
+    app.add_handler(CommandHandler("dbswitch", dbswitch_command))  # v252: تبديل متحكم به — المالك فقط
+    app.add_handler(CommandHandler("glink", glink_command))        # v253: ربط بريد Google بلا كلمة مرور — المالك فقط
     app.add_handler(MessageHandler(filters.Document.ALL, handle_backup_document))
+    # v254: فهرسة أي ملف JSON يُنشر في قناة النسخ الاحتياطي تلقائياً (منشورات القناة)
+    app.add_handler(MessageHandler(filters.Document.ALL, _backup_channel_post_indexer), group=1)
     app.add_handler(MessageHandler(filters.PHOTO & ~filters.UpdateType.EDITED, handle_receipt_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_message))
     app.add_error_handler(error_handler)
     return app
+
+
+# ─────────────────────────────────────────────
+#  v252 — أوامر قواعد البيانات: /dbstatus و /dbswitch (المالك فقط)
+# ─────────────────────────────────────────────
+
+
+async def dbstatus_command(update, context):
+    """v252: حالة قواعد البيانات — أي قاعدة شغالة الآن + الطابور — للمالك فقط."""
+    if not is_owner(update.effective_user.id):
+        try:
+            await update.message.reply_text("🔒 للمالك فقط.")
+        except Exception:
+            pass
+        return
+    try:
+        _init_db_urls()
+    except Exception as _e:
+        try:
+            await update.message.reply_text("❌ لا توجد روابط قواعد مضبوطة: " + str(_e)[:120])
+        except Exception:
+            pass
+        return
+    lines = ["🗄 حالة قواعد البيانات:"]
+    for _i, _u in enumerate(_db_urls):
+        _tag = "الأساسية" if _i == 0 else "الاحتياطية"
+        _mark = "  ← الشغالة الآن" if _i == _active_db_index else ""
+        lines.append(str(_i) + ". " + _tag + " " + _mask_db_url(_u) + _mark)
+    lines.append("")
+    lines.append("📬 عمليات مؤجلة في الطابور: " + str(get_offline_queue_count()))
+    lines.append("🧵 الاتصال الحي: " + ("✅ جاهز" if _pool is not None else "⏳ لم يُبنَ بعد"))
+    # ختم 114: تشخيص الاستعادة الذاتية — Supabase والقناة والحارس
+    try:
+        if _supabase_enabled():
+            _sh = _SUPA_HEALTH
+            _shost = (SUPABASE_URL.split("://")[1] if "://" in SUPABASE_URL else SUPABASE_URL)
+            _sstate = ("✅ يصل" if _sh.get("ok") is True
+                       else ("❌ آخر طلب فشل — " + str(_sh.get("err", ""))[:80]
+                             if _sh.get("ok") is False else "⏳ لم يُختبر بعد"))
+            lines.append("☁️ النسخ السحابية: " + _sstate + " — " + _shost)
+            if _sh.get("ok") is False:
+                lines.append("   👉 راجع SUPABASE_URL في Render (https://xxxx.supabase.co بلا مسار ولا اقتباسات)")
+        else:
+            lines.append("☁️ النسخ السحابية: معطلة — ضع SUPABASE_URL و SUPABASE_SERVICE_KEY في Render")
+        lines.append("📡 قناة النسخ: " + ("مضبوطة ✅ وكل نسخة تُثبَّت فيها تلقائياً (تصلح وحدها للاستعادة)"
+                          if BACKUP_CHANNEL_ID else
+                          "⚠️ غير مضبوطة — أضف BACKUP_CHANNEL_ID في Render وأضف البوت مسؤولاً فيها"))
+        lines.append("🛡 حارس الاستعادة: نشط — أي قاعدة فارغة تُستعاد تلقائياً كل 15 دقيقة "
+                     "(الذاكرة ← القرص ← Supabase ← نسخة القناة المثبتة)")
+    except Exception:
+        pass
+    lines.append("🔎 فحص عودة الأساسية: كل " + str(_PRIMARY_PROBE_HOURS) + " ساعة (يعمل فقط أثناء العمل على الاحتياطية)")
+    try:
+        await update.message.reply_text("\n".join(lines))
+    except Exception:
+        pass
+
+
+async def dbswitch_command(update, context):
+    """v252: تبديل يدوي متحكم به بين الأساسية والاحتياطية — للمالك فقط.
+    /dbswitch 1 → العمل على الاحتياطية (فحص حي أولاً)
+    /dbswitch 0 → العودة للأساسية (بعد استيراد نسخة الاحتياطية فيها)"""
+    global _active_db_index
+    if not is_owner(update.effective_user.id):
+        try:
+            await update.message.reply_text("🔒 للمالك فقط.")
+        except Exception:
+            pass
+        return
+    try:
+        _init_db_urls()
+    except Exception as _e:
+        try:
+            await update.message.reply_text("❌ لا توجد روابط قواعد مضبوطة: " + str(_e)[:120])
+        except Exception:
+            pass
+        return
+    if len(_db_urls) < 2:
+        try:
+            await update.message.reply_text("⚠️ لا احتياطية مضبوطة — أضف DATABASE_URL_BACKUP في Render ثم Save (إعادة نشر تلقائية).")
+        except Exception:
+            pass
+        return
+    _args = list(context.args or [])
+    if not _args or _args[0] not in ("0", "1"):
+        try:
+            await update.message.reply_text("الاستخدام: /dbswitch 0 (الأساسية) أو /dbswitch 1 (الاحتياطية)\nالحالة الآن: " + str(get_offline_queue_count()) + " عملية مؤجلة — للتفصيل /dbstatus")
+        except Exception:
+            pass
+        return
+    _target = int(_args[0])
+    if _target >= len(_db_urls):
+        try:
+            await update.message.reply_text("❌ لا توجد قاعدة بهذا الرقم. المتاح: 0 و 1.")
+        except Exception:
+            pass
+        return
+    if _target == _active_db_index:
+        try:
+            await update.message.reply_text("ℹ️ القاعدة #" + str(_target + 1) + " شغالة أصلاً — لا تغيير.")
+        except Exception:
+            pass
+        return
+    # فحص حي للهدف قبل أي تبديل — لا تبديل نحو قاعدة ميتة
+    _ok = await asyncio.to_thread(_check_url_alive, _db_urls[_target])
+    if not _ok:
+        try:
+            await update.message.reply_text("❌ القاعدة #" + str(_target + 1) + " لا تستجيب الآن — لم يُنفَّذ أي تبديل. تأكد منها ثم أعد المحاولة.")
+        except Exception:
+            pass
+        return
+    try:
+        init_pool(url=_db_urls[_target])
+    except Exception as _e:
+        try:
+            await update.message.reply_text("❌ فشل بناء الاتصال: " + str(_e)[:150])
+        except Exception:
+            pass
+        return
+    _active_db_index = _target
+    _restored_note = ""
+    try:
+        _c = get_connection()
+        _empty = False
+        try:
+            with _c.cursor() as _cu:
+                _cu.execute("SELECT COUNT(*) FROM products")
+                _empty = (_cu.fetchone()[0] == 0)
+            _c.commit()
+        finally:
+            release_connection(_c)
+        if _empty:
+            _src = _restore_source_chain()   # v253: الذاكرة → القرص → السحابة
+            if _src and len(_src.get("products", [])) > 0:
+                db_import_backup(_src)
+                _restored_note = ("\n♻️ كانت فارغة — استُعيدت آخر نسخة: "
+                                  + str(len(_src.get("products", []))) + " سلعة")
+    except Exception as _e:
+        logging.warning("[DB][v252] post-switch bootstrap warning: " + str(_e)[:150])
+    _back_hint = ""
+    if _target == 0:
+        _back_hint = ("\n\n⚠️ تذكير العودة الآمنة: تأكد أنك استوردت نسخة من الاحتياطية "
+                      "إلى الأساسية حتى لا تخسر العمليات المسجلة أثناء العمل على الاحتياطية.")
+    try:
+        await update.message.reply_text(
+            "✅ تم التبديل إلى القاعدة #" + str(_target + 1)
+            + (" (الأساسية)" if _target == 0 else " (الاحتياطية)")
+            + _restored_note + _back_hint
+            + "\n\nللحالة: /dbstatus")
+    except Exception:
+        pass
+
+
+# ─────────────────────────────────────────────
+#  v253 — /glink: ربط بريد Google بلا كلمة مرور قديمة (المالك فقط)
+# ─────────────────────────────────────────────
+
+
+async def glink_command(update, context):
+    """v253: ربط بريد Google بحساب مباشرة — بلا إثبات «اسم وكلمة مرور قديمة».
+    الهوية موثقة بأمر المالك من تلغرام نفسه (OWNER_IDS)، فلا حاجة لإثبات
+    الملكية المصمم للموظفين (v165). الاستخدام:
+      /glink البريد@gmail.com            → ربط البريد بحساب المالك نفسه
+      /glink البريد@gmail.com اسم_الدخول → ربط بريد موظف بحسابه (بالاسم)
+    لا يمس كلمات المرور ولا الصلاحيات ولا ينشئ حساباً جديداً أبداً،
+    والبريد لا يُنقل من حساب آخر (نفس قواعد الربط اليدوي الصارمة)."""
+    if not is_owner(update.effective_user.id):
+        try:
+            await update.message.reply_text("🔒 للمالك فقط.")
+        except Exception:
+            pass
+        return
+    _args = list(context.args or [])
+    if not _args:
+        try:
+            await update.message.reply_text(
+                "الاستخدام:\n"
+                "/glink بريدك@gmail.com — لربط بريدك بحسابك\n"
+                "/glink بريد@gmail.com اسم_الدخول — لربط بريد موظف بحسابه")
+        except Exception:
+            pass
+        return
+    email = _args[0].strip().lower()
+    if not _PWA_GEMAIL_RE.match(email):
+        try:
+            await update.message.reply_text("❌ بريد غير صالح — اكتب بريد Gmail كاملاً مثل: name@gmail.com")
+        except Exception:
+            pass
+        return
+    _tgt_uname = " ".join(_args[1:]).strip() if len(_args) >= 2 else ""
+    _how = ""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            if _tgt_uname:
+                _un = _pwa_norm_username(_tgt_uname)
+                if not _un:
+                    raise ValueError("اسم دخول غير صالح")
+                cur.execute(
+                    "SELECT u.id, COALESCE(u.first_name, '') FROM pwa_auth a "
+                    "JOIN users u ON u.id = a.user_id WHERE a.username = %s LIMIT 1",
+                    (_un,))
+                _how = "بالاسم «" + _un + "»"
+            else:
+                _oids = []
+                try:
+                    _oids = [int(_x) for _x in (list(OWNER_IDS) or [])]
+                except Exception:
+                    _oids = []
+                if not _oids:
+                    raise ValueError("OWNER_IDS غير مضبوط في متغيرات البيئة")
+                cur.execute(
+                    "SELECT id, COALESCE(first_name, '') FROM users "
+                    "WHERE telegram_id = ANY(%s) AND active = TRUE ORDER BY id LIMIT 1",
+                    (_oids,))
+                _how = "بمعرف المالك في تلغرام"
+            _row = cur.fetchone()
+            if not _row:
+                try:
+                    await update.message.reply_text(
+                        "❌ لم أجد الحساب في القاعدة الشغالة حالياً (" + _how + ").\n"
+                        "إن كانت القاعدة فارغة فانتظر الاستعادة السحابية التلقائية "
+                        "(v253) أو أعد الأمر بعدها — فالاستعادة تعيد الحسابات والبريد تلقائياً.")
+                except Exception:
+                    pass
+                return
+            _uid, _tgt_name = _row
+            cur.execute("SELECT id FROM users WHERE lower(email) = %s AND id <> %s LIMIT 1",
+                        (email, _uid))
+            if cur.fetchone():
+                conn.rollback()
+                try:
+                    await update.message.reply_text(
+                        "❌ هذا البريد مرتبط مسبقاً بحساب آخر — لا يمكن النقل. "
+                        "اختر بريداً آخر أو راجع الإدارة.")
+                except Exception:
+                    pass
+                return
+            cur.execute(
+                "UPDATE users SET email = %s, identity_verified = TRUE, "
+                "google_login_disabled = FALSE, "
+                "google_linked_at = COALESCE(google_linked_at, NOW()) "
+                "WHERE id = %s", (email, _uid))
+        conn.commit()
+        try:
+            _users_cache_clear()
+        except Exception:
+            pass
+        try:
+            _audit_log("glink_owner", {"id": _uid, "name": _tgt_name},
+                       details=email + " ← " + _how, ip="telegram")
+        except Exception:
+            pass
+        try:
+            await update.message.reply_text(
+                "✅ تم ربط البريد " + email + " بالحساب (#" + str(_uid) + " " + str(_tgt_name) + ").\n"
+                "ادخل الآن بزر «دخول بحساب Google» — سيفتح مباشرة بلا أي اسم أو كلمة مرور.\n"
+                "🛡 لم يُمس كلمة المرور ولا الصلاحيات — والعملية موثقة في سجل التدقيق.")
+        except Exception:
+            pass
+    except ValueError as _ve:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            await update.message.reply_text("❌ " + str(_ve))
+        except Exception:
+            pass
+    except Exception as _ge:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logging.error("[GLINK][v253] failed: " + str(_ge))
+        try:
+            await update.message.reply_text("❌ فشل الربط: " + str(_ge)[:120])
+        except Exception:
+            pass
+    finally:
+        release_connection(conn)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -13311,13 +14711,37 @@ async def _send_backup_to_channel(bot, file_bytes, filename, label="auto", summa
             "\U0001f4e6 " + str(len(file_bytes)) + " bytes"
             + (("\n\U0001f3f7 فئات المخزون المحفوظة داخل الملف: " + summary) if summary else "")
         )
-        await bot.send_document(
+        _sent = await bot.send_document(
             chat_id=BACKUP_CHANNEL_ID,
             document=BytesIO(file_bytes),
             filename=filename,
             caption=caption,
         )
         logging.info("[BACKUP] Sent to channel " + BACKUP_CHANNEL_ID)
+        # v254: فهرسة تلقائية — كل نسخة تصل القناة تُسجَّل في pwa_backups_index
+        # بمعرّف file_id فتصبح قابلة للاستعادة والتنزيل من داخل التطبيق
+        # دون فتح تلغرام إطلاقاً (الإعدادات ← النسخ الاحتياطي).
+        try:
+            _doc = getattr(_sent, "document", None)
+            if _sent is not None and _doc is not None:
+                await asyncio.to_thread(
+                    _backups_index_add, int(_sent.message_id), _doc.file_id,
+                    _doc.file_name or filename,
+                    int(_doc.file_size or len(file_bytes)),
+                    label, caption, _sent.date, "channel")
+        except Exception as _idx_err:
+            logging.warning("[BACKUP][IDX] فهرسة النسخة المرسلة فشلت (لا يمس نجاح الإرسال): %s", _idx_err)
+        # ختم 114: تثبيت النسخة في القناة (pinned) — الرسالة المثبتة مؤشر دائم
+        # للنسخة الأحدث ينجو من محو القاعدة ومحو /tmp وتعطل Supabase معاً؛
+        # الاستعادة الذاتية (ختم 114) تقرؤه بنداء getChat واحد فيأتي آخر نسخة
+        # من تلغرام مباشرة. التثبيت لا يمس نجاح الإرسال أبداً إن رُفض.
+        try:
+            await bot.pin_chat_message(chat_id=BACKUP_CHANNEL_ID,
+                                       message_id=_sent.message_id,
+                                       disable_notification=True)
+        except Exception as _pin_err:
+            logging.warning("[BACKUP][ختم 114] تثبيت النسخة في القناة لم ينجح "
+                            "(اجعل البوت مسؤولاً بصلاحية التثبيت): " + str(_pin_err)[:120])
         return True
     except Exception as e:
         logging.error("[BACKUP] Channel send failed: " + str(e))
@@ -13330,7 +14754,7 @@ async def _daily_backup(bot, label="auto"):
     Returns dict {"memory": bool, "disk": bool, "email": bool, "bytes": int}."""
     global _last_backup_data
     today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1))).strftime("%Y-%m-%d")
-    result = {"memory": False, "disk": False, "email": False, "channel": False, "bytes": 0, "error": None}
+    result = {"memory": False, "disk": False, "email": False, "channel": False, "cloud": False, "bytes": 0, "error": None}
     try:
         logging.info("[BACKUP] %s export start (RSS %s MB)", label, _rss_mb())
         backup = await asyncio.to_thread(db_export_backup)  # v72: خارج حلقة الأحداث
@@ -13348,6 +14772,13 @@ async def _daily_backup(bot, label="auto"):
         filename = "backup_" + now_str + ".json"
         # 1) Save to disk as fallback (always, even if email succeeds)
         result["disk"] = _save_backup_to_disk(file_bytes)
+        # 1.5) v253: رفع سحابي دائم (Supabase Storage) — ينجو من إعادة نشر Render
+        #      بخلاف /tmp، ولا يحتاج تلغرام لاستعادته لاحقاً. نسخة قاعدة فارغة
+        #      لا تُرفع إطلاقاً حمايةً لآخر نسخة حقيقية من التطمس.
+        if len(backup.get("products", [])) > 0:
+            result["cloud"] = _backup_cloud_upload(file_bytes, filename)
+        else:
+            logging.warning("[BACKUP][v253] cloud upload skipped — قاعدة فارغة (0 سلعة)")
         # 2) Send to Telegram channel (works on Render free tier)
         result["channel"] = await _send_backup_to_channel(
             bot, file_bytes, filename, label,
@@ -13372,7 +14803,7 @@ async def _daily_backup(bot, label="auto"):
             )
         else:
             logging.warning("[BACKUP] Email not configured (SMTP_HOST/SMTP_EMAIL/SMTP_PASSWORD/BACKUP_EMAIL missing) — backup saved to memory + disk + channel only")
-        logging.info("[BACKUP] " + label + " backup done: memory=1 disk=" + str(int(result["disk"])) + " channel=" + str(int(result["channel"])) + " email=" + str(int(result["email"])) + " (" + str(result["bytes"]) + " bytes, " + today + ")")
+        logging.info("[BACKUP] " + label + " backup done: memory=1 disk=" + str(int(result["disk"])) + " channel=" + str(int(result["channel"])) + " email=" + str(int(result["email"])) + " cloud=" + str(int(bool(result.get("cloud")))) + " (" + str(result["bytes"]) + " bytes, " + today + ")")
     except Exception as e:
         result["error"] = str(e)
         logging.error("[BACKUP] " + label + " backup failed: " + str(e))
@@ -13469,6 +14900,7 @@ async def _keep_alive(app):
     التنبيهات مبنية على الأخطاء الحقيقية: get_connection يرفع الأعلام عند فشل
     اتصال فعلي، وهنا تُرسل إشعارات تلغرام للمالك (هبوط/عودة) مرة لكل حادثة."""
     global _db_down_alert_pending, _db_was_down, _db_up_alert_pending
+    global _failover_notice_pending, _primary_back_notice_pending, _last_primary_probe
     external_url = RENDER_EXTERNAL_URL if RENDER_EXTERNAL_URL else ""
     if not external_url:
         port = int(os.getenv("PORT", 10000))
@@ -13513,6 +14945,47 @@ async def _keep_alive(app):
                                       "الطابور الأوفلاين سيعيد تنفيذ العمليات المؤجلة تلقائياً."))
                         except Exception:
                             pass
+                # v252: إشعار التحويل التلقائي للاحتياطية — مرة واحدة لكل حادثة
+                if _failover_notice_pending:
+                    _failover_notice_pending = False
+                    for _oid in (list(OWNER_IDS)[:3] or list(ADMIN_IDS)[:3]):
+                        try:
+                            await app.bot.send_message(
+                                chat_id=_oid,
+                                text=("🔁 تم التحويل التلقائي إلى قاعدة الاحتياط\n\n"
+                                      "الأساسية غير متاحة (نفاد حصة أو انقطاع).\n"
+                                      "• الأساسية: " + _failover_from_label + "\n"
+                                      "• الشغالة الآن: الاحتياطية\n"
+                                      + _failover_restore_note
+                                      + "\n\nالعودة يدوية دائماً: عند عودة الأساسية سنخبرك هنا، "
+                                        "استورد نسخة من الاحتياطية فيها (/backup) ثم أرسل /dbswitch 0"))
+                        except Exception:
+                            pass
+                # v252: فحص عودة الأساسية — فقط أثناء العمل على الاحتياطية.
+                # استعلام خفيف كل DB_PRIMARY_PROBE_HOURS (افتراضي 6 ساعات)
+                # ≈ 2-3 CU-h شهرياً — للإشعار فقط، بلا أي تبديل تلقائي.
+                if _active_db_index != 0 and _db_urls:
+                    if (time.time() - _last_primary_probe) >= _PRIMARY_PROBE_SEC:
+                        _last_primary_probe = time.time()
+                        try:
+                            _p_ok = await asyncio.to_thread(_probe_primary_alive)
+                        except Exception:
+                            _p_ok = False
+                        if _p_ok:
+                            if not _primary_back_notice_pending:
+                                _primary_back_notice_pending = True
+                                for _oid in (list(OWNER_IDS)[:3] or list(ADMIN_IDS)[:3]):
+                                    try:
+                                        await app.bot.send_message(
+                                            chat_id=_oid,
+                                            text=("✅ القاعدة الأساسية عادت للعمل\n\n"
+                                                  "قبل العودة إليها: /backup على الاحتياطية "
+                                                  "ثم استورد الملف في الأساسية، "
+                                                  "وأخيراً /dbswitch 0"))
+                                    except Exception:
+                                        pass
+                        else:
+                            _primary_back_notice_pending = False
             except Exception as e:
                 logging.warning("[KEEP-ALIVE] Ping failed: " + str(e))
             await asyncio.sleep(180)
@@ -13555,7 +15028,7 @@ PWA_ALLOWED_ORIGINS = tuple(
     o.strip().rstrip("/") for o in os.getenv(
         "PWA_ALLOWED_ORIGINS", PWA_PAGES_URL).split(",") if o.strip())
 PWA_SESSION_HEADER = "X-Session-Token"
-PWA_VERSION = "128"  # v251 (ختم 118 — جسر الميكروفون الأصلي في التطبيق + إيقاف الاستماع الأصلي بضغطة ثانية + حقن الوكيل في تصدير Pages (توافق) + أساسها ختم 117 — سجل محادثات Le Roi AI داخل الإعدادات نفسها: قائمة محادثات مستمرة وتفاصيل كل محادثة (الطلبات صوتاً ونصاً، الردود، العمليات المنفَّذة والفاشلة بأسبابها، الأدوات) وتنزيل محادثة محددة أو السجل كاملاً JSON/TXT — وفهم حر للنية بلا أوامر حرفية: زيدلي/زيدلها/عشرين/خمس والكمية قبل الاسم أو بعده، والضمير يعود لآخر سلعة، والطلب الناقص يُستكمل بسؤال لا تخمين) — السابق: v249 (ختم 116 — بطاقة «محادثة Le Roi AI» في لوحة الإعدادات + خريطة السجل نفسها) — السابق: (ختم 111 — على أساس v234/ختم 105 حصراً بطلب المالك — بلا أي ما بعده — بلا تغيير APK): خمسة بلاغات من المالك على أساس ختم 110 (v234ب) وحُلّت كلها: (1) سلع الفئات تُحفظ دائماً ولا تضيع بين التحديثات أو تختفي — اللقطة المحلية ceram_inv97_snapshot مفتاحها ثابت بلا إصدار فتبقى عبر تحديثات السِوِس، والقائمة الحية مصدرها الخادم دائماً، وحصر «القراءة فقط» العابر (ختم 97) شُفي داخل الملف نفسه: الإسقاط المبكر ورفض الكتابة يقتصران على غياب الشبكة فعلاً navigator.onLine=false فأول محاولة ناجحة تكسر الحصر عبر netOk — ومراسا bot.py الخادميتان (ختم 110) تبقيان لتشفي أي نسخة قديمة مخبأة؛ (2) بطاقة الطلبات المعلقة صارت مثبتة دائماً على الرئيسية كأزرار الرئيسية والمخزون والفاتورة والمستخدمين: سطر ثابت في الماركب (⏳ جارٍ التحديث) يُستبدل بالعدّ الحي عند وصول /api/stats، ولا تُفرَّغ أبداً حتى بصفر طلبات ولا عند فشل الشبكة، وتبويب 🚚 الطلبات في الشريط السفلي ثابت أصلاً ولم يكن مخفياً بأي شرط؛ (3) الثيم يبقى ثابتاً على آخر اختيار: عند كل دخول كان applyTheme يطبّق theme_mode من الحساب ويكتبه فوق الاختيار المحلي (save=true) فيرجع الثيم لقيمة الخادم — الآن الاختيار المحلي ceram_theme هو السيد (يُطبَّق بلا كتابة)، وقيمة الحساب تُستخدم فقط لأول جهاز بلا اختيار؛ (4+5) النسخ الاحتياطي يثبت حفظ الفئات صراحة: db_export_backup كان يصدّر جدول products كاملاً أصلاً (الأسماء تحمل الفئات)، وأضيف سطر «🏷️ الفئات المحفوظة داخل الملف» بحساب خادمي مطابق لقواعد الواجهة (بادئة أسبق من رمز القياس) في: تسمية /backup اليدوي، وتسمية نسخة القناة اليومية 17:00 واختبارها — فيرى المالك عدّ كل فئة (موتيف/120/60/plante/parquet/pierre/باقي السلع) في كل نسخة. + السابق v234ب (ختم 110 — على أساس v234/ختم 105 حصراً بطلب المالك — بلا أي ما بعده — بلا تغيير APK): بلاغ المالك بعد الرجوع إلى تحديث 105: «قم بإصلاح زر تغيير الفئة لأنه لا يستجيب». التشخيص بالأدلة: لا يوجد زر «تغيير الفئة» في v234 أصلاً — الفئة تُحدد عند الإنشاء من نافذة الإضافة فقط، ونقل سلعة قائمة لفئة أخرى كان يتطلب إعادة تسمية يدوية بحيث يبدأ الاسم ببادئة الفئة (ختم 104)، فبدوا للمالك كأن الزر «لا يستجيب». الجراحة على أساس v234 حصراً: (أ) زر «🏷️ تغيير الفئة» جديد في قائمة ⋮ بجانب كل سلعة (بصلاحية الإدارة مثل تعديل البيانات) يفتح نافذة dlgCat بشرائح الفئات الست (موتيف/120/60/plante/parquet/pierre/باقي السلع بنفس TYPE_LABEL وTYPE_META وستايل .rchip الموجودة) مع عرض الفئة الحالية، والحفظ يعيد تركيب الاسم آمناً (دالة نقية _catStripPrefix تجرّد بادئة الفئة القديمة ثم _catComposeName تركب البادئة الجديدة مع الحفاظ على القياس والمصنع والمسافات، والفئة «باقي السلع» تجرّد البادئة كلياً) ويحفظ عبر نفس بوابة /api/products/edit المجرَّبة بجلب البيانات الكاملة أولاً عند غياب location (سطر v46) وبنفس دلالات الحقول (السعر فارغ يبقى، الحد يُرسل كما هو، palette فارغة بلا تغيير) — الكمية وسجل الحركة لا يمسان إطلاقاً والفئة تتبع تلقائياً من البادئة (typeOfName ختم 104: الفئة أسبق من رمز القياس) فتظهر السلعة في شريحتها الجديدة وتُحسب بوحدتها الصحيحة (قطعة/علبة) تلقائياً؛ (ب) درع خادمي بنفس رقعتي ختم 109 المجربتين في _PWA_HTML_PATCHES (آلية count==1 الآمنة): الإسقاط المبكر ورفض الكتابة يقتصران على غياب الشبكة فعلاً navigator.onLine=false بدل العلم اللاصق من ختم 97 — فينكسر حصر «القراءة فقط» العابر وأول تحميل ناجح يمحو العلم عبر netOk الموجود، فلا يعود زر التغيير يبدو ميتاً بسبب انحصار offline قديم، ومراسيتا الرقعتين موجودتان في pwa.html v234 فالشفاء يطبق فعلياً؛ (ج) PWA_VERSION 105→110 لكسر كاش السِوِس باسم ceram-pwa-v110 فتصل كل التغييرات فوراً بلا انتظار. لا إعادة إدخال لأي شيء من ختمات 106-109. + السابق v234 (ختم 105 — دروع المعمارية الأربع + أيقونة الأحدث في كل المسارات — بلا تغيير APK): من تحليل المفاهيم العشرة (موازنة/CDN/كاش/Rate limit/توسع أفقي/فهرسة/نسخ متماثل/طوابير/Idempotency/مراقبة) نُفِّذت الفجوات الحقيقية: (1) النسخ الاحتياطي التلقائي في كل أنماط التشغيل — كان يقلع في وضع polling فقط وينام في webhook والمحلي، فنُقل إلى post_init فيعمل بنفس موعد 17:00 الجزائر وحارس منع التكرار أينما أقلع البوت؛ (2) مراقبة الاستعلامات البطيئة: مصنع مؤشر يقيس كل execute في الملف (المؤشرات العادية والقاموسية معاً عبر استبدال RealDictCursor بنسخة مراقبة) ويُسجل ما تجاوز العتبة بوسم [SLOW] مع مدته ونصه المختصر — العتبة من SLOW_QUERY_SECONDS (افتراضي 1 ث) فتظهر الفهارس المفقودة قبل الشكوى؛ (3) حد معدل عام على نقاط الكتابة: نافذة منزلقة لكل جلسة/IP على POST /api/* (افتراضي 60/دقيقة من PWA_API_RATE_LIMIT) باستثناء /api/login وOTP اللذين لهما حارس تخمين خاص — الرد 429 برسالة عربية وتنظيف دوري للذاكرة؛ (4) درع Idempotency الخادمي لعمليات الكمية: عمود op_key على transactions بفهرس فريد جزئي (ترحيل IF NOT EXISTS آمن)، التطبيق يولّد UUID مع كل إضافة/إخراج/جرد، والخادم يفحص المفتاح قبل أي كتابة والفهرس الفريد يبطل سباق الإعادة — العملية المرسومة مرتين بضعف الشبكة تسجل مرة واحدة ويرد «سُجلت مسبقاً» بلا خطأ؛ (5) أيقونة الهوية الأحدث في كل المسارات أخيراً: قصاصة نظيفة 512 مكان النسخة القديمة المتضررة الحوافّ التي كانت تُخدم على /icon.png (المانيفست وتثبيت PWA والإشعارات)، والسقوط الافتراضي 192 من الهوية نفسها، وAPP_ICON_URI في الواجهة، وأيقونة Pages icon.jpg، وكسر كاش شامل ?v=105 على روابط الأيقونة والمانيفست، وكاش السِوِس ووركر يتجدد باسم ceram-pwa-v105. ملاحظة: أيقونة APK المثبت تتغير فقط مع بناء APK جديد. + السابق v233 (ختم 104 — أسماء الفئات نظيفة بلا وحدات + فئة pierre + نطاق Palette — بلا تغيير APK): بلاغ المالك: «راك فسدتها بالكامل — أضفت عبارة علب وكرتون في أسماء الفئات وهذا خاطئ، أرجعها مثلما كانت من قبل» + توضيح القواعد: «فئات motif و120/60 وplante تحسب بالقطعة ولا داعي لكتابة الوحدة مع اسم الفئة، وباقي المخزون وparquet تحسب بالعلبة، وفكرة palette لا تنطبق على motif وplante وفقط». الجراحة: (أ) إرجاع كل أسماء الفئات نظيفة بلا أي كلمة وحدة — شرائح فلتر المخزون، شرائح نافذة الإضافة، بطاقات المعالج، أزرار البوت ونصوص خطواته؛ (ب) الوحدات المعروضة: موتيف وplante و120/60 «قطعة» (ختم 102 كان يعرضها «علبة» خطأً)، parquet وpierre «علبة»، الباقي «كرتون» — عرض فقط بلا أي تغيير في تخزين الكميات أو الحسابات أو الفواتير؛ (ج) نطاق Palette: فئتا motif وplante فقط خارج النظام — parquet عادت إليه كاملاً (خيار وحدة Palette في نافذة الكمية، حقل المعامل في الإضافة والتعديل، القائمتان والتعميم)، والحراس الثلاثة في الخادم (إنشاء/تعديل/تطبيق جماعي) يرفضون motif وplante فقط برسائل جديدة؛ (د) فئة جديدة pierre (الرخام): شريحة 🪨 pierre في فلتر المخزون ونوع جديد في الإضافة ببادئة pierre تلقائية ووحدة علب ودخول كامل في Palette والقائمتين والتعميم وقوائم القياسات؛ (هـ) تزويد قواعد القياسات القديمة بقائمة parquet (20/75) وpierre بmarker مستقل لا يمس ما حذفه المدير؛ (و) وحدة نافذة الكمية تعرض «قطعة» لسلع القطع بدل «علبة». + السابق v232 (ختم 103 — لوحة الترحيب الاحترافية + الهوية في كل مكان — بلا تغيير APK): بلاغ المالك: «الهوية الجديدة هي هوية التطبيق الخارجي وتظهر في لوحة الترحيب كصورة احترافية — ولم تظهر في التحديث الأخير بالكامل في أي مكان». الجذر المشخّص: APP_ICON_URI في pwa.html كانت data-URI عتيقة (2×2 بكسل) تُكتب فوق كل مواضع /icon.png عند الإقلاع فتقتل الهوية في كل الأجهزة. الجراحة: APP_ICON_URI صارت القصاصة النظيفة للهوية (التاج والرخام والصناديق بإطارها الذهبي على الكحلي الملكي — بلا خلفية رمادية محيطة وبلا PRODUIT) 192×192 مضمنة في الصفحة نفسها فتصل فوراً على كل خادم وكاش؛ ولوحة الترحيب bootSplash صارت بطاقة احترافية بصورة الهوية الكبيرة 158px بإطار ذهبي وظل ملكي وسطر LE ROI · DE LA CÉRAMIQUE — الصورة مضمنة data-URI فتظهر من أول بكسل بلا شبكة وبلا كاش؛ وسبلاش استعادة الجلسة v94 يعرض صورة الهوية بدل الإيموجي 📦؛ وأيقونة الخدمة /icon.png صارت القصاصة 512×512 (بيان PWA يعلن 512×512 فتطابق التحقق أصبح صحيحاً) وكل سقوطات الهوية وأيقونة صفحات GitHub Pages موحّدة عليها؛ وشعار شاشة الدخول 122px بإطار ذهبي ملكي. + السابق v228 (ختم 99 — بلا تغيير APK): ميزة Palette لتسجيل توريد الشاحنات — وحدة إدخال ثانية بجانب العلبة: «علبة» (السلوك الحالي كما هو تماماً) أو «Palette» (مكتوبة بالإنجليزية كما هي): حقل رقمي يدوي لأي عدد صحيح موجب + اختيارات سريعة 1/2/3، ومعاينة فورية للعلب الناتجة قبل التأكيد. قاعدة البيانات: عمود واحد جديد palette_boxes INTEGER على products بترحيل IF NOT EXISTS الآمن — NULL = بلا معامل محفوظ فلا يُخمّن ولا يُفترض 36، ويُطلب تسجيله قبل أول إضافة بـ Palette؛ المعامل مرتبط بمعرّف السلعة نفسها (مصنعان بسلعتين متشابهتين = معاملان مستقلان، ولا نقل تلقائي بينهما). الخادم مصدر الحقيقة: يقرأ معامل السلعة من القاعدة لحظة العملية ويحسب العلب بنفسه (لا ثقة بالعميل)، ويقبل Palette للإضافة فقط. سجل العمليات يوثّق: المستخدم/السلعة/وحدة الإدخال Palette/العدد/المعامل وقت العملية/الناتج بالعلب/الوقت — والمعامل يُحفظ نصاً في سبب كل حركة فلا يعيد تعديله حساب الحركات القديمة، وتعديل المعامل عبر نفس بوابة تعديل السلع (admin + edit_product). العرض بقي بالعلب وحدةً وحيدة في كل الشاشات (المخزون/البحث/البيع/الفواتير/الجرد/ النواقص/الإحصائيات) وصفر تغيير في أي حساب. التزامن وقفل الصف FOR UPDATE ومنع التكرار v146 والنسخ الاحتياطي كما هي حرفياً. الواجهة: نافذة الإضافة تضيف اختيار وحدة الإدخال + معاينة حية، ونموذجا الإنشاء والتعديل يضيفان حقل المعامل، والوضع بدون إنترنت (ختم 97) كما هو. اختبار: بطارية ختم 99 (15 حالة مطلوبة + التحويل النقي 36/40/48 + انحدار ختم 97 و95/96 كاملاً). السابق v227 (ختم 97 — بلا تغيير APK): تصفح المخزون بدون إنترنت. الختم 100 (v229 — بلا تغيير APK): تحديث ميزة Palette بطلب المالك — عند حفظ عدد العلب في Palette يسأل التطبيق: هل ينطبق هذا المعامل على سلع أخرى من نفس القياس أو نفس المصنع أم لا؟ ورقة اختيار تعرض السلع مقترحةً مجمعة (نفس المصنع من جدول المصانع v115 / نفس القياس من الاسم) مع بحث وتحديد مجموعة، ولا شيء يُطبَّق إلا على ما يحدده المستخدم ويؤكده صراحة (بلا نقل تلقائي أبداً — يبقى قراره ساعياً) عبر نقطة جديدة POST /api/products/palette_apply بنفس بوابتا تعديل السلع (admin + edit_product) وتدقيق صارم (1 إلى 200 سلعة موجودة غير محذوفة) وسجل تدقيق palette_bulk_apply يوثّق المعامل وعدد السلع وأسماءها والوقت — التعديل للعمليات المستقبلية فقط ولا يمس الكميات ولا الحركات. + ختم إضافي: إشعار نظام «تحديث جديد» في قشرة أندرويد أُطفئ نهائياً بطلب المالك — الفحص عند الفتح صامت (مصدر القشرة بلا notifyAvailable) والخادم يخدم بيان النسخة versionCode=900 (أدنى من كل الهواتف 9xx فلا يظهر إشعار أبداً) والنسخة متاحة يدوياً من الإعدادات أو بجانب bot.py — ورفع versionCode مستقبلاً يعيد الإشعار عند الرغبة. الختم 101 (v230 — بلا تغيير APK): إعادة تصميم تدفق Palette بطلب المالك — قائمتان واضحتان: «غير المسجلة» (تُقترح في ورقة التطبيق مجمعةً بنفس المصنع أو نفس القياس وبحث وتحديد مجموعة) و«المكتملة» (سلع لها معامل محفوظ — لا تُقترح مجدداً إطلاقاً وتظهر في قسم مطوي يحفظ بياناتها المسجلة)، وبعد أي تطبيق ناجح تُعاد بنية الورقة من الخادم مباشرة فتنتقل السلع المطبَّقة حياً من المقترحات إلى المكتملة؛ وعند تعديل معامل سلعة مسجلة مسبقاً لا يُطبَّق أي شيء تلقائياً بل يُسأل المستخدم صراحة: هذه السلعة فقط أم تعميم التحديث على جميع سلع المصنع؟ — مع معاينة السلع المتأثرة (معاملها القديم ← الجديد) وتأكيد صريح قبل التعميم، والبديل نفس القياس إن لم يُعرف المصنع من الاسم، والسؤال لا يظهر أصلاً إذا لم تتغير القيمة، وسقف التطبيق الجماعي ارتقى من 200 إلى 500 سلعة لتشمل تعميمات المصانع الكبيرة. + إشعار «تحديث جديد» في قشرة أندرويد: الهاتف الذي أبلغ المالك كان نسخته المثبتة أدنى من 900 فما زال يرى إشعار v900 — بيان النسخة على الخادم صار versionCode=1 أدنى من أي قشرة مثبتة مهما كان إصدارها: صمت مضمون دائماً، والتحديث يبقى يدوياً من الإعدادات أو ملف app_latest.apk، ورفع versionCode مستقبلاً يعيد الإشعار عند الرغبة. الختم 102 (v231 — بلا تغيير APK): هوية بصرية شاملة لتطبيق المخزون الأصلي لشركة Le Roi de la Céramique بطلب المالك — أيقونة الهوية الجديدة (التاج الذهبي والرخام وصناديق التخزين على الكحلي الملكي) تصبح الشعار المضمّن الذي يسبق كل شيء (شاشة الدخول والهيدر وبيان PWA وشارات الإشعارات) وتُحدَّث فوراً على كل الأجهزة بلا كاش، وملف icon.jpg الجديد يرفع مع حزمة Pages؛ والألوان على نهج الهوية في كل الواجهة: الكحلي الملكي للهيدر والأزرار والعلامة والذهبي لللمسات والخطوط الذهبية بدل البنفسجي المؤقت. + فئات العلب فقط: motif وplante (وparquet الجديدة) تُدار بالعلب ولا تدخل نظام Palette إطلاقاً — خيار Palette يختفي من نافذة الكمية لسلعها، وحقلا المعامل في الإضافة والتعديل يخفيان حيّاً مع الاسم، وورقة المقترحات والتعميم يستبعدنها كلياً، والخادم يرفض تسجيل معامل أو تطبيقاً جماعياً عليها بأسمائها، والوحدة المعروضة لها «علبة». + فئة جديدة parquet (الأرضيات الخشبية) تُضاف يدوياً من المخزون الشامل: شريحة 🪵 parquet في فلتر المخزون ونوع جديد في نافذة الإضافة ببادئة parquet ووحدة علب — السلع تُنشأ باسمها أو تُنقل إليها بإعادة التسمية من تعديل السلعة، وتُحفظ وتُعرض بالعلب فقط
+PWA_VERSION = "117"  # ختم 117 — مركز طلبات الانضمام الموحد (بانتظار القرار/مقبولة/مرفوضة/مطرودون + إعادة المرفوض إلى الانتظار) + واجهة الجرد الفعلي الشامل (تختفي السلعة من القائمة بعد حفظ كميتها الفعلية مع شريط تقدم وقسم «تم جردها» وجولة جديدة) + صلاحية «🧮 الجرد الفعلي الشامل» وتدقيق كامل بسجل العمليات. + السابق ختم 116 — زر «تأكيد استيراد» ينجو من إعادة التشغيل وإعادة النشر ومسح الحالة (بلاغ المالك: «البوت يستقبل ملف نسخ ناجح لكنه يقول لا يوجد بيانات للاستيراد»): بيانات النسخة المعلقة لم تعد في context.user_data وحدها (ذاكرة تمسح بأي restart أو ضغطة تنظف الحالة) بل ثلاث طبقات استرداد: مخزن عام بالعملية _PEND_RESTORES + ملف قرص /tmp/ceram_pending_restore_<uid>.json + فهرس ceram_pending_restore في القاعدة يحفظ file_id تيليجرام فيعاد جلب الملف من تلغرام نفسه عند الضغط بعد restart كامل — والرسالة «لا يوجد بيانات» تعود فقط للفشل الحقيقي ومعها السبب والحل، وفشل الاستيراد يبقي النسخة معلقة لإعادة المحاولة بلا إعادة إرسال ملف 20MB، والنجاح/الإلغاء يمسحان الطبقات الثلاث. + السابق ختم 115 — إصلاح استيراد النسخ القديمة جذرياً + دمج حساب المالك والمستخدمين (بلاغ المالك: «أحمل نسخة قديمة وأرسلها فيرفضها في كل مرة، وأنا لم أستورد نسخة فارغة بل نسخة قديمة قبل الانهيار — وحساب المالك المحمي اسمح بدمجه سواء لي أو للمستخدمين يمكن دمج حساباتهم»): (1) دمج واعٍ بالهوية داخل db_import_backup — بريد النسخة الذي يحمله حساب حي لم يعد تعارضاً يُفرَّغ ولا فشلاً (بلاغ users_email_uniq على barck.mis@gmail.com) بل يُدمج: نفس البريد = نفس الشخص، وبيانات النسخة تُستكمل في الحساب الحي، ومراجع معرف النسخة تُربط بالحساب الحي فلا يفشل transactions_user_id_fkey، ونفس المعرف الموجود حياً يُدمج صراحة بدل إهماله بصمت، واسم الدخول القديم يعود إن كان الحي بلا اسم، والدور يُستعاد من النسخة فقط إن كان الحي على الفئة الافتراضية فلا تنخفض صلاحية حساب حي أبداً؛ (2) كلمات الدخول والجلسات تتبع الدمج — pwa_auth/pwa_sessions/pwa_registrations تُعاد ربطها بخريطة الدمج، وصف دخول النسخة يستبدل زرع المالك الثابت (_OWNER_LOGIN) فتعود بيانات الدخول الحقيقية للمالك بعد الانتقال لقاعدة Neon جديدة، والجلسات المحفوظة تعود فلا يُخرج أحد من التطبيق؛ (3) فك تكرار داخلي ذكي — سلع النسخة المكررة الاسم/المعرف (من قاعدة بلا فهرس idx_products_name_uniq) لم تعد تُسقط الاستيراد كله بل يُبقى الأنسب لكل اسم (الحي ثم الأعلى كمية) ويظهر في التقرير، وop_key المكرر يُفك أيضاً؛ (4) تسلسل users_id_seq لا يُخفَض أبداً (GREATEST مع أقصى معرف حي) فلا يصطدم تسجيل جديد بمعرفات موجودة؛ (5) تقرير استيراد تفصيلي قبل/بعد: مضاف/مدموج (تليجرام·بريد·معرف)/كلمات دخول باقية/سلع مكررة تُخطِّت/عدّاد قبل←بعد لكل جدول — لا إسقاط صامت بعد اليوم؛ (6) مركز «💾 النسخ الاحتياطي» في صفحة الإعدادات كامل أخيراً — نقاط API الخمس من ختم 112 كانت بلا أي واجهة تستدعيها، الآن: تصدير فوري، فحص النسخ القديمة، قائمة النسخ مع استعادة/تنزيل لكل نسخة، وزر «⬆️ استيراد نسخة من ملف» يرفع النسخة القديمة من جهاز المالك مباشرة (POST /api/backups/upload — بلا حد 20MB من تيليجرام وبلا Supabase وبلا قناة) مع تأكيد ولقطة أمان وتقرير كامل في الرد، ورسائل رفض صريحة: JSON تالف مع الموضع، حقل products مفقود، ملف فارغ، حجم أكبر من 64MB، وملف تيليجرام أكبر من 20MB يوجَّه تلقائياً للرفع من التطبيق؛ (7) دمج الحسابات المحمية/الإدارية متاح لصاحب البوت بقراره (كان ممنوعاً كلياً) — بطلب المالك نفسه، حساب تليجرام حقيقي يُوقف ويُوسم merged_into ولا يُحذف أبداً، وضمان المالك (_pwa_ensure_owner و_pwa_ensure_owner_user) يجوب سلسلة الدمج حتى الحساب الناجي فلا يعيد تنشيط الحساب المدموج؛ (8) فصل خطأ الوصول عن غياب النسخ نهائياً — فشل DNS/اسم مضيف Supabase يسجل «تعذر الوصول ≠ لا نسخ» بعلم _CLOUD_UNREACHABLE، ورسالة الإقلاع «starting fresh» لا تُطبع إذا كان الوصول للسحابة معطلاً — فلا يُفهم من فشل الوصول أن النسخ غير موجودة. + السابق ختم 114 — دخول Google بالاسم فقط + استعادة ذاتية نهائية: (1) نافذة «هل لديك حساب سابق؟» صارت تطلب اسم المستخدم الحالي وفقط بلا كلمة مرور ولا أي شيء ثانٍ (طلب المالك الصريح) — الخادم يجد الحساب بنفس ذكاء مسار الدخول (اسم الدخول/المطبّع/الاسم القديم/اسم تلغرام) ويحفظ كل ربط بالاسم في audit_log بوسم google_claim_nopass؛ (2) الاستعادة الذاتية أصبحت نهائية بأربعة مصادر: الذاكرة ← القرص ← Supabase ← نسخة القناة المثبتة (pinned) — كل نسخة تصل القناة تُثبّت تلقائياً فتصبح المثبتة دائماً أحدث نسخة، والقناة تعمل حتى لو مُسحت القاعدة ومسح /tmp وتعطل Supabase معاً (وهو بلاغ 2026-12-21: [Errno -2] Name or service not known على Supabase + قاعدة Neon موقوعة + بداية جديدة على الاحتياطية بلا بيانات)؛ (3) حارس استعادة ذاتية كل 15 دقيقة — أي قاعدة فارغة تُستعاد تلقائياً في أي لحظة متأخرة متى توفر أي مصدر (DNS جهز متأخراً / SUPABASE_URL أُصلح لاحقاً / النسخة الأولى وصلت بعد الإقلاع)؛ (4) تنظيف SUPABASE_URL تلقائياً من أخطاء اللصق (اقتباسات/أسطر/https مكرر/مسارات زائدة) + 3 محاولات على DNS عابر + تشخيص عربي صريح مرة واحدة يشرح بالضبط ماذا يُصحّح في Render؛ (5) /dbstatus يعرض حالة Supabase والقناة والحارس. الجلسات المحفوظة تعود مع كل استعادة (pwa_sessions/pwa_remember داخل النسخة منذ v180) فلا يُخرج أحد من التطبيق بعد أي تحول قاعدة. + السابق 68→30→1 بدل مستوى واحد، (2) فك التكرار لم يعد يطوي حسابات بلا تليجرام (جوجل/باسورد) معاً — كانت مفتاح dict واحد None يفقد حسابات حقيقية — ونفس حساب جوجل المكرر يُوحَّد بالبريد، (3) مراجع user_deps تُعاد لكل عمود FK→users فعلي مع حساب مسترجع لأي يتيم قبل الإدراج وتحديث الجلسات والكلمات، (4) صفوف نسخة تالفة/بلا معرف تُتخطى بأمان بدل KeyError. + السابق v254 (ختم 112 — النسخ الاحتياطي من داخل التطبيق بلا فتح تلغرام — بطلب المالك): مركز «💾 النسخ الاحتياطي» الجديد في الإعدادات: تصدير نسخة فورية إلى قناة تلغرام، قائمة النسخ المفهرسة، استعادة أي نسخة بنقرة، وتنزيل ملفها، وزر «فحص النسخ القديمة» يستكشف أرشيف القناة قبل الترقية بمسح خلفي صامت — خمس نقاط API جديدة للمدير فقط (/api/backups وexport وrestore وdownload وscan) وجدول فهرس pwa_backups_index يلتقط كل ملف يصل القناة (يومي/يدوي/لقطة أمان/منشور خارجي) بمعرّف file_id، وكسر كاش السِوِس باسم ceram-pwa-v112. + السابق v234ج (ختم 111 — على أساس v234/ختم 105 حصراً بطلب المالك — بلا أي ما بعده — بلا تغيير APK): خمسة بلاغات من المالك على أساس ختم 110 (v234ب) وحُلّت كلها: (1) سلع الفئات تُحفظ دائماً ولا تضيع بين التحديثات أو تختفي — اللقطة المحلية ceram_inv97_snapshot مفتاحها ثابت بلا إصدار فتبقى عبر تحديثات السِوِس، والقائمة الحية مصدرها الخادم دائماً، وحصر «القراءة فقط» العابر (ختم 97) شُفي داخل الملف نفسه: الإسقاط المبكر ورفض الكتابة يقتصران على غياب الشبكة فعلاً navigator.onLine=false فأول محاولة ناجحة تكسر الحصر عبر netOk — ومراسا bot.py الخادميتان (ختم 110) تبقيان لتشفي أي نسخة قديمة مخبأة؛ (2) بطاقة الطلبات المعلقة صارت مثبتة دائماً على الرئيسية كأزرار الرئيسية والمخزون والفاتورة والمستخدمين: سطر ثابت في الماركب (⏳ جارٍ التحديث) يُستبدل بالعدّ الحي عند وصول /api/stats، ولا تُفرَّغ أبداً حتى بصفر طلبات ولا عند فشل الشبكة، وتبويب 🚚 الطلبات في الشريط السفلي ثابت أصلاً ولم يكن مخفياً بأي شرط؛ (3) الثيم يبقى ثابتاً على آخر اختيار: عند كل دخول كان applyTheme يطبّق theme_mode من الحساب ويكتبه فوق الاختيار المحلي (save=true) فيرجع الثيم لقيمة الخادم — الآن الاختيار المحلي ceram_theme هو السيد (يُطبَّق بلا كتابة)، وقيمة الحساب تُستخدم فقط لأول جهاز بلا اختيار؛ (4+5) النسخ الاحتياطي يثبت حفظ الفئات صراحة: db_export_backup كان يصدّر جدول products كاملاً أصلاً (الأسماء تحمل الفئات)، وأضيف سطر «🏷️ الفئات المحفوظة داخل الملف» بحساب خادمي مطابق لقواعد الواجهة (بادئة أسبق من رمز القياس) في: تسمية /backup اليدوي، وتسمية نسخة القناة اليومية 17:00 واختبارها — فيرى المالك عدّ كل فئة (موتيف/120/60/plante/parquet/pierre/باقي السلع) في كل نسخة. + السابق v234ب (ختم 110 — على أساس v234/ختم 105 حصراً بطلب المالك — بلا أي ما بعده — بلا تغيير APK): بلاغ المالك بعد الرجوع إلى تحديث 105: «قم بإصلاح زر تغيير الفئة لأنه لا يستجيب». التشخيص بالأدلة: لا يوجد زر «تغيير الفئة» في v234 أصلاً — الفئة تُحدد عند الإنشاء من نافذة الإضافة فقط، ونقل سلعة قائمة لفئة أخرى كان يتطلب إعادة تسمية يدوية بحيث يبدأ الاسم ببادئة الفئة (ختم 104)، فبدوا للمالك كأن الزر «لا يستجيب». الجراحة على أساس v234 حصراً: (أ) زر «🏷️ تغيير الفئة» جديد في قائمة ⋮ بجانب كل سلعة (بصلاحية الإدارة مثل تعديل البيانات) يفتح نافذة dlgCat بشرائح الفئات الست (موتيف/120/60/plante/parquet/pierre/باقي السلع بنفس TYPE_LABEL وTYPE_META وستايل .rchip الموجودة) مع عرض الفئة الحالية، والحفظ يعيد تركيب الاسم آمناً (دالة نقية _catStripPrefix تجرّد بادئة الفئة القديمة ثم _catComposeName تركب البادئة الجديدة مع الحفاظ على القياس والمصنع والمسافات، والفئة «باقي السلع» تجرّد البادئة كلياً) ويحفظ عبر نفس بوابة /api/products/edit المجرَّبة بجلب البيانات الكاملة أولاً عند غياب location (سطر v46) وبنفس دلالات الحقول (السعر فارغ يبقى، الحد يُرسل كما هو، palette فارغة بلا تغيير) — الكمية وسجل الحركة لا يمسان إطلاقاً والفئة تتبع تلقائياً من البادئة (typeOfName ختم 104: الفئة أسبق من رمز القياس) فتظهر السلعة في شريحتها الجديدة وتُحسب بوحدتها الصحيحة (قطعة/علبة) تلقائياً؛ (ب) درع خادمي بنفس رقعتي ختم 109 المجربتين في _PWA_HTML_PATCHES (آلية count==1 الآمنة): الإسقاط المبكر ورفض الكتابة يقتصران على غياب الشبكة فعلاً navigator.onLine=false بدل العلم اللاصق من ختم 97 — فينكسر حصر «القراءة فقط» العابر وأول تحميل ناجح يمحو العلم عبر netOk الموجود، فلا يعود زر التغيير يبدو ميتاً بسبب انحصار offline قديم، ومراسيتا الرقعتين موجودتان في pwa.html v234 فالشفاء يطبق فعلياً؛ (ج) PWA_VERSION 105→110 لكسر كاش السِوِس باسم ceram-pwa-v110 فتصل كل التغييرات فوراً بلا انتظار. لا إعادة إدخال لأي شيء من ختمات 106-109. + السابق v234 (ختم 105 — دروع المعمارية الأربع + أيقونة الأحدث في كل المسارات — بلا تغيير APK): من تحليل المفاهيم العشرة (موازنة/CDN/كاش/Rate limit/توسع أفقي/فهرسة/نسخ متماثل/طوابير/Idempotency/مراقبة) نُفِّذت الفجوات الحقيقية: (1) النسخ الاحتياطي التلقائي في كل أنماط التشغيل — كان يقلع في وضع polling فقط وينام في webhook والمحلي، فنُقل إلى post_init فيعمل بنفس موعد 17:00 الجزائر وحارس منع التكرار أينما أقلع البوت؛ (2) مراقبة الاستعلامات البطيئة: مصنع مؤشر يقيس كل execute في الملف (المؤشرات العادية والقاموسية معاً عبر استبدال RealDictCursor بنسخة مراقبة) ويُسجل ما تجاوز العتبة بوسم [SLOW] مع مدته ونصه المختصر — العتبة من SLOW_QUERY_SECONDS (افتراضي 1 ث) فتظهر الفهارس المفقودة قبل الشكوى؛ (3) حد معدل عام على نقاط الكتابة: نافذة منزلقة لكل جلسة/IP على POST /api/* (افتراضي 60/دقيقة من PWA_API_RATE_LIMIT) باستثناء /api/login وOTP اللذين لهما حارس تخمين خاص — الرد 429 برسالة عربية وتنظيف دوري للذاكرة؛ (4) درع Idempotency الخادمي لعمليات الكمية: عمود op_key على transactions بفهرس فريد جزئي (ترحيل IF NOT EXISTS آمن)، التطبيق يولّد UUID مع كل إضافة/إخراج/جرد، والخادم يفحص المفتاح قبل أي كتابة والفهرس الفريد يبطل سباق الإعادة — العملية المرسومة مرتين بضعف الشبكة تسجل مرة واحدة ويرد «سُجلت مسبقاً» بلا خطأ؛ (5) أيقونة الهوية الأحدث في كل المسارات أخيراً: قصاصة نظيفة 512 مكان النسخة القديمة المتضررة الحوافّ التي كانت تُخدم على /icon.png (المانيفست وتثبيت PWA والإشعارات)، والسقوط الافتراضي 192 من الهوية نفسها، وAPP_ICON_URI في الواجهة، وأيقونة Pages icon.jpg، وكسر كاش شامل ?v=105 على روابط الأيقونة والمانيفست، وكاش السِوِس ووركر يتجدد باسم ceram-pwa-v105. ملاحظة: أيقونة APK المثبت تتغير فقط مع بناء APK جديد. + السابق v233 (ختم 104 — أسماء الفئات نظيفة بلا وحدات + فئة pierre + نطاق Palette — بلا تغيير APK): بلاغ المالك: «راك فسدتها بالكامل — أضفت عبارة علب وكرتون في أسماء الفئات وهذا خاطئ، أرجعها مثلما كانت من قبل» + توضيح القواعد: «فئات motif و120/60 وplante تحسب بالقطعة ولا داعي لكتابة الوحدة مع اسم الفئة، وباقي المخزون وparquet تحسب بالعلبة، وفكرة palette لا تنطبق على motif وplante وفقط». الجراحة: (أ) إرجاع كل أسماء الفئات نظيفة بلا أي كلمة وحدة — شرائح فلتر المخزون، شرائح نافذة الإضافة، بطاقات المعالج، أزرار البوت ونصوص خطواته؛ (ب) الوحدات المعروضة: موتيف وplante و120/60 «قطعة» (ختم 102 كان يعرضها «علبة» خطأً)، parquet وpierre «علبة»، الباقي «كرتون» — عرض فقط بلا أي تغيير في تخزين الكميات أو الحسابات أو الفواتير؛ (ج) نطاق Palette: فئتا motif وplante فقط خارج النظام — parquet عادت إليه كاملاً (خيار وحدة Palette في نافذة الكمية، حقل المعامل في الإضافة والتعديل، القائمتان والتعميم)، والحراس الثلاثة في الخادم (إنشاء/تعديل/تطبيق جماعي) يرفضون motif وplante فقط برسائل جديدة؛ (د) فئة جديدة pierre (الرخام): شريحة 🪨 pierre في فلتر المخزون ونوع جديد في الإضافة ببادئة pierre تلقائية ووحدة علب ودخول كامل في Palette والقائمتين والتعميم وقوائم القياسات؛ (هـ) تزويد قواعد القياسات القديمة بقائمة parquet (20/75) وpierre بmarker مستقل لا يمس ما حذفه المدير؛ (و) وحدة نافذة الكمية تعرض «قطعة» لسلع القطع بدل «علبة». + السابق v232 (ختم 103 — لوحة الترحيب الاحترافية + الهوية في كل مكان — بلا تغيير APK): بلاغ المالك: «الهوية الجديدة هي هوية التطبيق الخارجي وتظهر في لوحة الترحيب كصورة احترافية — ولم تظهر في التحديث الأخير بالكامل في أي مكان». الجذر المشخّص: APP_ICON_URI في pwa.html كانت data-URI عتيقة (2×2 بكسل) تُكتب فوق كل مواضع /icon.png عند الإقلاع فتقتل الهوية في كل الأجهزة. الجراحة: APP_ICON_URI صارت القصاصة النظيفة للهوية (التاج والرخام والصناديق بإطارها الذهبي على الكحلي الملكي — بلا خلفية رمادية محيطة وبلا PRODUIT) 192×192 مضمنة في الصفحة نفسها فتصل فوراً على كل خادم وكاش؛ ولوحة الترحيب bootSplash صارت بطاقة احترافية بصورة الهوية الكبيرة 158px بإطار ذهبي وظل ملكي وسطر LE ROI · DE LA CÉRAMIQUE — الصورة مضمنة data-URI فتظهر من أول بكسل بلا شبكة وبلا كاش؛ وسبلاش استعادة الجلسة v94 يعرض صورة الهوية بدل الإيموجي 📦؛ وأيقونة الخدمة /icon.png صارت القصاصة 512×512 (بيان PWA يعلن 512×512 فتطابق التحقق أصبح صحيحاً) وكل سقوطات الهوية وأيقونة صفحات GitHub Pages موحّدة عليها؛ وشعار شاشة الدخول 122px بإطار ذهبي ملكي. + السابق v228 (ختم 99 — بلا تغيير APK): ميزة Palette لتسجيل توريد الشاحنات — وحدة إدخال ثانية بجانب العلبة: «علبة» (السلوك الحالي كما هو تماماً) أو «Palette» (مكتوبة بالإنجليزية كما هي): حقل رقمي يدوي لأي عدد صحيح موجب + اختيارات سريعة 1/2/3، ومعاينة فورية للعلب الناتجة قبل التأكيد. قاعدة البيانات: عمود واحد جديد palette_boxes INTEGER على products بترحيل IF NOT EXISTS الآمن — NULL = بلا معامل محفوظ فلا يُخمّن ولا يُفترض 36، ويُطلب تسجيله قبل أول إضافة بـ Palette؛ المعامل مرتبط بمعرّف السلعة نفسها (مصنعان بسلعتين متشابهتين = معاملان مستقلان، ولا نقل تلقائي بينهما). الخادم مصدر الحقيقة: يقرأ معامل السلعة من القاعدة لحظة العملية ويحسب العلب بنفسه (لا ثقة بالعميل)، ويقبل Palette للإضافة فقط. سجل العمليات يوثّق: المستخدم/السلعة/وحدة الإدخال Palette/العدد/المعامل وقت العملية/الناتج بالعلب/الوقت — والمعامل يُحفظ نصاً في سبب كل حركة فلا يعيد تعديله حساب الحركات القديمة، وتعديل المعامل عبر نفس بوابة تعديل السلع (admin + edit_product). العرض بقي بالعلب وحدةً وحيدة في كل الشاشات (المخزون/البحث/البيع/الفواتير/الجرد/ النواقص/الإحصائيات) وصفر تغيير في أي حساب. التزامن وقفل الصف FOR UPDATE ومنع التكرار v146 والنسخ الاحتياطي كما هي حرفياً. الواجهة: نافذة الإضافة تضيف اختيار وحدة الإدخال + معاينة حية، ونموذجا الإنشاء والتعديل يضيفان حقل المعامل، والوضع بدون إنترنت (ختم 97) كما هو. اختبار: بطارية ختم 99 (15 حالة مطلوبة + التحويل النقي 36/40/48 + انحدار ختم 97 و95/96 كاملاً). السابق v227 (ختم 97 — بلا تغيير APK): تصفح المخزون بدون إنترنت. الختم 100 (v229 — بلا تغيير APK): تحديث ميزة Palette بطلب المالك — عند حفظ عدد العلب في Palette يسأل التطبيق: هل ينطبق هذا المعامل على سلع أخرى من نفس القياس أو نفس المصنع أم لا؟ ورقة اختيار تعرض السلع مقترحةً مجمعة (نفس المصنع من جدول المصانع v115 / نفس القياس من الاسم) مع بحث وتحديد مجموعة، ولا شيء يُطبَّق إلا على ما يحدده المستخدم ويؤكده صراحة (بلا نقل تلقائي أبداً — يبقى قراره ساعياً) عبر نقطة جديدة POST /api/products/palette_apply بنفس بوابتا تعديل السلع (admin + edit_product) وتدقيق صارم (1 إلى 200 سلعة موجودة غير محذوفة) وسجل تدقيق palette_bulk_apply يوثّق المعامل وعدد السلع وأسماءها والوقت — التعديل للعمليات المستقبلية فقط ولا يمس الكميات ولا الحركات. + ختم إضافي: إشعار نظام «تحديث جديد» في قشرة أندرويد أُطفئ نهائياً بطلب المالك — الفحص عند الفتح صامت (مصدر القشرة بلا notifyAvailable) والخادم يخدم بيان النسخة versionCode=900 (أدنى من كل الهواتف 9xx فلا يظهر إشعار أبداً) والنسخة متاحة يدوياً من الإعدادات أو بجانب bot.py — ورفع versionCode مستقبلاً يعيد الإشعار عند الرغبة. الختم 101 (v230 — بلا تغيير APK): إعادة تصميم تدفق Palette بطلب المالك — قائمتان واضحتان: «غير المسجلة» (تُقترح في ورقة التطبيق مجمعةً بنفس المصنع أو نفس القياس وبحث وتحديد مجموعة) و«المكتملة» (سلع لها معامل محفوظ — لا تُقترح مجدداً إطلاقاً وتظهر في قسم مطوي يحفظ بياناتها المسجلة)، وبعد أي تطبيق ناجح تُعاد بنية الورقة من الخادم مباشرة فتنتقل السلع المطبَّقة حياً من المقترحات إلى المكتملة؛ وعند تعديل معامل سلعة مسجلة مسبقاً لا يُطبَّق أي شيء تلقائياً بل يُسأل المستخدم صراحة: هذه السلعة فقط أم تعميم التحديث على جميع سلع المصنع؟ — مع معاينة السلع المتأثرة (معاملها القديم ← الجديد) وتأكيد صريح قبل التعميم، والبديل نفس القياس إن لم يُعرف المصنع من الاسم، والسؤال لا يظهر أصلاً إذا لم تتغير القيمة، وسقف التطبيق الجماعي ارتقى من 200 إلى 500 سلعة لتشمل تعميمات المصانع الكبيرة. + إشعار «تحديث جديد» في قشرة أندرويد: الهاتف الذي أبلغ المالك كان نسخته المثبتة أدنى من 900 فما زال يرى إشعار v900 — بيان النسخة على الخادم صار versionCode=1 أدنى من أي قشرة مثبتة مهما كان إصدارها: صمت مضمون دائماً، والتحديث يبقى يدوياً من الإعدادات أو ملف app_latest.apk، ورفع versionCode مستقبلاً يعيد الإشعار عند الرغبة. الختم 102 (v231 — بلا تغيير APK): هوية بصرية شاملة لتطبيق المخزون الأصلي لشركة Le Roi de la Céramique بطلب المالك — أيقونة الهوية الجديدة (التاج الذهبي والرخام وصناديق التخزين على الكحلي الملكي) تصبح الشعار المضمّن الذي يسبق كل شيء (شاشة الدخول والهيدر وبيان PWA وشارات الإشعارات) وتُحدَّث فوراً على كل الأجهزة بلا كاش، وملف icon.jpg الجديد يرفع مع حزمة Pages؛ والألوان على نهج الهوية في كل الواجهة: الكحلي الملكي للهيدر والأزرار والعلامة والذهبي لللمسات والخطوط الذهبية بدل البنفسجي المؤقت. + فئات العلب فقط: motif وplante (وparquet الجديدة) تُدار بالعلب ولا تدخل نظام Palette إطلاقاً — خيار Palette يختفي من نافذة الكمية لسلعها، وحقلا المعامل في الإضافة والتعديل يخفيان حيّاً مع الاسم، وورقة المقترحات والتعميم يستبعدنها كلياً، والخادم يرفض تسجيل معامل أو تطبيقاً جماعياً عليها بأسمائها، والوحدة المعروضة لها «علبة». + فئة جديدة parquet (الأرضيات الخشبية) تُضاف يدوياً من المخزون الشامل: شريحة 🪵 parquet في فلتر المخزون ونوع جديد في نافذة الإضافة ببادئة parquet ووحدة علب — السلع تُنشأ باسمها أو تُنقل إليها بإعادة التسمية من تعديل السلعة، وتُحفظ وتُعرض بالعلب فقط
 # (v172 = تصحيح بلاغا المالك: إلغاء تبويب «المعلقة» الثاني (كان زراً مكرراً لنفس الخدمة) — الاكتفاء ببطاقة «الطلبات المعلقة» الأصلية المثبتة منذ v170 ولا تختفي حتى بصفر طلبات + كبت دائم لحوار «تحديث جديد» عبر localStorage بدل الكبت الجلسي + إسكات إشعار «تحديث 56» المتكرر بضبط app_version.json إلى 55 (الحزمة متاحة يدوياً). السجل في CHANGELOG.md
 # (v171 = «تبويب «⏳ المعلقة» ثابت في صف التبويبات مثل الرئيسية/المخزون/الطلبات/المستخدمين (يفتح شاشة الطلبات على مقطع المعلقة مباشرة، وبصلاحية admin/pending/supply_order، وتمييز إضاءة مستقل عن تبويب الطلبات) + قياسات ومصانع إضافة السلعة متقابلة: شبكة 2-3 بالسطر على الهاتف و4-5 على السطح بدل القائمة العمودية الطويلة» — السجل في CHANGELOG.md
 # (v170 = «عودة تفاصيل السلعة من سجل الحركة + بطاقة الطلبات المعلقة ذاتية الشفاء (نهاية اختفائها دقائق ثم عودتها: مراقب DOM يعيدها فوراً وتثبيت أزرار الطلبات للمالك حتى مع خريطة صلاحيات ناقصة لحظياً) + قمع النقرة التي تلي الضغطة المطوّلة (الإلغاء يبقى للمطوّلة وحدها) + فحص إصدار الخادم عند كل عودة للتطبيق — التحديثات القادمة كلها مباشرة دون نسخة APK» — السجل في CHANGELOG.md
@@ -13572,7 +15045,30 @@ _PWA_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")   # v41: فلاتر التوا
 # وتُخزن في القاعدة روابط نصية صغيرة بدل BYTEA ضخم — عمر حصة Neon يطول.
 # بلا مفاتيح (متغيرات البيئة) = الوضع القديم تماماً (التخزين في القاعدة) —
 # رجعة فورية: احذف المفتاحين أو اجعل SUPABASE_OFF=True.
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+def _supabase_url_clean(raw):
+    """ختم 114: تنظيف قيم SUPABASE_URL الملصوقة يدوياً في Render.
+    أخطاء اللصق الشائعة (اقتباسات محيطية، مسافات/أسطر مخفية، «https://https://»،
+    مسار /rest/v1 زائد، غياب المخطط) تُنتج نطاقاً لا يُحلّ — وهو بالضبط بلاغ
+    [Errno -2] Name or service not known الذي أسقط كل النسخ السحابية والاستعادة.
+    التنظيف آمن: رابط سليم لا يتغير فيه حرف واحد."""
+    _s = str(raw or "").strip().strip('"').strip("'").strip()
+    _s = re.sub(r"\s+", "", _s)
+    _m = re.match(r"(?i)^(https?://)+(.*)$", _s)
+    if _m:
+        _s = _m.group(1).lower() + _m.group(2)
+    elif _s and not _s.startswith("//"):
+        _s = "https://" + _s
+    _s = _s.rstrip("/")
+    _m = re.match(r"(?i)^(https?)://(.+)$", _s)
+    if _m:
+        _s = _m.group(1).lower() + "://" + _m.group(2).split("/")[0].lower()
+    return _s
+
+
+SUPABASE_URL = _supabase_url_clean(os.getenv("SUPABASE_URL", ""))
+if SUPABASE_URL != str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/") and SUPABASE_URL:
+    logging.warning("[SUPABASE][ختم 114] SUPABASE_URL حُدِّث تلقائياً بعد التنظيف: "
+                    + SUPABASE_URL + " — إن كان الأصلي مقصوداً صحّحه في Render")
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
 SUPABASE_BUCKET = (os.getenv("SUPABASE_BUCKET", "media").strip() or "media")
 SUPABASE_OFF = False                    # مفتاح تراجع يدوي — True يوقف الرفع للتخزين السحابي
@@ -13587,8 +15083,43 @@ def _supabase_enabled():
     return bool(SUPABASE_URL and SUPABASE_SERVICE_KEY and not SUPABASE_OFF)
 
 
+# ختم 114: صحة آخر نداء Supabase — يغذّي /dbstatus والتشخيص الصريح مرة واحدة
+_SUPA_HEALTH = {"ok": None, "host": "", "err": "", "at": 0.0, "diagnosed": False}
+
+
+def _supabase_note_health(ok, err=""):
+    """ختم 114: توثيق صحة Supabase + تشخيص عربي صريح مرة واحدة عند فشل DNS
+    — بدل تكرار «Name or service not known» صامتاً في كل دورة نسخ."""
+    try:
+        _SUPA_HEALTH["ok"] = bool(ok)
+        _SUPA_HEALTH["err"] = str(err)[:160]
+        _SUPA_HEALTH["at"] = time.time()
+        _SUPA_HEALTH["host"] = (SUPABASE_URL.split("://")[1]
+                                 if "://" in SUPABASE_URL else SUPABASE_URL)
+    except Exception:
+        return
+    if not ok and not _SUPA_HEALTH["diagnosed"]:
+        _SUPA_HEALTH["diagnosed"] = True
+        _advice = ("[SUPABASE][ختم 114] تعذّر الوصول إلى «" + str(_SUPA_HEALTH["host"]) + "» — "
+                   + str(err)[:120] + "\n   👉 راجع متغير SUPABASE_URL في Render: يجب أن يكون "
+                   "https://xxxxxxxx.supabase.co (بلا مسار ولا اقتباسات ولا أسطر) "
+                   "و SUPABASE_SERVICE_KEY مفتاح service_role.\n   ✅ حتى إصلاحه: كل نسخة "
+                   "تُثبَّت في قناة تلغرام والاستعادة الذاتية تنجو بالقناة ولو مات Supabase كلياً (ختم 114).")
+        try:
+            import socket as _sock
+            _sock.getaddrinfo(str(_SUPA_HEALTH["host"]), 443)
+            logging.warning(_advice + "\n   (النطاق يُحلّ محلياً — العطل في الخدمة نفسها أو في المفتاح)")
+        except Exception:
+            logging.warning(_advice + "\n   (النطاق لا يُحلّ — القيمة نفسها غير صحيحة غالباً)")
+
+
 def _supabase_request(method, path, data=None, content_type=None, timeout=25, upsert=False):
+    """ختم 114: نفس العقد القديم حرفياً + 3 محاولات على أعطال DNS/شبكة عابرة
+    (الإقلاع على Render قد يسبق جهوزية DNS فكانت أول قائمة نسخ سحابية تفشل
+    دائماً) + توثيق الصحة للتشخيص. رموز HTTP (401/409/…) لا تُعاد أبداً."""
     import urllib.request as _ur
+    import urllib.error as _ue
+    import socket as _sock
     req = _ur.Request(SUPABASE_URL + path, data=data, method=method)
     req.add_header("Authorization", "Bearer " + SUPABASE_SERVICE_KEY)
     req.add_header("apikey", SUPABASE_SERVICE_KEY)
@@ -13596,8 +15127,29 @@ def _supabase_request(method, path, data=None, content_type=None, timeout=25, up
         req.add_header("Content-Type", content_type)
     if upsert:
         req.add_header("x-upsert", "true")
-    with _ur.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    _delays = (0.0, 1.5, 3.0)
+    for _i, _d in enumerate(_delays):
+        if _d:
+            time.sleep(_d)
+        try:
+            with _ur.urlopen(req, timeout=timeout) as resp:
+                _supabase_note_health(True)
+                return resp.read()
+        except _ue.HTTPError as _he:
+            _supabase_note_health(False, "HTTP " + str(_he.code) + " on " + path)
+            raise
+        except Exception as _ne:
+            _dns = (isinstance(getattr(_ne, "reason", None), _sock.gaierror)
+                    or isinstance(_ne, _sock.gaierror)
+                    or ("Name or service not known" in str(_ne))
+                    or ("Errno -2" in str(_ne)) or ("Errno -3" in str(_ne))
+                    or ("name resolution" in str(_ne)))
+            if _i == len(_delays) - 1:
+                _supabase_note_health(False, str(_ne))
+                raise
+            logging.warning("[SUPABASE][ختم 114] " + path.split("?")[0][:60]
+                            + " — المحاولة " + str(_i + 1) + "/3 فشلت"
+                            + (" (DNS)" if _dns else "") + ": " + str(_ne)[:110])
 
 
 def _supabase_public_url(path):
@@ -13704,6 +15256,251 @@ def _supabase_ping():
         logging.info("[SUPABASE] weekly keepalive ping sent")
     except Exception as e:
         logging.warning("[SUPABASE] keepalive ping failed: " + str(e))
+
+
+# ─────────────────────────────────────────────────────────────
+#  v253 — نسخ احتياطي سحابي دائم + استعادة ذاتية كاملة بلا تدخل
+# ─────────────────────────────────────────────────────────────
+#  المشكلة الموثقة: /tmp على Render يُمحى مع كل نشر جديد، فكانت
+#  الاستعادة التلقائية بعد التبديل للقاعدة الاحتياط تفشل عندما لا
+#  تجد نسخة — وتبقى القاعدة فارغة بلا مستخدمين ولا روابط Google،
+#  فيظهر سؤال «الربط بحساب قديم» عند كل دخول Google.
+#  الحل: كل نسخة تُرفع أيضاً إلى Supabase Storage (المفاتيح موجودة
+#  أصلاً — صفر متغيرات جديدة)، وعند أي قاعدة فارسة يجلب التطبيق آخر
+#  نسخة سحابية ويستوردها وحده: سلع + مستخدمين + كلمات دخول + روابط
+#  Google + جلسات. بلا مفاتيح Supabase: كل شيء يعمل كالسابق حرفياً.
+_SUPA_BACKUP_DIR = "backups"
+_SUPA_BACKUP_KEEP = 14                    # نحفظ آخر 14 نسخة سحابية فقط
+_SUPA_BACKUP_MAX = 48 * 1024 * 1024       # نفس حارس حجم القناة
+
+
+def _backup_cloud_enabled():
+    return _supabase_enabled()
+
+
+# ختم 115: علم «السحابة غير قابلة للوصول» — فشل الوصول (DNS/اسم مضيف/شبكة)
+# ليس دليلاً على عدم وجود نسخ احتياطية، فلا يُقال «لا نسخ» بسببه أبداً
+_CLOUD_UNREACHABLE = ""
+
+
+def _is_dns_error(e):
+    """ختم 115: هل هذا فشل وصول (DNS/اسم مضيف) وليس غياب نسخ؟"""
+    _s = str(e)
+    return ("Name or service not known" in _s
+            or "Temporary failure in name resolution" in _s
+            or "gaierror" in _s
+            or "[Errno -2]" in _s
+            or "[Errno -3]" in _s
+            or "getaddrinfo" in _s
+            or "Name or service" in _s)
+
+
+def _backup_cloud_list():
+    """ملفات النسخ السحابية مرتبة الأحدث أولاً (مجلد backups/ + جذر الدلو)."""
+    out = []
+    for _prefix in (_SUPA_BACKUP_DIR + "/", ""):
+        try:
+            body = json.dumps({"prefix": _prefix, "limit": 100,
+                               "sortBy": {"column": "name", "order": "descending"}}).encode("utf-8")
+            raw = _supabase_request("POST", "/storage/v1/object/list/" + SUPABASE_BUCKET,
+                                    data=body, content_type="application/json", timeout=20)
+            for _it in (json.loads(raw.decode("utf-8")) or []):
+                _nm = str((_it or {}).get("name") or "")
+                if not _nm.endswith(".json") or "backup" not in _nm.lower():
+                    continue
+                out.append((_SUPA_BACKUP_DIR + "/" + _nm) if _prefix else _nm)
+        except Exception as e:
+            # ختم 115: فصل واضح — فشل الوصول ≠ لا نسخ
+            if _is_dns_error(e):
+                global _CLOUD_UNREACHABLE
+                _CLOUD_UNREACHABLE = "DNS/اسم المضيف (Supabase)"
+                logging.warning("[BACKUP][ختم 115] تعذر الوصول لخدمة السحابة ("
+                                + (_prefix or "root") + "): " + str(e)[:120]
+                                + " — هذا فشل وصول وليس دليلاً على غياب النسخ")
+            else:
+                logging.warning("[BACKUP][v253] cloud list (" + (_prefix or "root") + ") failed: " + str(e)[:120])
+
+    def _bkey(_p):
+        _m = re.search(r"(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})", _p)
+        return _m.group(1) if _m else ""
+
+    out.sort(key=_bkey, reverse=True)
+    return out
+
+
+def _backup_cloud_prune():
+    """حذف النسخ السحابية الأقدم من آخر _SUPA_BACKUP_KEEP — لا فشل يكسر شيئاً."""
+    try:
+        for _old in _backup_cloud_list()[_SUPA_BACKUP_KEEP:]:
+            try:
+                _supabase_request("DELETE", "/storage/v1/object/" + SUPABASE_BUCKET + "/" + _old,
+                                  timeout=20)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _backup_cloud_upload(file_bytes, filename):
+    """رفع نسخة JSON إلى Supabase Storage — دائمة عبر عمليات إعادة النشر
+    (بخلاف /tmp). الفشل لا يكسر نسخة القرص/القناة أبداً، وبلا مفاتيح
+    Supabase يعود الوصول صامتاً كالسابق حرفياً."""
+    if not file_bytes or not _backup_cloud_enabled():
+        return False
+    if len(file_bytes) > _SUPA_BACKUP_MAX:
+        logging.warning("[BACKUP][v253] cloud upload skipped — أكبر من الحد: " + str(len(file_bytes)))
+        return False
+    _fn = str(filename or "")
+    if not _fn.endswith(".json"):
+        _fn += ".json"
+    _path = _SUPA_BACKUP_DIR + "/" + _fn
+    try:
+        _supabase_ensure_bucket()
+        _supabase_request("POST", "/storage/v1/object/" + SUPABASE_BUCKET + "/" + _path,
+                          data=file_bytes, content_type="application/json",
+                          upsert=True, timeout=90)
+        logging.info("[BACKUP][v253] cloud upload ok: " + _path
+                     + " (" + str(len(file_bytes)) + " bytes)")
+        _backup_cloud_prune()
+        return True
+    except Exception as e:
+        logging.warning("[BACKUP][v253] cloud upload failed (غير مؤثر): " + str(e)[:150])
+        return False
+
+
+def _restore_latest_from_cloud():
+    """جلب آخر نسخة سحابية صالحة (سلع > 0) — يعيد dict أو None بسرعة وهدوء.
+    الملفات الفارغة/التالفة تُتخطى وتجُرَّب التي قبلها — لا توقف ولا ضرر."""
+    if not _backup_cloud_enabled():
+        return None
+    try:
+        for _path in _backup_cloud_list():
+            try:
+                raw = _supabase_request(
+                    "GET", "/storage/v1/object/authenticated/" + SUPABASE_BUCKET + "/" + _path,
+                    timeout=60)
+                data = json.loads(raw.decode("utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("products"), list) \
+                        and len(data.get("products")) > 0:
+                    logging.info("[BACKUP][v253] cloud restore source: " + _path
+                                 + " — " + str(len(data.get("products"))) + " سلعة، تاريخ "
+                                 + str(data.get("date", "?"))[:16])
+                    return data
+                logging.warning("[BACKUP][v253] cloud file skipped (فارغة/غير صالحة): " + _path)
+            except Exception as _e:
+                logging.warning("[BACKUP][v253] cloud file failed (" + _path + "): " + str(_e)[:100])
+        logging.info("[BACKUP][v253] لا نسخ سحابية متاحة للاستعادة بعد")
+    except Exception as e:
+        # ختم 115: فشل الوصول للسحابة لا يعني غياب النسخ — رسالة صريحة مفصولة
+        global _CLOUD_UNREACHABLE
+        if _is_dns_error(e):
+            _CLOUD_UNREACHABLE = "DNS/اسم المضيف (Supabase)"
+            logging.warning("[BACKUP][ختم 115] تعذر الوصول للنسخ السحابية (DNS/اسم المضيف): "
+                            + str(e)[:120] + " — لن تُعتبر القاعدة بلا نسخ بسببه؛ "
+                            "حارس الاستعادة يعيد المحاولة كل 15 دقيقة")
+        else:
+            logging.warning("[BACKUP][v253] cloud restore scan failed: " + str(e)[:150])
+    return None
+
+
+async def _restore_latest_from_channel(bot=None):
+    """ختم 114: آخر سلاح للاستعادة — نسخة القناة المثبتة (pinned).
+    تلغرام لا يتيح للبوت مسح أرشيف القناة، لكن getChat يعيد «الرسالة المثبتة»
+    وكل نسخة تُرسل للقناة تُثبَّت تلقائياً (ختم 114) فتكون المثبتة دائماً أحدث
+    نسخة. هذا المصدر يعمل حتى لو: مُسحت القاعدة، ومسح /tmp بالنشر الجديد،
+    وتعطل Supabase كلياً — لأنه يعتمد على api.telegram.org فقط. يعيد dict أو None بهدوء."""
+    if not BACKUP_CHANNEL_ID:
+        return None
+    try:
+        if bot is None:
+            from telegram import Bot as _Bot
+            async with _Bot(BOT_TOKEN) as _b:
+                return await _restore_latest_from_channel(_b)
+        _chat = await bot.get_chat(BACKUP_CHANNEL_ID)
+        _pm = getattr(_chat, "pinned_message", None)
+        if _pm is None:
+            logging.info("[BACKUP][ختم 114] لا رسالة مثبتة في قناة النسخ الاحتياطي بعد — "
+                         "أول نسخة قادمة ستُثبَّت تلقائياً")
+            return None
+        _doc = getattr(_pm, "document", None)
+        _fn = str(getattr(_doc, "file_name", "") or "")
+        if _doc is None or not _fn.lower().endswith(".json") or "backup" not in _fn.lower():
+            logging.warning("[BACKUP][ختم 114] الرسالة المثبتة ليست نسخة احتياطية ("
+                            + (_fn or "بلا ملف") + ") — إن فُكّت يدوياً فثبّت أحدث رسالة نسخة من جديد")
+            return None
+        _tf = await _doc.get_file()
+        raw = await _tf.download_as_bytearray()
+        data = json.loads(bytes(raw).decode("utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("products"), list) \
+                and len(data.get("products")) > 0:
+            logging.info("[BACKUP][ختم 114] استعادة من نسخة القناة المثبتة: " + _fn
+                         + " — " + str(len(data.get("products"))) + " سلعة، تاريخ "
+                         + str(data.get("date", "?"))[:16])
+            return data
+        logging.warning("[BACKUP][ختم 114] نسخة القناة المثبتة فارغة/غير صالحة: " + _fn)
+    except Exception as e:
+        logging.warning("[BACKUP][ختم 114] استعادة القناة فشلت (غير مؤثرة): " + str(e)[:150])
+    return None
+
+
+def _run_coro_sync(coro, timeout=120):
+    """ختم 114: تشغيل كوروتين من سياق متزامن بأمان في كل الحالات:
+    بلا حلقة في هذا الخيط → asyncio.run مباشرة؛ داخل حلقة قائمة
+    (خيط طلب ويب أو استدعاء من كوروتين) → خيط جانبي قصير بعيد عن الحلقة."""
+    _in_loop = False
+    try:
+        asyncio.get_running_loop()
+        _in_loop = True
+    except RuntimeError:
+        _in_loop = False
+    if not _in_loop:
+        try:
+            return asyncio.run(asyncio.wait_for(coro, timeout))
+        except Exception:
+            return None
+    import concurrent.futures as _cf
+    with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
+        _fut = _ex.submit(lambda: asyncio.run(asyncio.wait_for(coro, timeout)))
+        try:
+            return _fut.result(timeout=timeout + 30)
+        except Exception:
+            return None
+
+
+def _restore_latest_from_channel_sync():
+    """ختم 114: النسخة المتزامنة لاستعادة القناة — تُستدعى من مسارات
+    v252/الإقلاع المتزامنة (_try_failover_to_backup و main)."""
+    try:
+        return _run_coro_sync(_restore_latest_from_channel())
+    except Exception as _e:
+        logging.warning("[BACKUP][ختم 114] channel restore sync failed: " + str(_e)[:120])
+        return None
+
+
+def _restore_source_chain():
+    """v253: أفضل مصدر استعادة متاح: الذاكرة → القرص → السحابة.
+    تُستخدم في كل مواضع الاستعادة التلقائية (الإقلاع/التبديل/الاحتياطية)."""
+    _src = _last_backup_data
+    if _src and len(_src.get("products", [])) > 0:
+        return _src
+    try:
+        _src = _load_backup_from_disk()
+    except Exception:
+        _src = None
+    if _src and len(_src.get("products", [])) > 0:
+        return _src
+    _src = _restore_latest_from_cloud()
+    if _src and len(_src.get("products", [])) > 0:
+        return _src
+    # ختم 114: آخر مصدر — نسخة القناة المثبتة (تعمل حتى بلا Supabase ولا قرص ولا ذاكرة)
+    try:
+        _src = _restore_latest_from_channel_sync()
+    except Exception:
+        _src = None
+    if _src and len(_src.get("products", [])) > 0:
+        return _src
+    return None
+
 
 # أسباب عملية جاهزة بنقرة واحدة — موحّدة بين البوت والتطبيق (تُرسل عبر /api/status)
 PWA_REASONS = {
@@ -13942,6 +15739,23 @@ CREATE TABLE IF NOT EXISTS pwa_login_log (
   ip TEXT,
   at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- ═══ v240 (ختم 117): الجرد الفعلي الشامل — تتبع ما تم جرده وما تبقى ═══
+-- صف لكل سلعة عند آخر جرد فعلي لها: مَن جردها ومتى وما الكمية المضبوطة
+-- والفارق عن الكمية المسجلة قبل الضبط. الجولة الحالية تُحدد بطابع زمني
+-- في app_settings (مفتاح stocktake_started_at) — السلعة «مُجرَدة في هذه
+-- الجولة» إن كان counted_at ≥ بداية الجولة، وإلا فهي في قائمة «لم تُجرد».
+-- لا حذف ولا DROP — بيانات الجرد التاريخية تبقى للعرض فقط.
+CREATE TABLE IF NOT EXISTS pwa_stocktake (
+    product_id      INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+    counted_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    counted_by      INTEGER,
+    counted_by_name VARCHAR(200),
+    counted_qty     INTEGER NOT NULL,
+    prev_qty        INTEGER,
+    diff_qty        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pwa_stocktake_at ON pwa_stocktake (counted_at DESC);
 """
 
 _pwa_html_cache = {"mtime": None, "body": None}
@@ -20337,20 +22151,15 @@ _PWA_V146_JS = r'''/* ═══════════════════�
   var panel = null, panelList = null;
   function ensurePanel() {
     if (panel) return;
-    panel = document.createElement("div");
+    panel = document.createElement("dialog");
     panel.id = "v146dupPanel";
-    panel.style.cssText = "position:fixed;inset:0;background:rgba(15,44,77,.55);z-index:99998;display:none;align-items:center;justify-content:center;padding:16px";
-    panel.innerHTML = '<div style="background:#fff;border-radius:14px;max-width:430px;width:100%;max-height:82vh;overflow-y:auto;padding:16px">'
-      + '<div class="dh">⚠️ الحركات المكررة المحتملة</div>'
-      + '<div class="db"><p class="v146hint">حركات متطابقة (نفس السلعة والنوع والكمية) — لنفس العضو أو أكثر — داخل نصف ساعة، آخر 7 أيام. ألغِ الزائدة فيختفي أثرها كلياً وترجع الكمية كما كانت كأنها لم تُسجَّل.</p>'
+    panel.innerHTML = '<div class="dh">⚠️ الحركات المكررة المحتملة</div>'
+      + '<div class="db"><p class="v146hint">حركات متطابقة (نفس السلعة والنوع والكمية) من أكثر من عضو داخل نصف ساعة — آخر 7 أيام. ألغِ الزائدة فيختفي أثرها كلياً وترجع الكمية كما كانت كأنها لم تُسجَّل.</p>'
       + '<div id="v146dupList"></div>'
-      + '<button type="button" class="btn gray" id="v146dupClose" style="margin-top:10px">إغلاق</button></div></div>';
+      + '<button type="button" class="btn gray" id="v146dupClose" style="margin-top:10px">إغلاق</button></div>';
     document.body.appendChild(panel);
-    panel.addEventListener("click", function (ev) {
-      if (ev.target === panel) panel.style.display = "none";
-    });
     panel.querySelector("#v146dupClose").addEventListener("click", function () {
-      panel.style.display = "none";
+      try { panel.close(); } catch (e) {}
     });
     panelList = panel.querySelector("#v146dupList");
   }
@@ -20398,7 +22207,7 @@ _PWA_V146_JS = r'''/* ═══════════════════�
   function openPanel() {
     ensurePanel();
     panelList.innerHTML = '<p id="v146empty">جارِ البحث…</p>';
-    panel.style.display = "flex";
+    try { panel.showModal(); } catch (e) {}
     api("/api/movements/duplicates", { noCache: true })
       .then(renderClusters)
       .catch(function (e) {
@@ -21712,7 +23521,22 @@ _PWA_HTML_PATCHES = (
      '/* v209: كشف APK الاحتياطي — UA الـWebView يحمل «; wv)» عند غياب AndroidBridge */\n$("#btnGoogle").addEventListener("click", () => {\n  const isApk = !!(window.AndroidBridge || /;\\s*wv\\)/.test(navigator.userAgent || ""));\n  const app = isApk ? "?app=1" : (window.CERAM_PAGES ? "?pg=1" : "");\n  location.href = (window.CERAM_API_ROOT || "") + "/api/auth/google/start" + app;\n});'),
     # 80) v125: عودة Google إلى نسخة Pages — استبدال رمز OT بجلسة كاملة قبل الإقلاع
     ('/* ─── إقلاع ─── */\n(async function boot() {',
-     '/* ─── v125 Pages: عودة Google برمز OT → جلسة كاملة ─── */\n(async function pagesGoogleReturn() {\n  try {\n    const q = new URLSearchParams(location.search);\n    /* v166: الإصلاح الجذري — الخادم يعيد برمز «?google=ot=XXX» وURLSearchParams\n    يقرأ القيمة «ot=XXX» كاملة، فكان الفحص القديم (=== "ot") يفشل دائماً ويُهمل\n    الرمز صامتاً → عودة لشاشة الدخول بدل الفتح المباشر. الآن كل الصيغ تعمل */\n    var gRaw = q.get("google") || "";\n    var ot = "";\n    if (gRaw.indexOf("ot=") === 0) ot = gRaw.slice(3);\n    else if (gRaw === "ot") ot = q.get("ot") || "";\n    if (!ot) return;\n    try { history.replaceState(null, "", location.pathname); } catch (eH) {}\n    const d = await api("/api/auth/google/ot", { noKick: true, method: "POST",\n      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ot: ot }) });\n    if (d.join) { showGoogleJoin(d.name || "", d.email || "", d.ot || ""); return; }\n    if (d.sess) { try { localStorage.setItem("ceram_sess", String(d.sess)); } catch (eS) {} }\n    if (d.remember) remSave(d.remember, (d.user && d.user.name) || "");\n    const me = await api("/api/me", { noCache: true });\n    showApp(me);\n  } catch (eG) {\n    try {\n      showLogin(false);\n      const errG = $("#loginErr");\n      if (errG) { errG.textContent = eG.message || "تعذّر إتمام الدخول بحساب Google — أعد المحاولة."; errG.style.display = "block"; }\n    } catch (eG2) {}\n  }\n})();\n\n/* ─── v165: نافذة Google الثانية — ربط حساب قائم بإثبات الملكية أو طلب انضمام جديد ─── */\nwindow.showGoogleJoin = function (gName, gEmail, gOt) {\n  try { history.replaceState(null, "", location.pathname); } catch (eH3) {}\n  var old = document.getElementById("gjoinOverlay"); if (old) old.remove();\n  var busy = false;\n  var ov = document.createElement("div"); ov.id = "gjoinOverlay";\n  ov.style.cssText = "position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147482000;background:rgba(15,18,25,.55);display:flex;align-items:center;justify-content:center;padding:16px;direction:rtl";\n  var card = document.createElement("div");\n  card.style.cssText = "background:var(--card,#fff);color:var(--tx,#23272f);border-radius:18px;box-shadow:0 18px 50px rgba(0,0,0,.35);max-width:430px;width:100%;padding:22px;font-family:inherit;max-height:92vh;overflow:auto";\n  var errEl = document.createElement("div");\n  errEl.style.cssText = "color:#d83a3a;font-weight:700;font-size:13px;margin-top:10px;display:none;white-space:pre-wrap";\n  function showErr(m) { errEl.textContent = m || ""; errEl.style.display = m ? "block" : "none"; }\n  function mkBtn(txt, bg, fg) {\n    var b = document.createElement("button"); b.type = "button"; b.textContent = txt;\n    b.style.cssText = "display:block;width:100%;border:0;border-radius:12px;padding:12px 16px;margin-top:10px;font-size:14px;font-weight:800;color:" + fg + ";background:" + bg + ";font-family:inherit;cursor:pointer;text-align:center";\n    return b;\n  }\n  function mkInp(ph, type) {\n    var i = document.createElement("input"); i.type = type || "text"; i.placeholder = ph; i.autocomplete = "off";\n    i.style.cssText = "display:block;width:100%;box-sizing:border-box;border:1px solid rgba(120,120,120,.35);border-radius:10px;padding:11px 12px;margin-top:10px;font-size:14px;font-family:inherit;background:var(--bg,#f4f6fb);color:var(--tx,#23272f)";\n    return i;\n  }\n  var root = (window.CERAM_API_ROOT || "");\n  var title = document.createElement("div"); title.textContent = "🔗 ربط أو انضمام بحساب Google";\n  title.style.cssText = "font-size:17px;font-weight:900";\n  var mail = document.createElement("div");\n  mail.textContent = "البريد: " + (gEmail || "") + (gName ? " — " + gName : "");\n  mail.style.cssText = "font-size:13px;opacity:.75;margin-top:4px";\n  var lead = document.createElement("div"); lead.textContent = "هل لديك حساب سابق في Le Roi Ceramique؟ اربط بريدك بحسابك الحقيقي، أو أرسل طلب انضمام جديد."; lead.style.cssText = "font-size:13.5px;line-height:1.7;margin-top:10px";\n  card.appendChild(title); card.appendChild(mail); card.appendChild(lead);\n  var linkBox = document.createElement("div"); linkBox.style.display = "none";\n  var uInp = mkInp("اسم الدخول القديم (اسم المستخدم)"), pInp = mkInp("كلمة المرور القديمة", "password");\n  var bClaim = mkBtn("تحقق واربط وادخل", "#e05d4b", "#fff");\n  linkBox.appendChild(uInp); linkBox.appendChild(pInp); linkBox.appendChild(bClaim);\n  var roleBox = document.createElement("div"); roleBox.style.display = "none";\n  var ROLES = [["seller", "🛍 بائع"], ["stock", "📦 عامل مخزون"], ["external", "🚚 بائع خارجي"], ["customer", "🤝 عميل"]];\n  ROLES.forEach(function (r) {\n    var b = mkBtn(r[1], "rgba(88,101,242,.14)", "var(--tx,#23272f)");\n    b.addEventListener("click", function () {\n      if (busy) return; busy = true; showErr("");\n      fetch(root + "/api/auth/google/join", { method: "POST", credentials: "omit",\n        headers: { "Content-Type": "application/json" },\n        body: JSON.stringify({ ot: gOt, role: r[0] }) })\n        .then(function (x) { return x.json(); })\n        .then(function (d) {\n          busy = false;\n          if (d && d.ok) {\n            card.textContent = "";\n            var ok1 = document.createElement("div");\n            ok1.textContent = "✅ " + (d.message || "تم استلام طلبك — بانتظار موافقة الإدارة.");\n            ok1.style.cssText = "font-size:14px;font-weight:800;line-height:1.9";\n            var ok2 = document.createElement("div");\n            ok2.textContent = "بعد موافقة الإدارة اضغط «دخول بحساب Google» من جديد وستدخل مباشرة.";\n            ok2.style.cssText = "font-size:12.5px;opacity:.8;margin-top:8px;line-height:1.8";\n            card.appendChild(ok1); card.appendChild(ok2);\n            var ok3 = mkBtn("حسناً", "#5865f2", "#fff");\n            ok3.addEventListener("click", function () { ov.remove(); });\n            card.appendChild(ok3);\n          } else showErr((d && d.error) || "تعذّر إرسال الطلب — أعد المحاولة.");\n        })\n        .catch(function () { busy = false; showErr("تعذّر الاتصال بالخادم — تحقق من الشبكة."); });\n    });\n    roleBox.appendChild(b);\n  });\n  var bLink = mkBtn("عندي حساب سابق — اربط بريدك بحسابك الحقيقي", "#5865f2", "#fff");\n  var bJoin = mkBtn("ليس لدي حساب — طلب انضمام جديد", "rgba(88,101,242,.14)", "var(--tx,#23272f)");\n  bLink.addEventListener("click", function () {\n    roleBox.style.display = "none"; bJoin.style.display = "none";\n    linkBox.style.display = "block"; bLink.style.display = "none"; uInp.focus();\n  });\n  bJoin.addEventListener("click", function () {\n    linkBox.style.display = "none"; bLink.style.display = "none";\n    roleBox.style.display = "block"; bJoin.style.display = "none";\n  });\n  bClaim.addEventListener("click", function () {\n    if (busy) return; busy = true; showErr("");\n    fetch(root + "/api/auth/google/claim", { method: "POST", credentials: "omit",\n      headers: { "Content-Type": "application/json" },\n      body: JSON.stringify({ ot: gOt, username: uInp.value, password: pInp.value }) })\n      .then(function (x) { return x.json(); })\n      .then(function (d) {\n        if (d && d.ok && d.sess) {\n          try { localStorage.setItem("ceram_sess", String(d.sess)); } catch (eS) {}\n          return api("/api/me", { noCache: true }).then(function (me) {\n            ov.remove(); showApp(me);\n          }, function () { busy = false; showErr("تم الربط لكن تعذّر إكمال الدخول — أعد المحاولة."); });\n        }\n        busy = false; showErr((d && d.error) || "تعذّر الربط — تأكد من البيانات.");\n      })\n      .catch(function () { busy = false; showErr("تعذّر الاتصال بالخادم — تحقق من الشبكة."); });\n  });\n  card.appendChild(bLink); card.appendChild(bJoin); card.appendChild(linkBox); card.appendChild(roleBox); card.appendChild(errEl);\n  ov.addEventListener("click", function (e) { if (e.target === ov) ov.remove(); });\n  ov.appendChild(card); document.body.appendChild(ov);\n};\n(async function pagesGoogleJoinParam() {\n  try {\n    var q = new URLSearchParams(location.search);\n    var g = q.get("google") || "";\n    if (g === "join") { window.showGoogleJoin(q.get("name") || "", q.get("email") || "", q.get("ot") || ""); return; }\n    var msgMap = { wait: "هذا الحساب موقوف أو معلّق — راجع إدارة المؤسسة.",\n                   disabled: "دخول Google غير مفعّل لهذا الحساب — استخدم اسم الدخول ورقمك السري.",\n                   rejected: "طلب سابق بهذا البريد مرفوض — راجع الإدارة.",\n                   expired: "انتهت صلاحية طلب Google — اضغط زر الدخول بحساب Google من جديد." };\n    if (msgMap[g]) {\n      try { history.replaceState(null, "", location.pathname); } catch (eH4) {}\n      try {\n        showLogin(false);\n        var errE = document.getElementById("loginErr");\n        if (errE) { errE.textContent = msgMap[g]; errE.style.display = "block"; }\n      } catch (eM) {}\n    }\n  } catch (eP) {}\n})();\n\n/* ─── إقلاع ─── */\n(async function boot() {'),
+     '/* ─── v125 Pages: عودة Google برمز OT → جلسة كاملة ─── */\n(async function pagesGoogleReturn() {\n  try {\n    const q = new URLSearchParams(location.search);\n    /* v166: الإصلاح الجذري — الخادم يعيد برمز «?google=ot=XXX» وURLSearchParams\n    يقرأ القيمة «ot=XXX» كاملة، فكان الفحص القديم (=== "ot") يفشل دائماً ويُهمل\n    الرمز صامتاً → عودة لشاشة الدخول بدل الفتح المباشر. الآن كل الصيغ تعمل */\n    var gRaw = q.get("google") || "";\n    var ot = "";\n    if (gRaw.indexOf("ot=") === 0) ot = gRaw.slice(3);\n    else if (gRaw === "ot") ot = q.get("ot") || "";\n    if (!ot) return;\n    try { history.replaceState(null, "", location.pathname); } catch (eH) {}\n    const d = await api("/api/auth/google/ot", { noKick: true, method: "POST",\n      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ot: ot }) });\n    if (d.join) { showGoogleJoin(d.name || "", d.email || "", d.ot || ""); return; }\n    if (d.sess) { try { localStorage.setItem("ceram_sess", String(d.sess)); } catch (eS) {} }\n    if (d.remember) remSave(d.remember, (d.user && d.user.name) || "");\n    const me = await api("/api/me", { noCache: true });\n    showApp(me);\n  } catch (eG) {\n    try {\n      showLogin(false);\n      const errG = $("#loginErr");\n      if (errG) { errG.textContent = eG.message || "تعذّر إتمام الدخول بحساب Google — أعد المحاولة."; errG.style.display = "block"; }\n    } catch (eG2) {}\n  }\n})();\n\n/* ─── v165: نافذة Google الثانية — ربط حساب قائم بإثبات الملكية أو طلب انضمام جديد ─── */\nwindow.showGoogleJoin = function (gName, gEmail, gOt) {\n  try { history.replaceState(null, "", location.pathname); } catch (eH3) {}\n  var old = document.getElementById("gjoinOverlay"); if (old) old.remove();\n  var busy = false;\n  var ov = document.createElement("div"); ov.id = "gjoinOverlay";\n  ov.style.cssText = "position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147482000;background:rgba(15,18,25,.55);display:flex;align-items:center;justify-content:center;padding:16px;direction:rtl";\n  var card = document.createElement("div");\n  card.style.cssText = "background:var(--card,#fff);color:var(--tx,#23272f);border-radius:18px;box-shadow:0 18px 50px rgba(0,0,0,.35);max-width:430px;width:100%;padding:22px;font-family:inherit;max-height:92vh;overflow:auto";\n  var errEl = document.createElement("div");\n  errEl.style.cssText = "color:#d83a3a;font-weight:700;font-size:13px;margin-top:10px;display:none;white-space:pre-wrap";\n  function showErr(m) { errEl.textContent = m || ""; errEl.style.display = m ? "block" : "none"; }\n  function mkBtn(txt, bg, fg) {\n    var b = document.createElement("button"); b.type = "button"; b.textContent = txt;\n    b.style.cssText = "display:block;width:100%;border:0;border-radius:12px;padding:12px 16px;margin-top:10px;font-size:14px;font-weight:800;color:" + fg + ";background:" + bg + ";font-family:inherit;cursor:pointer;text-align:center";\n    return b;\n  }\n  function mkInp(ph, type) {\n    var i = document.createElement("input"); i.type = type || "text"; i.placeholder = ph; i.autocomplete = "off";\n    i.style.cssText = "display:block;width:100%;box-sizing:border-box;border:1px solid rgba(120,120,120,.35);border-radius:10px;padding:11px 12px;margin-top:10px;font-size:14px;font-family:inherit;background:var(--bg,#f4f6fb);color:var(--tx,#23272f)";\n    return i;\n  }\n  var root = (window.CERAM_API_ROOT || "");\n  var title = document.createElement("div"); title.textContent = "🔗 ربط أو انضمام بحساب Google";\n  title.style.cssText = "font-size:17px;font-weight:900";\n  var mail = document.createElement("div");\n  mail.textContent = "البريد: " + (gEmail || "") + (gName ? " — " + gName : "");\n  mail.style.cssText = "font-size:13px;opacity:.75;margin-top:4px";\n  var lead = document.createElement("div"); lead.textContent = "هل لديك حساب سابق؟ اكتب اسم المستخدم الحالي فقط — بلا كلمة مرور ولا شيء آخر — وسيرتبط بريد Google بحسابك مباشرة، أو أرسل طلب انضمام جديد."; lead.style.cssText = "font-size:13.5px;line-height:1.7;margin-top:10px";\n  card.appendChild(title); card.appendChild(mail); card.appendChild(lead);\n  var linkBox = document.createElement("div"); linkBox.style.display = "none";\n  var uInp = mkInp("اسم المستخدم الحالي");\n  var bClaim = mkBtn("اربط وادخل", "#e05d4b", "#fff");\n  linkBox.appendChild(uInp); linkBox.appendChild(bClaim);\n  var roleBox = document.createElement("div"); roleBox.style.display = "none";\n  var ROLES = [["seller", "🛍 بائع"], ["stock", "📦 عامل مخزون"], ["external", "🚚 بائع خارجي"], ["customer", "🤝 عميل"]];\n  ROLES.forEach(function (r) {\n    var b = mkBtn(r[1], "rgba(88,101,242,.14)", "var(--tx,#23272f)");\n    b.addEventListener("click", function () {\n      if (busy) return; busy = true; showErr("");\n      fetch(root + "/api/auth/google/join", { method: "POST", credentials: "omit",\n        headers: { "Content-Type": "application/json" },\n        body: JSON.stringify({ ot: gOt, role: r[0] }) })\n        .then(function (x) { return x.json(); })\n        .then(function (d) {\n          busy = false;\n          if (d && d.ok) {\n            card.textContent = "";\n            var ok1 = document.createElement("div");\n            ok1.textContent = "✅ " + (d.message || "تم استلام طلبك — بانتظار موافقة الإدارة.");\n            ok1.style.cssText = "font-size:14px;font-weight:800;line-height:1.9";\n            var ok2 = document.createElement("div");\n            ok2.textContent = "بعد موافقة الإدارة اضغط «دخول بحساب Google» من جديد وستدخل مباشرة.";\n            ok2.style.cssText = "font-size:12.5px;opacity:.8;margin-top:8px;line-height:1.8";\n            card.appendChild(ok1); card.appendChild(ok2);\n            var ok3 = mkBtn("حسناً", "#5865f2", "#fff");\n            ok3.addEventListener("click", function () { ov.remove(); });\n            card.appendChild(ok3);\n          } else showErr((d && d.error) || "تعذّر إرسال الطلب — أعد المحاولة.");\n        })\n        .catch(function () { busy = false; showErr("تعذّر الاتصال بالخادم — تحقق من الشبكة."); });\n    });\n    roleBox.appendChild(b);\n  });\n  var bLink = mkBtn("عندي حساب سابق — أكتب اسمي فقط وأدخل", "#5865f2", "#fff");\n  var bJoin = mkBtn("ليس لدي حساب — طلب انضمام جديد", "rgba(88,101,242,.14)", "var(--tx,#23272f)");\n  bLink.addEventListener("click", function () {\n    roleBox.style.display = "none"; bJoin.style.display = "none";\n    linkBox.style.display = "block"; bLink.style.display = "none"; uInp.focus();\n  });\n  bJoin.addEventListener("click", function () {\n    linkBox.style.display = "none"; bLink.style.display = "none";\n    roleBox.style.display = "block"; bJoin.style.display = "none";\n  });\n  bClaim.addEventListener("click", function () {\n    if (busy) return; busy = true; showErr("");\n    fetch(root + "/api/auth/google/claim", { method: "POST", credentials: "omit",\n      headers: { "Content-Type": "application/json" },\n      body: JSON.stringify({ ot: gOt, username: uInp.value }) })\n      .then(function (x) { return x.json(); })\n      .then(function (d) {\n        if (d && d.ok && d.sess) {\n          try { localStorage.setItem("ceram_sess", String(d.sess)); } catch (eS) {}\n          return api("/api/me", { noCache: true }).then(function (me) {\n            ov.remove(); showApp(me);\n          }, function () { busy = false; showErr("تم الربط لكن تعذّر إكمال الدخول — أعد المحاولة."); });\n        }\n        busy = false; showErr((d && d.error) || "تعذّر الربط — تأكد من البيانات.");\n      })\n      .catch(function () { busy = false; showErr("تعذّر الاتصال بالخادم — تحقق من الشبكة."); });\n  });\n  card.appendChild(bLink); card.appendChild(bJoin); card.appendChild(linkBox); card.appendChild(roleBox); card.appendChild(errEl);\n  ov.addEventListener("click", function (e) { if (e.target === ov) ov.remove(); });\n  ov.appendChild(card); document.body.appendChild(ov);\n};\n(async function pagesGoogleJoinParam() {\n  try {\n    var q = new URLSearchParams(location.search);\n    var g = q.get("google") || "";\n    if (g === "join") { window.showGoogleJoin(q.get("name") || "", q.get("email") || "", q.get("ot") || ""); return; }\n    var msgMap = { wait: "هذا الحساب موقوف أو معلّق — راجع إدارة المؤسسة.",\n                   disabled: "دخول Google غير مفعّل لهذا الحساب — استخدم اسم الدخول ورقمك السري.",\n                   rejected: "طلب سابق بهذا البريد مرفوض — راجع الإدارة.",\n                   expired: "انتهت صلاحية طلب Google — اضغط زر الدخول بحساب Google من جديد." };\n    if (msgMap[g]) {\n      try { history.replaceState(null, "", location.pathname); } catch (eH4) {}\n      try {\n        showLogin(false);\n        var errE = document.getElementById("loginErr");\n        if (errE) { errE.textContent = msgMap[g]; errE.style.display = "block"; }\n      } catch (eM) {}\n    }\n  } catch (eP) {}\n})();\n\n/* ─── إقلاع ─── */\n(async function boot() {'),
+    # ختم 114 — شفاء النسخ المخبوزة (Pages/APK سابقة): حذف حقل كلمة المرور
+    # من نافذة الربط وجعل الدخول بالاسم فقط — تطبق فقط حيث توجد النصوص القديمة
+    # (نسخة الخادم تعدّلها من المصدر أعلاه فتتخطى هذه بهدوء مرساة x0).
+    ('var uInp = mkInp("اسم الدخول القديم (اسم المستخدم)"), pInp = mkInp("كلمة المرور القديمة", "password");',
+     'var uInp = mkInp("اسم المستخدم الحالي");'),
+    ('linkBox.appendChild(uInp); linkBox.appendChild(pInp); linkBox.appendChild(bClaim);',
+     'linkBox.appendChild(uInp); linkBox.appendChild(bClaim);'),
+    ('var bClaim = mkBtn("تحقق واربط وادخل", "#e05d4b", "#fff");',
+     'var bClaim = mkBtn("اربط وادخل", "#e05d4b", "#fff");'),
+    ('body: JSON.stringify({ ot: gOt, username: uInp.value, password: pInp.value }) })',
+     'body: JSON.stringify({ ot: gOt, username: uInp.value }) })'),
+    ('هل لديك حساب سابق في Le Roi Ceramique؟ اربط بريدك بحسابك الحقيقي، أو أرسل طلب انضمام جديد.',
+     'هل لديك حساب سابق؟ اكتب اسم المستخدم الحالي فقط — بلا كلمة مرور ولا شيء آخر — وسيرتبط بريد Google بحسابك مباشرة، أو أرسل طلب انضمام جديد.'),
+    ('عندي حساب سابق — اربط بريدك بحسابك الحقيقي',
+     'عندي حساب سابق — أكتب اسمي فقط وأدخل'),
     # 81) v127: الشاشات الكبيرة — شريط التنقل الجانبي (للنسختين: الخادم وPages)
     ('</script>\n</body>',
      '</script>\n<style id="v127css">' + _PWA_V127_CSS + '</style>\n</body>'),
@@ -23087,6 +24911,1100 @@ _PWA_V167_CSS = r'''
 #p167Confirm{width:100%;margin-top:6px;padding:9px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;box-sizing:border-box}
 '''
 
+_PWA_V115_BK_CSS = r'''/* ═══ ختم 115: مركز «النسخ الاحتياطي» داخل صفحة الإعدادات ═══ */
+#bkCard{margin-bottom:12px}
+.bk115row{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0}
+.bk115row .btn{flex:1 1 auto;min-width:130px}
+#bkFile{flex:1 1 auto;min-width:150px;font-size:12px;color:var(--tx,#0f172a);
+  background:var(--card2,#f8fafc);border:1px solid #cbd5e1;border-radius:10px;padding:7px 8px}
+.bk115item{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:7px 2px;border-bottom:1px dashed #e2e8f0;font-size:13px}
+.bk115item:last-child{border-bottom:none}
+.bk115item .bkmeta{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bk115acts{display:flex;gap:6px;flex-shrink:0}
+.bk115acts button{border:0;border-radius:9px;padding:6px 10px;font-weight:700;
+  font-family:inherit;font-size:12px;cursor:pointer}
+.bk115acts .rst{background:#dcfce7;color:#15803d}
+.bk115acts .dnl{background:#dbeafe;color:#1d4ed8}
+.bk115scan{font-size:12px;color:#64748b;margin:4px 0}'''
+
+
+_PWA_V115_BK_JS = r'''/* ═══ ختم 115: مركز «النسخ الاحتياطي» في صفحة الإعدادات — بطاقة كاملة ═══
+الختم 112 أنشأ نقاط API الخمس بلا واجهة تستدعيها — هذه الطبقة تُكملها:
+تصدير فوري، فحص النسخ القديمة من القناة، قائمة النسخ مع استعادة/تنزيل،
+والأهم: «⬆️ استيراد نسخة من ملف» — رفع النسخة القديمة من الجهاز مباشرة
+(بلا حد 20MB من تيليجرام وبلا اعتماد على Supabase أو القناة) مع تأكيد
+وقبول التقرير التفصيلي من الخادم. المدير فقط، والبطاقة تُبنى عند فتح الإعدادات. */
+(function () {
+  "use strict";
+  if (window.__v115bk) return;
+  window.__v115bk = 1;
+  function q(id) { return document.getElementById(id); }
+  function isAdmin() {
+    try { return !!(window.S && S.perms && (S.perms.admin || S.perms.invoice_view && S.perms.admin)); }
+    catch (e) { return false; }
+  }
+  /* ختم 115: تأكيد بنقرة ثانية خلال 4 ثوانٍ — بلا confirm() (WebView قد يسقطها) */
+  var _armUntil = 0;
+  function armed(msg) {
+    var now = Date.now();
+    if (now < _armUntil) { _armUntil = 0; return true; }
+    _armUntil = now + 4000;
+    toast(msg || "⚠️ اضغط مجدداً خلال 4 ثوانٍ لتأكيد الاستيراد", 1);
+    return false;
+  }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function fmtSize(n) {
+    n = Number(n) || 0;
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+    if (n >= 1024) return Math.round(n / 1024) + " KB";
+    return n + " B";
+  }
+  function buildCard() {
+    var vs = q("v-set");
+    if (!vs || !isAdmin() || q("bkCard")) return;
+    var c = document.createElement("div");
+    c.className = "card"; c.id = "bkCard";
+    c.innerHTML = '<p class="sect">💾 النسخ الاحتياطي</p>'
+      + '<div class="bk115row"><button type="button" class="btn" id="bkExport">📤 تصدير نسخة الآن</button>'
+      + '<button type="button" class="btn" id="bkScan">🔍 فحص النسخ القديمة</button></div>'
+      + '<div class="bk115row"><input type="file" id="bkFile" accept=".json,application/json">'
+      + '<button type="button" class="btn gold" id="bkUpload">⬆️ استيراد نسخة من ملف</button></div>'
+      + '<p class="hint" id="bkHint" style="margin:4px 0 8px">استيراد النسخة يستبدل السلع والعمليات والفواتير، ويُدمج المستخدمون دون فقدان أي حساب (نفس التلغرام/البريد/المعرف)، وتعود كلمات الدخول والجلسات، ولقطة أمان تُحفظ قبل كل استيراد تلقائياً.</p>'
+      + '<div id="bkScanState" class="bk115scan" style="display:none"></div>'
+      + '<div id="bkList"><p class="hint" style="margin:2px 0">جارٍ تحميل قائمة النسخ…</p></div>';
+    var gc = q("gsetCard");
+    if (gc && gc.parentNode === vs) vs.insertBefore(c, gc.nextSibling);
+    else vs.appendChild(c);
+    q("bkExport").addEventListener("click", doExport);
+    q("bkScan").addEventListener("click", doScan);
+    q("bkUpload").addEventListener("click", doUpload);
+    loadList();
+  }
+  function doExport() {
+    var b = q("bkExport"); if (!b) return;
+    b.disabled = true; b.textContent = "جارٍ التصدير…";
+    api("/api/backups/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) })
+      .then(function (d) { toast((d && d.message) || "تم التصدير وأُرسل للقناة ✅"); setTimeout(loadList, 1500); })
+      .catch(function (e) { toast(e.message || "فشل التصدير", 1); })
+      .then(function () { b.disabled = false; b.textContent = "📤 تصدير نسخة الآن"; });
+  }
+  function doScan() {
+    var b = q("bkScan"); if (!b) return;
+    b.disabled = true; b.textContent = "جارٍ الفحص…";
+    api("/api/backups/scan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) })
+      .then(function (d) {
+        toast((d && d.message) || "بدأ الفحص في الخلفية");
+        var st = q("bkScanState");
+        if (st) { st.style.display = ""; st.textContent = "الفحص جارٍ في الخلفية — النسخ القديمة ستظهر في القائمة تلقائياً."; }
+        setTimeout(loadList, 6000);
+      })
+      .catch(function (e) { toast(e.message || "فشل الفحص", 1); })
+      .then(function () { b.disabled = false; b.textContent = "🔍 فحص النسخ القديمة"; });
+  }
+  function doUpload() {
+    var f = q("bkFile"), b = q("bkUpload");
+    if (!f || !b) return;
+    if (!f.files || !f.files.length) { toast("اختر ملف النسخة (.json) أولاً", 1); return; }
+    if (!armed("⚠️ الاستيراد يستبدل البيانات ويُدمج المستخدمين — اضغط مجدداً خلال 4 ثوانٍ للتأكيد")) return;
+    b.disabled = true; b.textContent = "جارٍ الاستيراد…";
+    var fd = new FormData();
+    fd.append("file", f.files[0]);
+    var _root = "";
+    try { _root = window.CERAM_API_ROOT || ""; } catch (e0) {}
+    var _hdrs = {};
+    try {
+      var _tk = localStorage.getItem("ceram_sess") || "";
+      if (_tk) _hdrs["X-Session-Token"] = _tk;
+    } catch (e1) {}
+    fetch(_root + "/api/backups/upload", { method: "POST", body: fd, headers: _hdrs, credentials: "same-origin" })
+      .then(function (r) {
+        return r.text().then(function (txt) {
+          var d = null;
+          try { d = txt ? JSON.parse(txt) : null; } catch (e2) { d = null; }
+          if (!r.ok || !d || d.ok === false) {
+            var _msg = (d && d.error) || (r.status === 413 ? "الملف أكبر من الحد المسموح (64MB)" : ("خطأ من الخادم (HTTP " + r.status + ")"));
+            throw new Error(_msg);
+          }
+          return d;
+        });
+      })
+      .then(function (d) {
+        toast("تمت الاستعادة بنجاح ✅");
+        var h = q("bkHint");
+        if (h && d && d.message) h.textContent = String(d.message).slice(0, 600);
+        loadList();
+      })
+      .catch(function (e) { toast(e.message || "فشل الاستيراد", 1); })
+      .then(function () { b.disabled = false; b.textContent = "⬆️ استيراد نسخة من ملف"; });
+  }
+  function loadList() {
+    var box = q("bkList");
+    if (!box || !isAdmin()) return;
+    api("/api/backups")
+      .then(function (d) {
+        var items = (d && (d.items || d.backups)) || [];
+        var scan = (d && d.scan) || {};
+        var html = "";
+        if (scan && scan.running) html += '<div class="bk115scan">🔍 الفحص جارٍ… (' + esc(scan.checked || 0) + ' رسالة، ' + esc(scan.found || 0) + ' نسخة)</div>';
+        if (!items.length) {
+          html += '<p class="hint" style="margin:2px 0">لا نسخ مفهرسة بعد — صدّر نسخة الآن أو استخدم «فحص النسخ القديمة» لاستكشاف أرشيف القناة.</p>';
+        } else {
+          items.slice(0, 25).forEach(function (it) {
+            html += '<div class="bk115item">'
+              + '<span class="bkmeta">📄 ' + esc(it.file_name || "backup.json")
+              + ' <span style="opacity:.6">· ' + esc(fmtSize(it.size)) + (it.msg_date ? ' · ' + esc(it.msg_date) : '') + (it.label ? ' · ' + esc(it.label) : '') + '</span></span>'
+              + '<span class="bk115acts">'
+              + '<button type="button" class="rst" data-bkact="restore" data-bkid="' + esc(it.id) + '">♻️ استعادة</button>'
+              + '<button type="button" class="dnl" data-bkact="download" data-bkid="' + esc(it.id) + '">⬇️</button>'
+              + '</span></div>';
+          });
+          if (items.length > 25) html += '<p class="hint" style="margin:2px 0">تُعرض أول 25 نسخة من ' + esc(items.length) + '.</p>';
+        }
+        box.innerHTML = html;
+      })
+      .catch(function () { box.innerHTML = '<p class="hint" style="margin:2px 0">قائمة النسخ غير متاحة الآن.</p>'; });
+  }
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t || !t.dataset || !t.dataset.bkact) return;
+    var id = Number(t.dataset.bkid);
+    if (t.dataset.bkact === "restore" && id) {
+      if (!armed("⚠️ اضغط مجدداً خلال 4 ثوانٍ لتأكيد استعادة هذه النسخة")) return;
+      t.disabled = true; t.textContent = "…";
+      api("/api/backups/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: id }) })
+        .then(function (d) {
+          toast("تمت الاستعادة ✅");
+          var h = q("bkHint");
+          if (h && d && d.message) h.textContent = String(d.message).slice(0, 600);
+        })
+        .catch(function (e) { toast(e.message || "فشلت الاستعادة", 1); })
+        .then(function () { t.disabled = false; t.textContent = "♻️ استعادة"; });
+    } else if (t.dataset.bkact === "download" && id) {
+      var _dlRoot = "";
+      try { _dlRoot = window.CERAM_API_ROOT || ""; } catch (e3) {}
+      window.open(_dlRoot + "/api/backups/download?id=" + id, "_blank");
+    }
+  });
+  /* بناء البطاقة عند فتح الإعدادات وعند كل عودة للتطبيق — رخيصة ومحمية */
+  function arm() { try { buildCard(); } catch (e) {} }
+  arm();
+  try {
+    new MutationObserver(function () { arm(); })
+      .observe(document.body, { childList: true, subtree: true });
+  } catch (e) {}
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { arm(); try { loadList(); } catch (e2) {} }
+  });
+})();'''
+
+
+# ═══ v240 (ختم 117): طبقة مركز طلبات الانضمام — تُحقن حصناً في كل نسخة صفحة ═══
+
+_PWA_V240JR_CSS = r'''
+/* ═══ v240: مركز طلبات الانضمام — نفس هوية التطبيق (كحلي/ذهبي) ═══ */
+.jr-entry{margin:2px 0 12px}
+.jr-entry-btn{width:100%;display:flex;align-items:center;gap:12px;text-align:right;
+  border:1px solid var(--goldline,rgba(201,162,39,.40));background:var(--goldsoft,rgba(201,162,39,.13));
+  border-radius:14px;padding:12px 14px;cursor:pointer;font-family:inherit;color:var(--ink,#2e3338)}
+.jr-entry-btn:hover{filter:brightness(.985)}
+.jr-entry-btn .jr-ic{font-size:22px;flex:0 0 auto}
+.jr-entry-btn .jr-tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.jr-entry-btn .jr-tx b{font-size:14.5px;font-weight:800}
+.jr-entry-btn .jr-tx small{font-size:11.5px;color:var(--mut,#6d6f78)}
+.jr-badge{flex:0 0 auto;background:var(--bad,#d83c3e);color:#fff;font-size:11.5px;font-weight:800;
+  border-radius:999px;padding:3px 9px;min-width:22px;text-align:center}
+.jr-entry-btn .jr-go{flex:0 0 auto;font-size:12px;font-weight:800;color:var(--brand,#1c2e4a);opacity:.85}
+.jr-wrap{position:fixed;inset:0;z-index:9995;display:none;align-items:flex-end;justify-content:center;
+  background:rgba(16,28,44,.55);backdrop-filter:blur(3px)}
+.jr-wrap.on{display:flex}
+.jr-panel{width:100%;max-width:680px;max-height:94vh;display:flex;flex-direction:column;
+  background:var(--card,#fff);border-radius:22px 22px 0 0;box-shadow:0 -18px 60px rgba(0,0,0,.35);
+  overflow:hidden;animation:jrUp .22s ease-out}
+@keyframes jrUp{from{transform:translateY(18px);opacity:.6}to{transform:none;opacity:1}}
+@media(min-width:700px){.jr-panel{border-radius:20px;max-height:90vh;margin-bottom:5vh}}
+.jr-head{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:14px 16px;background:linear-gradient(135deg,var(--brand,#1c2e4a),var(--brand2,#13203a));color:#fff}
+.jr-head h3{margin:0;font-size:16px;font-weight:800}
+.jr-sub{margin:3px 0 0;font-size:11.5px;opacity:.75}
+.jr-x{border:0;background:rgba(255,255,255,.14);color:#fff;width:32px;height:32px;border-radius:10px;
+  cursor:pointer;font-size:14px;font-weight:800;flex:0 0 auto}
+.jr-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:8px;padding:12px 14px 0}
+.jr-stat{border-radius:13px;padding:9px 10px;background:var(--bg,#f2f3f5);text-align:center}
+.jr-stat b{display:block;font-size:18px;font-weight:800}
+.jr-stat span{font-size:10.5px;color:var(--mut,#6d6f78)}
+.jr-chips{display:flex;gap:6px;flex-wrap:wrap;padding:12px 14px 0}
+.jr-chips button{border:0;border-radius:11px;padding:7px 12px;font-weight:700;font-family:inherit;
+  cursor:pointer;font-size:12px;background:rgba(127,127,127,.14);color:var(--ink,#2e3338)}
+.jr-chips button.on{background:var(--brand,#1c2e4a);color:#fff}
+.jr-searchw{padding:10px 14px 0}
+.jr-search{width:100%;box-sizing:border-box;border-radius:12px;border:1px solid rgba(127,127,127,.3);
+  background:transparent;color:var(--ink,#2e3338);padding:10px 14px;font-family:inherit;font-size:14px}
+.jr-body{flex:1;overflow-y:auto;padding:12px 14px 16px;-webkit-overflow-scrolling:touch}
+.jr-empty{text-align:center;opacity:.7;padding:22px 0;font-size:13px}
+.jr-sec{margin:10px 0 8px;font-weight:800;font-size:12.5px;color:var(--brand,#1c2e4a)}
+.jr-card{background:var(--bg,#f2f3f5);border-radius:15px;padding:12px;margin:0 0 9px}
+.jr-top{display:flex;gap:10px;align-items:flex-start}
+.jr-av{width:42px;height:42px;border-radius:12px;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-weight:800;font-size:17px;flex:0 0 auto;background:var(--brand,#1c2e4a)}
+.jr-av.gold{background:linear-gradient(135deg,#e0b64c,#c99a2e)}
+.jr-main{flex:1;min-width:0}
+.jr-nm{font-weight:800;font-size:14px;overflow-wrap:anywhere}
+.jr-meta{font-size:12px;color:var(--mut,#6d6f78);margin-top:3px;overflow-wrap:anywhere}
+.jr-badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.jr-badge{display:inline-block;padding:3px 9px;border-radius:9px;font-size:11px;font-weight:700;
+  background:rgba(127,127,127,.16);color:var(--ink,#2e3338)}
+.jr-badge.ok{background:rgba(35,165,90,.14);color:#15803d}
+.jr-badge.no{background:rgba(199,138,27,.16);color:#b45309}
+.jr-badge.go{background:rgba(29,78,216,.12);color:#1d4ed8}
+.jr-badge.rd{background:rgba(216,60,62,.12);color:#b91c1c}
+.jr-badge.bl{background:rgba(28,46,74,.12);color:var(--brand,#1c2e4a)}
+.jr-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.jr-btn{border:0;border-radius:11px;padding:7px 12px;font-weight:800;font-family:inherit;cursor:pointer;
+  font-size:12px;color:#fff;background:var(--brand,#1c2e4a)}
+.jr-btn.g{background:rgba(35,165,90,.16);color:#15803d}
+.jr-btn.r{background:rgba(216,60,62,.14);color:#b91c1c}
+.jr-btn.y{background:rgba(199,138,27,.18);color:#b45309}
+.jr-btn.gr{background:rgba(127,127,127,.16);color:var(--ink,#2e3338)}
+.jr-btn:disabled{opacity:.55;cursor:default}
+.jr-hint{margin-top:8px;font-size:11.5px;color:var(--mut,#6d6f78)}
+.jr-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;
+  border-top:1px solid rgba(127,127,127,.16);font-size:11.5px;color:var(--mut,#6d6f78)}
+.jr-dlg{border:0;border-radius:18px;padding:0;width:min(92vw,420px);background:var(--card,#fff);
+  color:var(--ink,#2e3338);box-shadow:0 24px 70px rgba(0,0,0,.4)}
+.jr-dlg::backdrop{background:rgba(16,28,44,.55)}
+.jr-dh{padding:14px 16px;background:linear-gradient(135deg,var(--brand,#1c2e4a),var(--brand2,#13203a));
+  color:#fff;font-weight:800;border-radius:18px 18px 0 0}
+.jr-db{padding:14px 16px}
+'''
+
+_PWA_V240JR_JS = r'''/* ═══ v240 (ختم 117): مركز طلبات الانضمام — واجهة مركزية موحّدة ═══
+   زر ثابت داخل شاشة «المستخدمون» يفتح لوحة واحدة تعرض كل من طلب الانضمام
+   بأربع حالات واضحة: ⏳ بانتظار القرار (طلبات التسجيل المنتظرة + حسابات
+   Google القيد المراجعة)، ✅ مقبولة، 🚫 مرفوضة (مع إعادة إلى الانتظار)،
+   ⛔ مطرودون (رفع الطرد — للمالك). القبول والرفض يمرّان عبر المسارات
+   المدقّقة نفسها (الموافقة/الحذف المحفوظ/الفئة) ويُدوَّن كل قرار في سجل
+   التدقيق — الإبقاء معلق = لا إجراء، الطلب يبقى في القائمة. ═══ */
+(function () {
+  "use strict";
+  if (window.__v240jr) return;
+  window.__v240jr = 1;
+
+  var V = { open: false, tab: "waiting", q: "", data: null, owner: false, busy: {} };
+
+  function $(s) { try { return document.querySelector(s); } catch (e) { return null; } }
+  function esc(s) {
+    try { if (typeof window.esc === "function") return window.esc(s); } catch (e0) {}
+    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function toast(m, e) {
+    try { if (typeof window.toast === "function") { window.toast(m, e); return; } } catch (e1) {}
+    try { alert(m); } catch (e2) {}
+  }
+  function confirmbox(msg, yes) {
+    try { if (typeof window.v90confirm === "function") return window.v90confirm(msg, { yes: yes || "تأكيد" }); } catch (e) {}
+    return Promise.resolve(window.confirm(msg));
+  }
+  function api(p, o) { return window.api(p, o); }
+  function canSee() {
+    try { return !!(window.S && S.perms && (S.perms.users || S.perms.admin)); } catch (e) { return false; }
+  }
+  function usersViewOn() {
+    var v = document.getElementById("v-users");
+    return !!(v && v.classList && v.classList.contains("on"));
+  }
+  function guard(key) {
+    try { if (typeof window.opGuard === "function") return window.opGuard(key); } catch (e) {}
+    if (V.busy[key]) return false;
+    V.busy[key] = 1; return true;
+  }
+  function release(key) {
+    try { if (typeof window.opRelease === "function") { window.opRelease(key); return; } } catch (e) {}
+    delete V.busy[key];
+  }
+  function roleOpts() {
+    try { if (window.ROLE_OPTS && window.ROLE_OPTS.length) return window.ROLE_OPTS; } catch (e) {}
+    return [["seller", "🛍 بائع"], ["stock", "📦 عامل مخزون"], ["manager", "🧑‍💼 مدير"], ["external", "🌍 بائع خارجي"], ["customer", "👤 عميل"]];
+  }
+  var SRC = { email: ["bl", "📧 بريد"], google: ["go", "🌐 Google"], self: ["gr", "🔑 اسم + رقم سر"] };
+
+  /* ── زر الدخول داخل شاشة المستخدمين ── */
+  function ensureEntry() {
+    var list = document.getElementById("usrList");
+    if (!list || !list.parentNode) return null;
+    var bar = document.getElementById("jrEntry");
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "jrEntry";
+      bar.className = "jr-entry";
+      bar.innerHTML = '<button type="button" class="jr-entry-btn" id="jrOpenBtn">'
+        + '<span class="jr-ic">📥</span>'
+        + '<span class="jr-tx"><b>مركز طلبات الانضمام</b>'
+        + '<small>عرض وإدارة كل الطلبات: بانتظار القرار · مقبولة · مرفوضة · مطرودون</small></span>'
+        + '<span class="jr-badge" id="jrBadge" style="display:none">0</span>'
+        + '<span class="jr-go">فتح ←</span></button>';
+      list.parentNode.insertBefore(bar, list);
+      bar.querySelector("#jrOpenBtn").addEventListener("click", function () { openPanel(); });
+    }
+    return bar;
+  }
+
+  /* ── هيكل اللوحة ── */
+  function ensurePanel() {
+    var w = document.getElementById("jrWrap");
+    if (w) return w;
+    w = document.createElement("div");
+    w.id = "jrWrap";
+    w.className = "jr-wrap";
+    w.innerHTML = '<div class="jr-panel" role="dialog" aria-label="مركز طلبات الانضمام">'
+      + '<div class="jr-head"><div><h3>📥 مركز طلبات الانضمام</h3>'
+      + '<p class="jr-sub">كل من طلب الانضمام بأحواله — القبول والرفض والإبقاء من مكان واحد</p></div>'
+      + '<button type="button" class="jr-x" id="jrClose" title="إغلاق">✕</button></div>'
+      + '<div class="jr-stats" id="jrStats"></div>'
+      + '<div class="jr-chips" id="jrChips"></div>'
+      + '<div class="jr-searchw"><input type="search" class="jr-search" id="jrQ" '
+      + 'placeholder="🔎 بحث بالاسم أو البريد أو اسم الدخول…" autocomplete="off"></div>'
+      + '<div class="jr-body" id="jrBody"><p class="jr-empty">جارٍ التحميل…</p></div>'
+      + '<div class="jr-foot"><span id="jrFootInfo">—</span>'
+      + '<button type="button" class="jr-btn gr" id="jrRefresh">🔄 تحديث</button></div>'
+      + '</div>';
+    document.body.appendChild(w);
+    w.querySelector("#jrClose").addEventListener("click", closePanel);
+    w.querySelector("#jrRefresh").addEventListener("click", function () { refresh(); });
+    w.querySelector("#jrQ").addEventListener("input", function () {
+      V.q = w.querySelector("#jrQ").value || ""; render();
+    });
+    w.querySelector("#jrChips").addEventListener("click", function (ev) {
+      var b = ev.target.closest("button[data-tab]");
+      if (!b) return;
+      V.tab = b.getAttribute("data-tab") || "waiting";
+      render();
+    });
+    return w;
+  }
+
+  function openPanel() {
+    if (!canSee()) { toast("مركز طلبات الانضمام للمديرين.", true); return; }
+    ensurePanel();
+    V.open = true;
+    document.getElementById("jrWrap").classList.add("on");
+    refresh();
+  }
+  function closePanel() {
+    V.open = false;
+    var w = document.getElementById("jrWrap");
+    if (w) w.classList.remove("on");
+  }
+
+  function fetchMe() {
+    return api("/api/me").then(function (m) {
+      V.owner = !!(m && m.owner);
+    }).catch(function () {});
+  }
+  function refresh() {
+    if (!canSee()) return;
+    return Promise.all([api("/api/joinreqs", { noCache: true }), fetchMe()])
+      .then(function (rs) {
+        V.data = rs[0] || null;
+        updateBadge();
+        if (V.open) render();
+      })
+      .catch(function (e) {
+        if (V.open) document.getElementById("jrBody").innerHTML =
+          '<p class="jr-empty">' + esc(e && e.message ? e.message : "تعذر جلب البيانات.") + '</p>';
+      });
+  }
+
+  function counts() {
+    var c = (V.data && V.data.counts) || {};
+    return {
+      waiting: (c.waiting || 0) + (c.pending_accounts || 0),
+      accepted: c.accepted || 0, rejected: c.rejected || 0, expelled: c.expelled || 0
+    };
+  }
+  function updateBadge() {
+    if (!V.data) return;
+    var n = counts().waiting;
+    var b = document.getElementById("jrBadge");
+    if (!b) return;
+    if (n > 0) { b.textContent = String(n); b.style.display = ""; }
+    else b.style.display = "none";
+  }
+
+  function statCard(num, label) {
+    return '<div class="jr-stat"><b>' + num + '</b><span>' + esc(label) + '</span></div>';
+  }
+  function avCh(name, gold) {
+    var ch = (String(name || "؟").trim()[0] || "؟").toUpperCase();
+    return '<div class="jr-av' + (gold ? " gold" : "") + '">' + esc(ch) + '</div>';
+  }
+  function hit(q, fields) {
+    var s = String(q || "").trim().toLowerCase();
+    if (!s) return true;
+    return fields.some(function (v) {
+      return String(v == null ? "" : v).toLowerCase().indexOf(s) !== -1;
+    });
+  }
+
+  function render() {
+    var w = document.getElementById("jrWrap"); if (!w) return;
+    var body = document.getElementById("jrBody");
+    var c = counts();
+    document.getElementById("jrStats").innerHTML =
+      statCard(c.waiting, "بانتظار القرار") + statCard(c.accepted, "مقبولة")
+      + statCard(c.rejected, "مرفوضة") + statCard(c.expelled, "مطرودون");
+    var chips = [["waiting", "⏳ بانتظار القرار " + c.waiting],
+                 ["accepted", "✅ مقبولة " + c.accepted],
+                 ["rejected", "🚫 مرفوضة " + c.rejected],
+                 ["expelled", "⛔ مطرودون " + c.expelled]];
+    document.getElementById("jrChips").innerHTML = chips.map(function (t) {
+      return '<button type="button" data-tab="' + t[0] + '" class="' + (V.tab === t[0] ? "on" : "") + '">' + t[1] + '</button>';
+    }).join("");
+    document.getElementById("jrFootInfo").textContent =
+      "آخر تحديث: " + new Date().toLocaleTimeString("ar", { hour: "2-digit", minute: "2-digit" });
+    var h = "";
+    if (!V.data) h = '<p class="jr-empty">جارٍ التحميل…</p>';
+    else if (V.tab === "waiting") h = renderWaiting();
+    else if (V.tab === "accepted") h = renderAccepted();
+    else if (V.tab === "rejected") h = renderRejected();
+    else h = renderExpelled();
+    body.innerHTML = h;
+    wire();
+  }
+
+  /* ── ⏳ بانتظار القرار ── */
+  function renderWaiting() {
+    var d = V.data || {};
+    var regs = (d.waiting || []).filter(function (r) {
+      return hit(V.q, [r.name, r.username, r.email, r.phone, r.role_label]);
+    });
+    var accs = (d.pending_accounts || []).filter(function (u) {
+      return hit(V.q, [u.name, u.email, u.web_username]);
+    });
+    var h = "";
+    if (regs.length) {
+      h += '<p class="jr-sec">📥 طلبات التسجيل المنتظرة (' + regs.length + ')</p>';
+      h += regs.map(function (r) {
+        var src = SRC[r.source] || SRC.self;
+        var acts = '<button type="button" class="jr-btn g" data-act="appr" data-i="' + r.id + '">✅ قبول وتحديد الفئة</button>'
+          + '<button type="button" class="jr-btn r" data-act="rej" data-i="' + r.id + '" data-n="' + esc(r.name) + '">🚫 رفض</button>';
+        var badges = '<span class="jr-badge ' + src[0] + '">' + src[1] + '</span>'
+          + '<span class="jr-badge bl">🎯 ' + esc(r.role_label) + '</span>'
+          + (r.email ? (r.email_verified
+              ? '<span class="jr-badge ok">✅ البريد مُتحقق</span>'
+              : '<span class="jr-badge no">⏳ البريد غير مُتحقق</span>') : "");
+        return '<div class="jr-card"><div class="jr-top">' + avCh(r.name)
+          + '<div class="jr-main"><div class="jr-nm">' + esc(r.name) + '</div>'
+          + '<div class="jr-meta">'
+          + (r.email ? "✉️ " + esc(r.email) : (r.username ? "🔑 " + esc(r.username) : ""))
+          + (r.phone ? " · 📞 " + esc(r.phone) : "")
+          + (r.created_at ? " · 📅 " + esc(r.created_at) : "")
+          + (r.ip ? " · 🌐 " + esc(r.ip) : "") + '</div>'
+          + '<div class="jr-badges">' + badges + '</div></div></div>'
+          + '<div class="jr-acts">' + acts + '</div>'
+          + '<p class="jr-hint">⚖️ الإبقاء معلق = لا إجراء — الطلب يبقى في هذه القائمة حتى يحسمه المدير.</p>'
+          + '</div>';
+      }).join("");
+    }
+    if (accs.length) {
+      h += '<p class="jr-sec">🕐 حسابات Google قيد المراجعة (' + accs.length + ') — دخلت بوضع الاطلاع</p>';
+      h += accs.map(function (u) {
+        var acts = '<button type="button" class="jr-btn g" data-act="accrole" data-u="' + u.id + '" data-n="' + esc(u.name) + '">🎯 قبول بتعيين الفئة</button>';
+        if (u.telegram_id) acts += '<button type="button" class="jr-btn r" data-act="kick" data-t="' + u.telegram_id + '" data-n="' + esc(u.name) + '">⏸ إيقاف / طرد</button>';
+        return '<div class="jr-card"><div class="jr-top">' + avCh(u.name)
+          + '<div class="jr-main"><div class="jr-nm">' + esc(u.name) + '</div>'
+          + '<div class="jr-meta">'
+          + (u.email ? "✉️ " + esc(u.email) : "")
+          + (u.web_username ? " · 🔑 " + esc(u.web_username) : "")
+          + (u.created_at ? " · 📅 انضم " + esc(u.created_at) : "")
+          + (u.last_seen ? " · 🟢 آخر ظهور " + esc(u.last_seen) : "") + '</div>'
+          + '<div class="jr-badges"><span class="jr-badge go">🌐 Google — قيد المراجعة</span></div></div></div>'
+          + '<div class="jr-acts">' + acts + '</div>'
+          + '<p class="jr-hint">⚖️ الإبقاء معلق = لا إجراء — يبقى بوضع الاطلاع بلا صلاحيات حتى تحسم فئته.</p>'
+          + '</div>';
+      }).join("");
+    }
+    if (!h) h = '<p class="jr-empty">لا طلبات بانتظار القرار — كل طلبات الانضمام محسومة.</p>';
+    return h;
+  }
+
+  /* ── ✅ مقبولة ── */
+  function renderAccepted() {
+    var list = (V.data && V.data.accepted || []).filter(function (r) {
+      return hit(V.q, [r.name, r.email, r.role_label, r.decided_by]);
+    });
+    if (!list.length) return '<p class="jr-empty">لا طلبات مقبولة بعد — القبول يظهر هنا بالاسم والتاريخ واسم من قَبِل.</p>';
+    return list.map(function (r) {
+      return '<div class="jr-card"><div class="jr-top">' + avCh(r.name, true)
+        + '<div class="jr-main"><div class="jr-nm">' + esc(r.name) + '</div>'
+        + '<div class="jr-meta">'
+        + (r.email ? "✉️ " + esc(r.email) : "")
+        + (r.decided_at ? " · 📅 " + esc(r.decided_at) : "")
+        + (r.decided_by ? " · 👤 القرار: " + esc(r.decided_by) : "") + '</div>'
+        + '<div class="jr-badges"><span class="jr-badge ok">✅ مقبول</span>'
+        + '<span class="jr-badge bl">🎯 ' + esc(r.user_role_label || r.role_label) + '</span></div></div></div>'
+        + '</div>';
+    }).join("");
+  }
+
+  /* ── 🚫 مرفوضة ── */
+  function renderRejected() {
+    var list = (V.data && V.data.rejected || []).filter(function (r) {
+      return hit(V.q, [r.name, r.email, r.username, r.decided_by]);
+    });
+    if (!list.length) return '<p class="jr-empty">لا طلبات مرفوضة — الرفض المحفوظ يظهر هنا ويمكن التراجع عنه.</p>';
+    return list.map(function (r) {
+      var src = SRC[r.source] || SRC.self;
+      return '<div class="jr-card"><div class="jr-top">' + avCh(r.name)
+        + '<div class="jr-main"><div class="jr-nm">' + esc(r.name) + '</div>'
+        + '<div class="jr-meta">'
+        + (r.email ? "✉️ " + esc(r.email) : (r.username ? "🔑 " + esc(r.username) : ""))
+        + (r.created_at ? " · 📅 طلب: " + esc(r.created_at) : "")
+        + (r.decided_at ? " · 🚫 رفض: " + esc(r.decided_at) : "")
+        + (r.decided_by ? " · 👤 " + esc(r.decided_by) : "") + '</div>'
+        + '<div class="jr-badges"><span class="jr-badge rd">🚫 مرفوض</span>'
+        + '<span class="jr-badge ' + src[0] + '">' + src[1] + '</span></div></div></div>'
+        + '<div class="jr-acts"><button type="button" class="jr-btn y" data-act="reinst" data-i="' + r.id + '" data-n="' + esc(r.name) + '">🔄 إعادة إلى الانتظار</button></div>'
+        + '<p class="jr-hint">الإعادة تُلغي الرفض المحفوظ فيستطيع صاحبه الدخول أو إعادة الطلب ببريده.</p>'
+        + '</div>';
+    }).join("");
+  }
+
+  /* ── ⛔ مطرودون ── */
+  function renderExpelled() {
+    var list = (V.data && V.data.expelled || []).filter(function (r) {
+      return hit(V.q, [r.name, r.email, r.role_label]);
+    });
+    if (!list.length) return '<p class="jr-empty">لا مطرودين — الحظر النهائي يظهر هنا مع زر رفع الطرد.</p>';
+    return list.map(function (r) {
+      var acts = V.owner
+        ? '<button type="button" class="jr-btn g" data-act="unban" data-u="' + r.id + '" data-n="' + esc(r.name) + '">🔓 رفع الطرد</button>'
+        : '<span class="jr-badge no">رفع الطرد للمالك حصراً</span>';
+      return '<div class="jr-card"><div class="jr-top">' + avCh(r.name)
+        + '<div class="jr-main"><div class="jr-nm">' + esc(r.name) + '</div>'
+        + '<div class="jr-meta">'
+        + (r.email ? "✉️ " + esc(r.email) : "")
+        + (r.last_seen ? " · 🕒 آخر ظهور " + esc(r.last_seen) : "") + '</div>'
+        + '<div class="jr-badges"><span class="jr-badge rd">⛔ مطرود نهائياً</span>'
+        + '<span class="jr-badge bl">🎯 ' + esc(r.role_label) + '</span>'
+        + (r.note ? '<span class="jr-badge">📝 ' + esc(r.note) + '</span>' : "")
+        + '</div></div></div>'
+        + '<div class="jr-acts">' + acts + '</div>'
+        + '</div>';
+    }).join("");
+  }
+
+  /* ── نافذة تحديد الفئة لحسابات قيد المراجعة (بـ uid — تدعم حسابات بلا تلغرام) ── */
+  function openRoleUid(uid, name) {
+    var dlg = document.getElementById("jrRoleDlg");
+    if (!dlg) {
+      dlg = document.createElement("dialog");
+      dlg.id = "jrRoleDlg";
+      dlg.className = "jr-dlg";
+      dlg.innerHTML = '<div class="jr-dh">🎯 قبول حساب قيد المراجعة</div>'
+        + '<div class="jr-db"><p id="jrRoleUser" style="font-weight:800;margin:0 0 12px"></p>'
+        + '<div class="fld"><label>الفئة بعد القبول</label><div class="rchips" id="jrRoleChips" style="display:flex;gap:6px;flex-wrap:wrap"></div></div>'
+        + '<button type="button" class="btn" id="jrRoleGo" style="margin-top:12px">✅ قبول</button>'
+        + '<button type="button" class="btn gray" id="jrRoleCancel" style="margin-top:8px">إلغاء</button></div>';
+      document.body.appendChild(dlg);
+    }
+    var V2 = { uid: uid, role: null };
+    document.getElementById("jrRoleUser").textContent = name;
+    var chips = document.getElementById("jrRoleChips");
+    chips.innerHTML = roleOpts().map(function (o) {
+      return '<button type="button" class="rchip" data-r="' + o[0] + '">' + o[1] + '</button>';
+    }).join("");
+    chips.querySelectorAll(".rchip").forEach(function (b) {
+      b.addEventListener("click", function () {
+        chips.querySelectorAll(".rchip").forEach(function (x) { x.classList.remove("on"); });
+        b.classList.add("on"); V2.role = b.getAttribute("data-r");
+      });
+    });
+    document.getElementById("jrRoleCancel").onclick = function () { dlg.close(); };
+    document.getElementById("jrRoleGo").onclick = function () {
+      if (!V2.role) { toast("اختر الفئة أولاً.", true); return; }
+      if (V2.role === "admin" && !window.confirm("ترقية هذا المستخدم إلى مدير؟ سيصبح له كل الصلاحيات.")) return;
+      api("/api/users/role", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uid: V2.uid, role: V2.role })
+      }).then(function (d) {
+        dlg.close(); toast("✅ " + (d.message || "تم القبول."));
+        try { if (typeof window.loadUsers === "function") window.loadUsers(); } catch (e) {}
+        refresh();
+      }).catch(function (e) { toast(e.message, true); });
+    };
+    dlg.showModal();
+  }
+
+  /* ── ربط الإجراءات بعد كل رسم ── */
+  function wire() {
+    var body = document.getElementById("jrBody"); if (!body) return;
+    body.querySelectorAll("button[data-act]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var act = b.getAttribute("data-act");
+        if (act === "appr") {
+          var r = findWaiting(b.getAttribute("data-i"));
+          if (r && typeof window.openApprove === "function") {
+            window.openApprove({ id: r.id, name: r.name, username: r.username, email: r.email, role: r.role });
+          }
+        } else if (act === "rej") {
+          rejectReq(+b.getAttribute("data-i"), b.getAttribute("data-n"));
+        } else if (act === "accrole") {
+          openRoleUid(+b.getAttribute("data-u"), b.getAttribute("data-n"));
+        } else if (act === "kick") {
+          kickUser(+b.getAttribute("data-t"), b.getAttribute("data-n"));
+        } else if (act === "reinst") {
+          reinstate(+b.getAttribute("data-i"), b.getAttribute("data-n"));
+        } else if (act === "unban") {
+          unban(+b.getAttribute("data-u"), b.getAttribute("data-n"));
+        }
+      });
+    });
+  }
+  function findWaiting(id) {
+    var regs = (V.data && V.data.waiting) || [];
+    id = +id;
+    for (var i = 0; i < regs.length; i++) if (regs[i].id === id) return regs[i];
+    return null;
+  }
+  function rejectReq(id, name) {
+    if (!guard("jrrej:" + id)) return;
+    confirmbox("🚫 رفض طلب «" + (name || "") + "»؟\nطلبات Google تُحفظ بحالة رفض (لا يعيد الطلب بنفس البريد) وغيرها يُحذف.", "نعم، رفض")
+      .then(function (yes) {
+        if (!yes) { release("jrrej:" + id); return; }
+        api("/api/registrations/delete", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: id })
+        }).then(function (d) {
+          toast("🚫 " + (d.message || "تم الرفض."));
+          try { if (typeof window.loadUsers === "function") window.loadUsers(); } catch (e) {}
+          refresh();
+        }).catch(function (e) { toast(e.message, true); })
+          .finally(function () { release("jrrej:" + id); });
+      });
+  }
+  function kickUser(tid, name) {
+    if (!guard("jrkick:" + tid)) return;
+    confirmbox("⏸ إيقاف (طرد) «" + (name || "") + "»؟ سيُمنع من تلغرام والويب معاً.", "نعم، إيقاف")
+      .then(function (yes) {
+        if (!yes) { release("jrkick:" + tid); return; }
+        api("/api/users/toggle", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ telegram_id: tid, active: false })
+        }).then(function (d) {
+          toast(d.message || "تم الإيقاف.");
+          try { if (typeof window.loadUsers === "function") window.loadUsers(); } catch (e) {}
+          refresh();
+        }).catch(function (e) { toast(e.message, true); })
+          .finally(function () { release("jrkick:" + tid); });
+      });
+  }
+  function reinstate(id, name) {
+    if (!guard("jrre:" + id)) return;
+    confirmbox("🔄 إعادة طلب «" + (name || "") + "» إلى الانتظار؟ يُلغى الرفض المحفوظ.", "نعم، إعادة")
+      .then(function (yes) {
+        if (!yes) { release("jrre:" + id); return; }
+        api("/api/joinreqs/reinstate", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: id })
+        }).then(function (d) {
+          toast((d && d.message) || "أُعيد الطلب إلى الانتظار.");
+          try { if (typeof window.loadUsers === "function") window.loadUsers(); } catch (e) {}
+          refresh();
+        }).catch(function (e) { toast(e.message, true); })
+          .finally(function () { release("jrre:" + id); });
+      });
+  }
+  function unban(uid, name) {
+    if (!guard("jrub:" + uid)) return;
+    confirmbox("🔓 رفع الطرد عن «" + (name || "") + "»؟ يعود الحساب للحياة بفئته.", "نعم، رفع")
+      .then(function (yes) {
+        if (!yes) { release("jrub:" + uid); return; }
+        api("/api/users/ban", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uid: uid, ban: false })
+        }).then(function (d) {
+          toast(d.message || "رُفع الطرد.");
+          try { if (typeof window.loadUsers === "function") window.loadUsers(); } catch (e) {}
+          refresh();
+        }).catch(function (e) { toast(e.message, true); })
+          .finally(function () { release("jrub:" + uid); });
+      });
+  }
+
+  /* ── تحديث الشارة دورياً عندما تكون شاشة المستخدمين ظاهرة ── */
+  setInterval(function () {
+    try {
+      var bar = canSee() ? ensureEntry() : null;
+      if (bar) bar.style.display = "";
+      if (canSee() && usersViewOn() && !V.open && Date.now() - V.loaded > 45000) {
+        V.loaded = Date.now();
+        refresh();
+      }
+    } catch (e) {}
+  }, 4000);
+  window.addEventListener("focus", function () {
+    try { if (V.open) refresh(); } catch (e) {}
+  });
+  /* موافقة «تفعيل عضوية» الحوارية تعيد رسم بيانات المركز عند إغلاقها */
+  document.addEventListener("DOMContentLoaded", function () {
+    try {
+      var d = document.getElementById("dlgApprove");
+      if (d) d.addEventListener("close", function () { if (V.open) refresh(); updateBadge(); });
+    } catch (e) {}
+  });
+  try { ensureEntry(); } catch (e) {}
+})();
+'''
+
+# ═══ v240 (ختم 117): طبقة الجرد الفعلي الشامل — تُحقن حصناً في كل نسخة صفحة ═══
+
+_PWA_STK240_CSS = r'''
+/* ═══ v240: الجرد الفعلي الشامل — نفس هوية التطبيق ═══ */
+.stk-entry{white-space:nowrap}
+.stk-wrap{position:fixed;inset:0;z-index:9996;display:none;align-items:flex-end;justify-content:center;
+  background:rgba(16,28,44,.55);backdrop-filter:blur(3px)}
+.stk-wrap.on{display:flex}
+.stk-panel{width:100%;max-width:680px;max-height:94vh;display:flex;flex-direction:column;
+  background:var(--card,#fff);border-radius:22px 22px 0 0;box-shadow:0 -18px 60px rgba(0,0,0,.35);
+  overflow:hidden;animation:stkUp .22s ease-out}
+@keyframes stkUp{from{transform:translateY(18px);opacity:.6}to{transform:none;opacity:1}}
+@media(min-width:700px){.stk-panel{border-radius:20px;max-height:90vh;margin-bottom:5vh}}
+.stk-head{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:14px 16px;background:linear-gradient(135deg,var(--brand,#1c2e4a),var(--brand2,#13203a));color:#fff}
+.stk-head h3{margin:0;font-size:16px;font-weight:800}
+.stk-sub{margin:3px 0 0;font-size:11.5px;opacity:.75}
+.stk-headbtns{display:flex;gap:6px;align-items:center}
+.stk-x{border:0;background:rgba(255,255,255,.14);color:#fff;width:32px;height:32px;border-radius:10px;
+  cursor:pointer;font-size:14px;font-weight:800;flex:0 0 auto}
+.stk-progress{padding:12px 14px 0}
+.stk-bar{height:10px;border-radius:999px;background:rgba(127,127,127,.18);overflow:hidden}
+.stk-fill{height:100%;width:0;border-radius:999px;
+  background:linear-gradient(90deg,var(--gold,#c9a227),#e0b64c);transition:width .35s ease}
+.stk-progtxt{margin-top:6px;font-size:12px;font-weight:700;color:var(--mut,#6d6f78)}
+.stk-body{flex:1;overflow-y:auto;padding:12px 14px 16px;-webkit-overflow-scrolling:touch}
+.stk-row{background:var(--bg,#f2f3f5);border-radius:15px;padding:12px;margin:0 0 9px;transition:opacity .25s,transform .25s}
+.stk-row.out{opacity:0;transform:translateX(-14px)}
+.stk-top{display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap}
+.stk-info{flex:1;min-width:150px}
+.stk-info b{font-size:14px;font-weight:800;overflow-wrap:anywhere}
+.stk-info span{display:block;font-size:11.5px;color:var(--mut,#6d6f78);margin-top:3px;overflow-wrap:anywhere}
+.stk-act{display:flex;gap:6px;align-items:center;flex:0 0 auto}
+.stk-in{width:110px;border-radius:11px;border:1px solid rgba(127,127,127,.32);background:var(--card,#fff);
+  color:var(--ink,#2e3338);padding:8px 10px;font-family:inherit;font-size:14px;font-weight:700;text-align:center}
+.stk-act .btn{flex:0 0 auto}
+.stk-zeromini{font-size:11.5px;color:var(--mut,#6d6f78);margin-top:6px}
+.stk-done{background:var(--bg,#f2f3f5);border-radius:15px;padding:11px 12px;margin:0 0 8px;
+  border-right:3px solid var(--ok,#23a55a)}
+.stk-done b{font-size:13.5px;font-weight:800}
+.stk-done span{display:block;font-size:11.5px;color:var(--mut,#6d6f78);margin-top:3px;overflow-wrap:anywhere}
+.stk-dplus{color:#15803d;font-weight:800}
+.stk-dminus{color:#b91c1c;font-weight:800}
+'''
+
+_PWA_STK240_JS = r'''/* ═══ v240 (ختم 117): الجرد الفعلي الشامل — واجهة موحدة بدل الضبط سلعة-سلعة ═══
+   زر «🧮 الجرد الفعلي» في رأس شاشة المخزون (لمن يملك صلاحية الجرد الفعلي
+   الشامل أو الإدارة) يفتح لوحة واحدة تعرض كل السلع التي لم تُجرد بعد في
+   الجولة الحالية. حفظ الكمية الفعلية لسلعة = تختفي من القائمة فوراً وتبقى
+   فقط السلع التي لم تُجرد، مع شريط تقدم (تم جرد X من Y) وقسم «تم جردها»
+   يعرض الفارق ومَن جرده ومتى — و«🆕 جولة جديدة» (للمدير) تعيد الكل للقائمة.
+   الحفظ يمر عبر /api/stocktake/set = نفس محرك الجرد الحالي + سجل التدقيق. ═══ */
+(function () {
+  "use strict";
+  if (window.__v240stk) return;
+  window.__v240stk = 1;
+
+  var W = { open: false, tab: "rem", q: "", data: null, busy: {}, reason: "" };
+  var REASONS = ["🧮 جرد دوري", "📝 تصحيح عدّ", "📦 تالف/مفقود", "⚖️ تسوية فرق"];
+
+  function $(s) { try { return document.querySelector(s); } catch (e) { return null; } }
+  function esc(s) {
+    try { if (typeof window.esc === "function") return window.esc(s); } catch (e0) {}
+    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+  function toast(m, e) {
+    try { if (typeof window.toast === "function") { window.toast(m, e); return; } } catch (e1) {}
+    try { alert(m); } catch (e2) {}
+  }
+  function confirmbox(msg, yes) {
+    try { if (typeof window.v90confirm === "function") return window.v90confirm(msg, { yes: yes || "تأكيد" }); } catch (e) {}
+    return Promise.resolve(window.confirm(msg));
+  }
+  function api(p, o) { return window.api(p, o); }
+  function canSee() {
+    try { return !!(window.S && S.perms && (S.perms.stocktake || S.perms.admin)); } catch (e) { return false; }
+  }
+  function isAdmin() {
+    try { return !!(window.S && S.perms && S.perms.admin); } catch (e) { return false; }
+  }
+  function guard(key) {
+    try { if (typeof window.opGuard === "function") return window.opGuard(key); } catch (e) {}
+    if (W.busy[key]) return false;
+    W.busy[key] = 1; return true;
+  }
+  function release(key) {
+    try { if (typeof window.opRelease === "function") { window.opRelease(key); return; } } catch (e) {}
+    delete W.busy[key];
+  }
+
+  /* ── زر الدخول في رأس شاشة المخزون ── */
+  function ensureEntry() {
+    var head = document.querySelector("#v-inv .invhead");
+    if (!head) return null;
+    var b = document.getElementById("stkOpenBtn");
+    if (!b) {
+      b = document.createElement("button");
+      b.type = "button";
+      b.id = "stkOpenBtn";
+      b.className = "btn mini stk-entry";
+      b.style.display = "none";
+      b.textContent = "🧮 الجرد الفعلي";
+      head.appendChild(b);
+      b.addEventListener("click", function () { openPanel(); });
+    }
+    return b;
+  }
+
+  function ensurePanel() {
+    var w = document.getElementById("stkWrap");
+    if (w) return w;
+    w = document.createElement("div");
+    w.id = "stkWrap";
+    w.className = "stk-wrap";
+    w.innerHTML = '<div class="stk-panel" role="dialog" aria-label="الجرد الفعلي الشامل">'
+      + '<div class="stk-head"><div><h3>🧮 الجرد الفعلي الشامل</h3>'
+      + '<p class="stk-sub" id="stkRoundInfo">—</p></div>'
+      + '<div class="stk-headbtns">'
+      + '<button type="button" class="jr-btn y" id="stkNewRound" style="display:none">🆕 جولة جديدة</button>'
+      + '<button type="button" class="stk-x" id="stkClose" title="إغلاق">✕</button></div></div>'
+      + '<div class="stk-progress"><div class="stk-bar"><div class="stk-fill" id="stkFill"></div></div>'
+      + '<div class="stk-progtxt" id="stkProgTxt">—</div></div>'
+      + '<div class="jr-chips" id="stkChips"></div>'
+      + '<div class="jr-searchw"><input type="search" class="jr-search" id="stkQ" '
+      + 'placeholder="🔎 ابحث باسم السلعة…" autocomplete="off"></div>'
+      + '<div class="jr-searchw" id="stkReasonW"><label style="font-size:11.5px;color:var(--mut,#6d6f78);display:block;margin:0 0 5px">سبب الجرد (اختياري — يسجَّل مع كل حفظ)</label>'
+      + '<div class="rchips" id="stkReasons" style="display:flex;gap:6px;flex-wrap:wrap"></div></div>'
+      + '<div class="stk-body" id="stkBody"><p class="jr-empty">جارٍ التحميل…</p></div>'
+      + '</div>';
+    document.body.appendChild(w);
+    w.querySelector("#stkClose").addEventListener("click", closePanel);
+    w.querySelector("#stkQ").addEventListener("input", function () {
+      W.q = w.querySelector("#stkQ").value || ""; render();
+    });
+    w.querySelector("#stkNewRound").addEventListener("click", newRound);
+    var rg = w.querySelector("#stkReasons");
+    rg.innerHTML = REASONS.map(function (r, i) {
+      return '<button type="button" class="rchip" data-r="' + esc(r) + '">' + esc(r) + '</button>';
+    }).join("");
+    rg.querySelectorAll(".rchip").forEach(function (b) {
+      b.addEventListener("click", function () {
+        rg.querySelectorAll(".rchip").forEach(function (x) { x.classList.remove("on"); });
+        b.classList.add("on");
+        W.reason = (W.reason === b.getAttribute("data-r")) ? "" : b.getAttribute("data-r");
+        if (!W.reason) b.classList.remove("on");
+      });
+    });
+    w.querySelector("#stkChips").addEventListener("click", function (ev) {
+      var b = ev.target.closest("button[data-tab]");
+      if (!b) return;
+      W.tab = b.getAttribute("data-tab") || "rem";
+      render();
+    });
+    return w;
+  }
+
+  function openPanel() {
+    if (!canSee()) { toast("واجهة الجرد الشامل لمن يملك صلاحية «الجرد الفعلي الشامل».", true); return; }
+    ensurePanel();
+    W.open = true;
+    document.getElementById("stkWrap").classList.add("on");
+    document.getElementById("stkNewRound").style.display = isAdmin() ? "" : "none";
+    refresh();
+  }
+  function closePanel() {
+    W.open = false;
+    var w = document.getElementById("stkWrap");
+    if (w) w.classList.remove("on");
+  }
+
+  function refresh() {
+    if (!canSee()) return;
+    return api("/api/stocktake", { noCache: true })
+      .then(function (d) { W.data = d || null; if (W.open) render(); })
+      .catch(function (e) {
+        if (W.open) document.getElementById("stkBody").innerHTML =
+          '<p class="jr-empty">' + esc(e && e.message ? e.message : "تعذر جلب البيانات.") + '</p>';
+      });
+  }
+
+  function newRound() {
+    if (!isAdmin()) return;
+    if (!guard("stkstart")) return;
+    confirmbox("🆕 بدء جولة جرد جديدة؟ كل السلع الحية تعود إلى قائمة «لم تُجرد بعد» والعدّادات تبدأ من الصفر.", "نعم، بدء الجولة")
+      .then(function (yes) {
+        if (!yes) { release("stkstart"); return; }
+        api("/api/stocktake/start", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        }).then(function (d) {
+          toast((d && d.message) || "بدأت جولة جديدة.");
+          refresh();
+        }).catch(function (e) { toast(e.message, true); })
+          .finally(function () { release("stkstart"); });
+      });
+  }
+
+  function prog() {
+    var d = W.data || {};
+    var total = d.total || 0, counted = d.counted || 0;
+    var pct = total > 0 ? Math.round((counted / total) * 100) : 0;
+    var fill = document.getElementById("stkFill");
+    if (fill) fill.style.width = pct + "%";
+    var txt = document.getElementById("stkProgTxt");
+    if (txt) txt.textContent = "✅ تم جرد " + counted + " من " + total + " سلعة — " + pct + "%"
+      + " · ⏳ المتبقي: " + Math.max(0, total - counted);
+    var ri = document.getElementById("stkRoundInfo");
+    if (ri) ri.textContent = d.round_started ? "الجولة بدأت: " + d.round_started : "—";
+  }
+
+  function hit(q, fields) {
+    var s = String(q || "").trim().toLowerCase();
+    if (!s) return true;
+    return fields.some(function (v) {
+      return String(v == null ? "" : v).toLowerCase().indexOf(s) !== -1;
+    });
+  }
+
+  function render() {
+    var w = document.getElementById("stkWrap"); if (!w) return;
+    prog();
+    var d = W.data || {};
+    var remN = (d.remaining || []).length;
+    var doneN = (d.counted_items || []).length;
+    document.getElementById("stkChips").innerHTML =
+      '<button type="button" data-tab="rem" class="' + (W.tab === "rem" ? "on" : "") + '">⏳ لم تُجرد بعد (' + remN + ')</button>'
+      + '<button type="button" data-tab="done" class="' + (W.tab === "done" ? "on" : "") + '">✅ تم جردها (' + doneN + ')</button>';
+    var body = document.getElementById("stkBody");
+    var h = "";
+    if (!W.data) h = '<p class="jr-empty">جارٍ التحميل…</p>';
+    else if (W.tab === "rem") {
+      var rows = (d.remaining || []).filter(function (p) {
+        return hit(W.q, [p.name, p.location]);
+      });
+      if (!rows.length) {
+        h = (d.remaining || []).length
+          ? '<p class="jr-empty">لا نتائج مطابقة لبحثك.</p>'
+          : '<p class="jr-empty">🎉 اكتمل جرد هذه الجولة — كل السلع ضُبطت كمياتها الفعلية.'
+          + (isAdmin() ? '<br><br><button type="button" class="jr-btn y" id="stkEmptyNew">🆕 بدء جولة جديدة</button>' : "")
+          + '</p>';
+      } else {
+        h = rows.map(function (p) {
+          var minNote = (p.min > 0 && p.qty <= p.min)
+            ? '<span class="stk-zeromini">🔴 الكمية المسجلة عند حد النقص (' + p.qty + ' ≤ ' + p.min + ')</span>' : "";
+          return '<div class="stk-row" data-id="' + p.id + '">'
+            + '<div class="stk-top"><div class="stk-info"><b>' + esc(p.name) + '</b>'
+            + '<span>⚖️ المسجل حالياً: <b>' + p.qty + '</b>'
+            + (p.min > 0 ? " · 📊 الحد الأدنى: " + p.min : "")
+            + (p.location ? " · 📍 " + esc(p.location) : "") + '</span>' + minNote + '</div>'
+            + '<div class="stk-act"><input type="number" class="stk-in" inputmode="numeric" min="0" '
+            + 'placeholder="العدّ الفعلي" data-id="' + p.id + '">'
+            + '<button type="button" class="btn mini stk-save" data-id="' + p.id + '">💾 حفظ</button></div></div>'
+            + '</div>';
+        }).join("");
+      }
+    } else {
+      var done = (d.counted_items || []).filter(function (p) {
+        return hit(W.q, [p.name, p.by]);
+      });
+      h = done.length ? done.map(function (p) {
+        var diffTxt = "";
+        if (p.prev != null && p.diff) {
+          diffTxt = ' · الفارق: <span class="' + (p.diff > 0 ? "stk-dplus" : "stk-dminus") + '">'
+            + (p.diff > 0 ? "+" : "") + p.diff + '</span>';
+        }
+        return '<div class="stk-done"><b>📦 ' + esc(p.name) + '</b>'
+          + '<span>⚖️ المسجل ' + (p.prev != null ? p.prev : "—") + ' ← الفعلي <b>' + p.qty + '</b>' + diffTxt
+          + ' · 👤 ' + esc(p.by || "—") + ' · 🕒 ' + esc(p.at || "—") + '</span></div>';
+      }).join("")
+        : '<p class="jr-empty">لم تُجرد أي سلعة في هذه الجولة بعد — احفظ أول كمية فعلية لتظهر هنا.</p>';
+    }
+    body.innerHTML = h;
+    var en = body.querySelector("#stkEmptyNew");
+    if (en) en.addEventListener("click", newRound);
+    body.querySelectorAll(".stk-save").forEach(function (b) {
+      b.addEventListener("click", function () { saveItem(+b.getAttribute("data-id"), b); });
+    });
+    body.querySelectorAll(".stk-in").forEach(function (inp) {
+      inp.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          var row = inp.closest(".stk-row");
+          var btn = row && row.querySelector(".stk-save");
+          if (btn) btn.click();
+        }
+      });
+    });
+  }
+
+  function saveItem(pid, btn) {
+    var row = document.querySelector('.stk-row[data-id="' + pid + '"]');
+    var inp = row ? row.querySelector(".stk-in") : null;
+    var val = inp ? String(inp.value || "").trim() : "";
+    if (val === "" || isNaN(Number(val))) { toast("اكتب العدّ الفعلي للسلعة أولاً.", true); return; }
+    var qty = parseInt(val, 10);
+    if (isNaN(qty) || qty < 0) { toast("الكمية الفعلية لا تقبل قيماً سالبة.", true); return; }
+    if (!guard("stk:" + pid)) return;
+    if (btn) { btn.disabled = true; btn.textContent = "جارٍ الحفظ…"; }
+    api("/api/stocktake/set", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ product_id: pid, quantity: qty, reason: W.reason || "" })
+    }).then(function (d) {
+      toast("⚖️ " + (d.message || "تم الحفظ."));
+      try { if (typeof window.loadInventory === "function") window.loadInventory(); } catch (e2) {}
+      /* اختفاء فوري: أزل الصف من القائمة محلياً وحدّث العدّادات قبل انتظار التحديث */
+      var d2 = W.data;
+      if (d2) {
+        var _item = null;
+        d2.remaining = (d2.remaining || []).filter(function (p) {
+          if (p.id === pid) { _item = p; return false; }
+          return true;
+        });
+        d2.counted = (d2.counted || 0) + 1;
+        d2.remaining_n = Math.max(0, (d2.remaining_n || 0) - 1);
+        d2.counted_items = [{
+          id: pid, name: (_item && _item.name) || "",
+          at: "الآن", by: (window.S && S.user && S.user.name) || "—",
+          qty: qty, prev: (_item && _item.qty != null) ? _item.qty : null, diff: 0
+        }].concat(d2.counted_items || []).slice(0, 200);
+      }
+      if (row) {
+        row.classList.add("out");
+        setTimeout(function () { if (W.open) render(); else prog(); }, 240);
+      } else if (W.open) render();
+      else prog();
+      release("stk:" + pid);
+      refresh();
+    }).catch(function (e) {
+      toast(e.message, true);
+      if (btn) { btn.disabled = false; btn.textContent = "💾 حفظ"; }
+      release("stk:" + pid);
+    });
+  }
+
+  /* ── ظهور زر الدخول حسب الصلاحية + تحديث دوري خفيف ── */
+  setInterval(function () {
+    try {
+      var b = ensureEntry();
+      if (b) b.style.display = canSee() ? "" : "none";
+    } catch (e) {}
+  }, 4000);
+  window.addEventListener("focus", function () {
+    try { if (W.open) refresh(); } catch (e) {}
+  });
+  try { ensureEntry(); } catch (e) {}
+})();
+'''
 def _pwa_inject_floating_layers(out):
     """v141: حصن الحقن الذاتي — طبقات الواجهة العائمة (v132 زرا ＋/− السريعان،
     v135 الإحساس الذكي، v137+v138 البلاغات ومعالجتها، v141 شريط التذكير
@@ -23152,6 +26070,21 @@ def _pwa_inject_floating_layers(out):
         # من قائمة المستخدمين المحدّثة من الخادم (S.usrLast) فتعكس الحقيقة فوراً.
         if 'id="v160ui"' not in html:
             add += ('<script id="v160ui">\n' + _PWA_V160_JS + '\n</script>\n')
+        # ختم 115: حصن الحقن — مركز «💾 النسخ الاحتياطي» في صفحة الإعدادات
+        # (نقاط API الخمس من ختم 112 كانت بلا واجهة — هذه الطبقة تكملها وتضيف
+        # رفع النسخة القديمة من الجهاز مباشرة بلا حد 20MB وبلا تيليجرام)
+        if '__v115bk' not in html:
+            add += ('<style id="v115bkcss">' + _PWA_V115_BK_CSS + '</style>\n'
+                    '<script id="v115bk">\n' + _PWA_V115_BK_JS + '\n</script>\n')
+
+        # v240 (ختم 117): مركز طلبات الانضمام + واجهة الجرد الفعلي الشامل —
+        # حصن الحقن ذاته: تُحقن دائماً إن غابت عن الصفحة مهما تغيّر ملف القرص
+        if '__v240jr' not in html:
+            add += ('<style id="v240jrcss">' + _PWA_V240JR_CSS + '</style>\n'
+                    '<script id="v240jr">\n' + _PWA_V240JR_JS + '\n</script>\n')
+        if '__v240stk' not in html:
+            add += ('<style id="v240stkcss">' + _PWA_STK240_CSS + '</style>\n'
+                    '<script id="v240stk">\n' + _PWA_STK240_JS + '\n</script>\n')
         if not add:
             return out
         pos = html.rindex("</body>")
@@ -23219,20 +26152,6 @@ def _pwa_strip_pulse_layers(body):
     return stripped
 
 
-# ═══ Le Roi AI (P1) — تحميل وكيل القراءة فقط بأمان: فشله لا يوقف الإقلاع أبداً ═══
-try:
-    import leroi_ai as _leroi_ai_mod
-    _leroi_ai_mod.init()
-    def _leroi_agent_inject(out):
-        return _leroi_ai_mod.pwa_inject(out)
-    logging.info("[LEROI-AI-P1] agent module loaded (phase 1, read-only)")
-except Exception as _leroi_init_e:
-    logging.warning("[LEROI-AI-P1] agent module disabled (app unaffected): %r", _leroi_init_e)
-    _leroi_ai_mod = None
-    def _leroi_agent_inject(out):
-        return out
-
-
 def _pwa_patch_html(body):
     """v79: يطبّق رقع آلية التحديث الداخلي على pwa.html قبل تقديمه للمتصفح.
     الهدف: إصلاح حلقة إشعار «يوجد تحديث جديد» من bot.py وحده — ملف pwa.html على
@@ -23249,7 +26168,7 @@ def _pwa_patch_html(body):
             out = out.replace(ob, nb)
         else:
             logging.warning("[PWA][v79] تخطّي رقعة (مرساة x%s): %s", n, old[:50])
-    return _pwa_inject_floating_layers(_pwa_ensure_head_layers(_leroi_agent_inject(out)))
+    return _pwa_inject_floating_layers(_pwa_ensure_head_layers(out))
 
 
 # ═══ v203: شارة «بيئة تجريبية» اختيارية — للنسخ المستقلة/التجريبية فقط ═══
@@ -24496,8 +27415,8 @@ def _pwa_norm_username(u):
 # v193: حساب المالك الثابت — القيم الآن من متغيرات البيئة (بلا بيانات شخصية مثبتة)
 # الآلية نفسها حرفياً: ضمان الحساب وإصلاح كلمة المرور/الفئة عند كل إقلاع.
 # لنشر يخصك: OWNER_LOGIN / OWNER_PASSWORD / OWNER_TG / OWNER_NAME في البيئة.
-_OWNER_LOGIN = os.getenv("OWNER_LOGIN", "owner")
-_OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "ChangeMe-123456")
+_OWNER_LOGIN = os.getenv("OWNER_LOGIN", "owner").strip()
+_OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "ChangeMe-123456").strip()
 _OWNER_TG = int(os.getenv("OWNER_TG", "0") or 0)   # 0 = بلا ربط تلغرام تلقائي
 _OWNER_NAME = os.getenv("OWNER_NAME", "المالك")
 
@@ -24598,6 +27517,19 @@ def _pwa_ensure_owner():
                 r2 = cur.fetchone()
                 if r2:
                     uid = r2[0]
+                    # ختم 115: إن كان الحساب مدموجاً في حساب آخر (بقرار المالك) فالمالك
+                    # الحقيقي هو الناجي — اتبع سلسلة merged_into حتى الصف الباقي
+                    # ولا تُعِد تنشيط الحساب المدموج
+                    for _hop in range(6):
+                        try:
+                            cur.execute("SELECT merged_into FROM users WHERE id = %s", (uid,))
+                            _mi = cur.fetchone()
+                        except Exception:
+                            conn.rollback()
+                            break
+                        if _mi is None or _mi[0] is None or _mi[0] == uid:
+                            break
+                        uid = _mi[0]
                     cur.execute(
                         "UPDATE users SET role = %s, active = TRUE, banned = FALSE "
                         "WHERE id = %s", (ROLE_ADMIN, uid))
@@ -24683,12 +27615,15 @@ def _esc_h(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _merge_two_users(dst_id, src_id, delete_src):
+def _merge_two_users(dst_id, src_id, delete_src, allow_protected=False):
     """v53: دمج حساب (المصدر) في حساب آخر (الناجي) — ينقل كل السجلات إليه.
     يعيد قاموس عدّادات ما نُقل، ويرفع استثناء عند أي مانع.
     • delete_src=True → حذف صف المصدر (حسابات التطبيق بلا تلجرام فقط، حارس SQL).
     • delete_src=False → إيقاف المصدر ووسمه merged_into (حساب تلجرام حقيقي
-      لا يُحذف حتى لا يعيد /start إنشاءه مكرراً)."""
+      لا يُحذف حتى لا يعيد /start إنشاءه مكرراً).
+    • ختم 115: allow_protected=True (صاحب البوت حصراً) يفتح الدمج مع
+      الحسابات المحمية/الإدارية بقرار المالك — الناجي يبقى محتفظاً بدوره
+      وبياناته، والمصدر يُوقف ولا يُحذف."""
     dst_id, src_id = int(dst_id), int(src_id)
     if dst_id == src_id:
         raise RuntimeError("لا يمكن دمج الحساب في نفسه")
@@ -24703,7 +27638,8 @@ def _merge_two_users(dst_id, src_id, delete_src):
             raise RuntimeError("أحد الحسابين غير موجود")
         for r in found.values():
             if r["role"] == "admin" or _protected_account(r["telegram_id"]):
-                raise RuntimeError("لا يمكن دمج حساب إداري/محمي")
+                if not allow_protected:
+                    raise RuntimeError("لا يمكن دمج حساب إداري/محمي")
         with conn.cursor() as cur:
             # دخول التطبيق: إن للناجي رقم سرّاً أبقيناه وإلا انتقل رقم المدمج
             cur.execute("SELECT 1 FROM pwa_auth WHERE user_id = %s", (dst_id,))
@@ -25540,6 +28476,8 @@ def _pwa_perm_map(user):
         # v107: بوابات الوحدات المُعاد ربطها (طلبات التوريد + المعلقة)
         "supply_order": _p(PERM_SUPPLY_ORDER),
         "pending": _p(PERM_PENDING),
+        # v240: واجهة الجرد الفعلي الشامل — المدراء بالفئة أو مَن أُعطيته الصلاحية
+        "stocktake": _p(PERM_STOCKTAKE),
     }
 
 
@@ -26831,8 +29769,11 @@ def _pwa_api_qty(user, product_id, qtype, quantity, reason, op_key=None):
         if not user_perm_enabled(user.get("telegram_id"), role, PERM_REMOVE):
             return False, "ليست لديك صلاحية إخراج الكميات."
     elif qtype == "reconcile":
-        if role not in (ROLE_ADMIN, ROLE_MANAGER):
-            return False, "الجرد للمدراء فقط."
+        # v240: الجرد للمدراء كما كان، أو لمن أُعطيته صلاحية «🧮 الجرد الفعلي
+        # الشامل» (فئة أو مستخدم) — نفس محرك الصلاحيات، بلا نظام موازٍ.
+        if (role not in (ROLE_ADMIN, ROLE_MANAGER)
+                and not user_perm_enabled(user.get("telegram_id"), role, PERM_STOCKTAKE)):
+            return False, "الجرد للمدراء أو لمن يملك صلاحية الجرد الفعلي."
     else:
         return False, "نوع عملية غير معروف."
     if not isinstance(quantity, int) or quantity < 0:
@@ -27886,9 +30827,10 @@ def _pwa_api_movements_duplicates(user):
     cur_key = None
 
     def _flush():
-        # v245: نفس العضو أيضاً — التسجيل المزدوج بالخطأ من شخص واحد كان يفلت من الفحص
         if len(cur_list) >= 2:
-            clusters.append(list(cur_list))
+            userset = {r["user_id"] for r in cur_list if r["user_id"] is not None}
+            if len(userset) >= 2:
+                clusters.append(list(cur_list))
 
     for r in rows:
         key = (r["product_id"], r["type"], int(r["quantity"] or 0))
@@ -31685,11 +34627,16 @@ async def pwa_login_handler(request):
                         + " دقيقة ثم أعد المحاولة.")
     # v193: حساب المالك الثابت — ضمان فوري قبل الفحص حتى لا يُحبس المالك
     # أبداً (تغيير عرضي لكلمة المرور، إيقاف، أو استرجاع نسخة قديمة يصلح نفسه هنا)
-    try:
-        if _pwa_norm_username(username_raw) == _OWNER_LOGIN:
+    # v255: المقارنة بالمطبَّع من الطرفين (كانت حساسة لحالة الأحرف فتخطئ
+    # Youssef_d1 مثلاً) + إن فشل الضمان لقاعدة غير متاحة فالرسالة واضحة
+    # بدل «بيانات غير صحيحة» المضللة. الضمان ينشئ الحساب حتى على قاعدة فارغة.
+    if _pwa_norm_username(username_raw) == _pwa_norm_username(_OWNER_LOGIN):
+        try:
             await _pwa_run(_pwa_ensure_owner)
-    except Exception:
-        pass
+        except Exception as e:
+            await _pwa_run(_audit_log, "owner_ensure_fail", None,
+                           details=str(e)[:120], ip=ip)
+            return _pwa_err(503, "قاعدة البيانات غير متاحة الآن — أعد المحاولة بعد قليل.")
     ok, result, err = await _pwa_run(_pwa_api_login,
                                      username_raw, str(body.get("password", "")))
     # v193: سجل الدخول الدائم — كل محاولة تُحفظ (ناجحة/فاشلة) ولا تُمس أبداً
@@ -32347,6 +35294,49 @@ def _pwa_google_find_rejected(email):
         release_connection(conn)
 
 
+def _pwa_google_auto_pending(email, name=""):
+    """v255: بديل نافذة «ربط أو انضمام» المُزالة بقرار المالك — بريد Google
+    مجهول → حساب «قيد المراجعة» نشط يدخل فوراً بوضع الاطلاع الخادمي
+    (قائمة السماح في _pwa_auth_user تقصر فئة pending أصلاً). بلا كلمات
+    قديمة وبلا موافقة بوت؛ الترقية لفئة كاملة تبقى قرار الإدارة من
+    لوحة المستخدمين. telegram_id سالب توليدي (نمط v87.1 المعتمد للسجلات
+    بلا تلغرام) — فريد تحت الصفر دائماً."""
+    email = str(email or "").strip().lower()
+    if not email or not _PWA_GEMAIL_RE.match(email):
+        return None
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "google_login_disabled BOOLEAN NOT NULL DEFAULT FALSE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "google_linked_at TIMESTAMPTZ")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "identity_verified BOOLEAN")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "banned BOOLEAN DEFAULT FALSE")
+            cur.execute(
+                "INSERT INTO users (telegram_id, username, first_name, role, active, "
+                "email, identity_verified, google_linked_at) "
+                "VALUES ((SELECT COALESCE(MIN(telegram_id), 0) - 1 FROM users "
+                "         WHERE telegram_id < 0), NULL, %s, %s, TRUE, %s, TRUE, NOW()) "
+                "ON CONFLICT DO NOTHING",
+                ((str(name or email.split("@")[0]))[:120], ROLE_PENDING, email))
+        conn.commit()
+    except Exception as e:
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+        logging.error("[PWA][v255] auto-pending insert failed: " + str(e)[:160])
+    finally:
+        if conn is not None:
+            release_connection(conn)
+    return _pwa_google_find_user(email)
+
+
 def _pwa_google_do_link(uid, email):
     """v158: ربط بريد Google الموثق بحساب قائم — بلا حساب مكرر وبلا تجاوز:
     المستخدم موثق بجلسته الحالية، والبريد لا يُكتب فوق حساب آخر."""
@@ -32597,6 +35587,16 @@ async def pwa_google_start_handler(request):
     """زر «الدخول بحساب Google» → نافذة اختيار الحسابات في جوجل."""
     if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET):
         return _pwa_err(503, "دخول Google غير مهيأ على الخادم.")
+    # v255: تحقق شكلي قبل التحويل إلى جوجل — معرّف خاطئ كان يعطي صفحة
+    # «401. حدث خطأ» من جوجل نفسها بلا أي دليل على المتغير المطلوب إصلاحه.
+    if (not GOOGLE_CLIENT_ID.endswith(".apps.googleusercontent.com")
+            or any(_c in GOOGLE_CLIENT_ID for _c in ('"', "'", " "))
+            or any(_c in GOOGLE_CLIENT_SECRET for _c in ('"', "'", " "))):
+        return _pwa_err(503,
+                        "GOOGLE_CLIENT_ID في Render غير صالح — يجب أن يكون معرّف OAuth "
+                        "كاملاً ينتهي بـ apps.googleusercontent.com بلا علامات تنصيص "
+                        "ولا مسافات. صحّح GOOGLE_CLIENT_ID و GOOGLE_CLIENT_SECRET "
+                        "في متغيرات البيئة ثم أعد النشر.")
     ip = request.remote or "؟"
     try:
         await _pwa_run(_pwa_login_gate, "gstart|" + ip)
@@ -32685,6 +35685,47 @@ async def pwa_google_callback_handler(request):
                         httponly=True, samesite=_cs_same, secure=_cs_secure, path="/")
         raise resp
     found = await _pwa_run(_pwa_google_find_user, email)
+    # v254: بريد المالك المصرَّح (OWNER_GOOGLE_EMAIL) → ربط/تزويد ذاتي فوري:
+    # جلسة كاملة بلا نافذة «ربط أو انضمام» وبلا كلمات قديمة وبلا أي موافقة
+    # بوت — الهوية مثبتة من المتغير + توثيق Google، وتعمل حتى على قاعدة فارغة.
+    if not found and _pwa_is_owner_gemail(email):
+        found = await _pwa_run(_pwa_ensure_owner_user, email, name)
+        if found:
+            await _pwa_run(_audit_log, "google_owner_login", None,
+                           details=email + " — ربط/تزويد ذاتي v254", ip=ip)
+    # بريد غير معروف أو غير نشط → حالاته المعروفة ثم v255: دخول قيد المراجعة
+    if not found:
+        any_row = await _pwa_run(_pwa_google_find_any_user, email)
+        if any_row:
+            # موجود لكنه منتظر/موقوف/زبون — v209: حساب نشط معطّل دخول Google له
+            # ليس «موقوفاً»: ?google=disabled برسالة صحيحة بدل «موقوف أو معلّق»
+            _gstat = ("disabled"
+                      if (any_row.get("active") and any_row.get("google_login_disabled"))
+                      else "wait")
+            await _pwa_run(_audit_log, "google_login_fail", None,
+                           details=email + " — الفئة: " + str(any_row.get("role"))
+                           + (" — دخول Google معطّل لهذا الحساب" if _gstat == "disabled" else ""),
+                           ip=ip)
+            _google_return_redirect(base, apk,
+                                    (PWA_PAGES_URL if st.get("pg") else base) + "/?google=" + _gstat)
+        # v158: طلب Google سابق بهذا البريد رُفض؟ الحالة محفوظة — الدخول ممنوع
+        if await _pwa_run(_pwa_google_find_rejected, email):
+            _ot = _google_ot_new("rejected", {"email": email})
+            if apk:
+                _google_return_redirect(base, True,
+                                        base + "/api/auth/google/exchange?ot=" + _uparse.quote(_ot))
+            _google_return_redirect(base, False,
+                                    (PWA_PAGES_URL if st.get("pg") else base) + "/?google=rejected")
+        if not _pwa_self_register_enabled():
+            return _pwa_err(403, "التسجيل الذاتي معطّل حالياً — راجع إدارة المؤسسة.")
+        # v255: نافذة «ربط أو انضمام» أُزالة نهائياً بقرار المالك — البريد
+        # المجهول يُنشأ حساباً «قيد المراجعة» ويدخل فوراً بوضع الاطلاع الخادمي
+        # (قائمة السماح في _pwa_auth_user تقصر فئة pending أصلاً)، بلا كلمات
+        # قديمة وبلا موافقة بوت؛ الترقية لفئة كاملة تبقى قرار الإدارة.
+        found = await _pwa_run(_pwa_google_auto_pending, email, name)
+        if found:
+            await _pwa_run(_audit_log, "google_auto_pending", None,
+                           details=email + " — حساب قيد المراجعة (v255)", ip=ip)
     if found:
         token = await _pwa_run(_pwa_create_session, found["id"])
         user = {"id": found["id"], "name": found["first_name"] or found["tg_username"] or name,
@@ -32705,37 +35746,6 @@ async def pwa_google_callback_handler(request):
         resp.set_cookie(PWA_COOKIE, token, max_age=PWA_SESSION_DAYS * 86400,
                         httponly=True, samesite=_cs_same, secure=_cs_secure, path="/")
         raise resp
-    # بريد غير معروف → عضوية قيد التفعيل؟
-    any_row = await _pwa_run(_pwa_google_find_any_user, email)
-    if any_row:
-        # موجود لكنه منتظر/موقوف/زبون — v209: حساب نشط معطّل دخول Google له
-        # ليس «موقوفاً»: ?google=disabled برسالة صحيحة بدل «موقوف أو معلّق»
-        _gstat = ("disabled"
-                  if (any_row.get("active") and any_row.get("google_login_disabled"))
-                  else "wait")
-        await _pwa_run(_audit_log, "google_login_fail", None,
-                       details=email + " — الفئة: " + str(any_row.get("role"))
-                       + (" — دخول Google معطّل لهذا الحساب" if _gstat == "disabled" else ""),
-                       ip=ip)
-        _google_return_redirect(base, apk,
-                                (PWA_PAGES_URL if st.get("pg") else base) + "/?google=" + _gstat)
-    # v158: طلب Google سابق بهذا البريد رُفض؟ الحالة محفوظة — الدخول ممنوع
-    if await _pwa_run(_pwa_google_find_rejected, email):
-        _ot = _google_ot_new("rejected", {"email": email})
-        if apk:
-            _google_return_redirect(base, True,
-                                    base + "/api/auth/google/exchange?ot=" + _uparse.quote(_ot))
-        _google_return_redirect(base, False,
-                                (PWA_PAGES_URL if st.get("pg") else base) + "/?google=rejected")
-    if not _pwa_self_register_enabled():
-        return _pwa_err(403, "التسجيل الذاتي معطّل حالياً — راجع إدارة المؤسسة.")
-    ot = _google_ot_new("join", {"email": email, "name": name})
-    await _pwa_run(_audit_log, "google_join_start", None, details=email, ip=ip)
-    if apk:
-        _google_return_redirect(base, True, base + "/api/auth/google/exchange?ot=" + _uparse.quote(ot))
-    _join_base = PWA_PAGES_URL if st.get("pg") else base
-    _google_return_redirect(base, False, _join_base + "/?google=join&ot=" + _uparse.quote(ot)
-                            + "&name=" + _uparse.quote(name) + "&email=" + _uparse.quote(email))
 
 
 async def pwa_google_exchange_handler(request):
@@ -32831,34 +35841,112 @@ async def pwa_google_join_handler(request):
                                "للاطلاع على الواجهة الرئيسية فقط حتى الموافقة."})
 
 
+def _pwa_google_find_claim_target(username):
+    """ختم 114: بحث حساب الربط بالاسم وحده — نفس ذكاء مسار الدخول حرفياً:
+    المباشر في pwa_auth ثم المطبّع (يقبض أسماء قديمة بها إيموجي/مسافات)
+    ثم أسماء pwa_user_aliases القديمة، ثم اسم تلغرام users.username كملاذ
+    أخير لحسابات لا كلمة سر لها أصلاً. يعيد (uid, via) أو (None, "")."""
+    username = _pwa_norm_username(username)
+    if not username:
+        return None, ""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT a.user_id, lower(a.username) "
+                "FROM pwa_auth a JOIN users u ON u.id = a.user_id")
+            _rows = cur.fetchall()
+            _uid = None
+            for _r in _rows:
+                if str(_r[1] or "") == username:
+                    _uid = _r[0]
+                    break
+            if _uid is None:
+                for _r in _rows:
+                    if _pwa_norm_username(_r[1]) == username:
+                        _uid = _r[0]
+                        break
+            if _uid is not None:
+                return _uid, "auth"
+            try:
+                cur.execute(
+                    "SELECT al.user_id FROM pwa_user_aliases al "
+                    "WHERE al.alias = %s LIMIT 1", (username,))
+                _ar = cur.fetchone()
+                if _ar:
+                    return _ar[0], "alias"
+            except Exception:
+                pass
+            cur.execute("SELECT id FROM users WHERE username IS NOT NULL "
+                        "AND lower(username) = %s LIMIT 1", (username,))
+            _ur = cur.fetchone()
+            if _ur:
+                return _ur[0], "tg"
+        conn.commit()
+        return None, ""
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None, ""
+    finally:
+        release_connection(conn)
+
+
 def _pwa_google_claim_old(email, username, password):
-    """v165: ربط بريد Google بحساب قائم بإثبات الملكية (اسم الدخول + كلمة المرور
-    القديمة) — لمن لم يضف المدير بريده بعد. القواعد الصارمة:
-    لا حساب جديد أبداً، بلا أي تغيير في الفئة أو الصلاحيات أو كلمة المرور،
-    البريد لا يُنقل ولا يُكتب فوق حساب آخر، والموقوف/المعطّل Google لا يُربط.
-    يعيد (ok, msg, uid, tag)."""
+    """v165 ← ختم 114: ربط بريد Google بحساب قائم — بإثبات الملكية القديم
+    (اسم + كلمة مرور) أو بالاسم وحده بلا كلمة مرور ولا شيء آخر (طلب المالك
+    الصريح: «يكتب اسم المستخدم الحالي وفقط دون أن يطلب كلمة مرور أو أي شيء
+    ثاني»). بلا كلمة مرور: نفس ذكاء الدخول (اسم الدخول/المطبّع/الاسم القديم/
+    اسم تلغرام) ثم نفس القواعد الصارمة حرفياً: لا حساب جديد أبداً، بلا تغيير
+    في الفئة أو الصلاحيات أو كلمة المرور، البريد لا يُنقل ولا يُكتب فوق حساب
+    آخر، والموقوف/المعطّل Google لا يُربط. كل ربط بلا كلمة مرور يُسجّل في
+    audit_log بوسم صريح ليبقى أثره. يعيد (ok, msg, uid, tag)."""
     email = str(email or "").strip().lower()
     username = _pwa_norm_username(username)
     password = str(password or "")
     if not _PWA_GEMAIL_RE.match(email):
         return (False, "بريد Google غير صالح.", None, "bad")
-    if not username or not password:
-        return (False, "أدخل اسم الدخول وكلمة المرور القديمة لحسابك.", None, "bad")
+    if not username:
+        return (False, "أدخل اسم المستخدم الحالي لحسابك.", None, "bad")
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT a.user_id, a.pass_hash, u.role, u.active, u.banned, "
-                "COALESCE(lower(u.email), ''), COALESCE(u.google_login_disabled, FALSE) "
-                "FROM pwa_auth a JOIN users u ON u.id = a.user_id "
-                "WHERE a.username = %s LIMIT 1", (username,))
-            row = cur.fetchone()
-            # رسالة واحدة عامة عند فشل التحقق: لا كشف لوجود/عدم وجود أسماء
-            if not row or not _pwa_verify_password(password, row[1] or ""):
-                return (False, "اسم الدخول أو كلمة المرور غير صحيحة — تأكد من بيانات حسابك القديم.",
-                        None, "bad")
-            uid, _ph, role, active, banned, cur_email, gdisabled = row
-            if banned or not active:
+            uid = None
+            cur_email = ""
+            gdisabled = False
+            _gact = True
+            _gban = False
+            if password:
+                cur.execute(
+                    "SELECT a.user_id, a.pass_hash, u.role, u.active, u.banned, "
+                    "COALESCE(lower(u.email), ''), COALESCE(u.google_login_disabled, FALSE) "
+                    "FROM pwa_auth a JOIN users u ON u.id = a.user_id "
+                    "WHERE a.username = %s LIMIT 1", (username,))
+                row = cur.fetchone()
+                # رسالة واحدة عامة عند فشل التحقق: لا كشف لوجود/عدم وجود أسماء
+                if not row or not _pwa_verify_password(password, row[1] or ""):
+                    return (False, "اسم الدخول أو كلمة المرور غير صحيحة — تأكد من بيانات حسابك القديم.",
+                            None, "bad")
+                uid = row[0]
+                cur_email, gdisabled = row[5], row[6]
+                _gact, _gban = bool(row[3]), bool(row[4])
+            else:
+                uid, _via = _pwa_google_find_claim_target(username)
+                if uid is None:
+                    return (False, "لا يوجد حساب بهذا الاسم — اكتب اسم المستخدم الحالي كما تدخل به التطبيق.",
+                            None, "bad")
+                cur.execute(
+                    "SELECT COALESCE(lower(email), ''), "
+                    "COALESCE(google_login_disabled, FALSE), active, banned "
+                    "FROM users WHERE id = %s LIMIT 1", (uid,))
+                _grow = cur.fetchone()
+                if not _grow:
+                    return (False, "لا يوجد حساب بهذا الاسم.", None, "bad")
+                cur_email, gdisabled = _grow[0], _grow[1]
+                _gact, _gban = bool(_grow[2]), bool(_grow[3])
+            if _gban or not _gact:
                 return (False, "هذا الحساب موقوف — راجع إدارة المؤسسة.", None, "banned")
             if gdisabled:
                 return (False, "الدخول عبر Google معطّل لهذا الحساب — راجع الإدارة.", None, "banned")
@@ -32868,12 +35956,28 @@ def _pwa_google_claim_old(email, username, password):
                 if cur.fetchone():
                     return (False, "بريد Google مرتبط مسبقاً بحساب آخر — لا يمكن الربط ولا النقل.",
                             None, "taken")
+            elif not cur_email:
+                # ختم 114: الحساب بلا بريد سابق — الفحص الموحّد (v161) قبل
+                # الكتابة: بريد محجوز لحساب آخر / مستخدم كاسم دخول / طلب
+                # تسجيل منتظر. كانت الحماية هنا من فهرس users_email_uniq فقط
+                # برسالة خطأ خادم ركيكة — والآن رسالة عربية واضحة قبل اللمس.
+                _unified_err = _pwa_email_taken_error(email)
+                if _unified_err:
+                    return (False, _unified_err, None, "taken")
             # نفس كتابة الربط اليدوي للمدير حرفياً — لا شيء آخر يُلمس
             cur.execute(
                 "UPDATE users SET email = %s, identity_verified = TRUE, "
                 "google_login_disabled = FALSE, "
                 "google_linked_at = CASE WHEN google_linked_at IS NULL THEN NOW() "
                 "ELSE google_linked_at END WHERE id = %s", (email, uid))
+            # ختم 114: أثر الربط في سجل التدقيق — بالاسم فقط يُميّز صريحاً
+            try:
+                cur.execute("INSERT INTO audit_log (action, details) VALUES (%s, %s)",
+                            ("google_claim_nopass" if not password else "google_claim",
+                             (("ربط Google بالاسم فقط — " if not password else "ربط Google بكلمة المرور — ")
+                              + str(email) + " ← uid " + str(uid))[:500]))
+            except Exception:
+                pass
         conn.commit()
         _users_cache_clear()
         return (True, "تم ربط بريدك بحسابك — أهلاً بعودتك.", uid, "ok")
@@ -32886,9 +35990,11 @@ def _pwa_google_claim_old(email, username, password):
 
 
 async def pwa_google_claim_handler(request):
-    """v165: ربط بريد Google بحساب قائم (عام بمفتاح join-ot + إثبات ملكية
-    باسم الدخول وكلمة المرور القديمة). عند النجاح: جلسة كاملة للحساب الأصلي
-    نفسه — وفي المرات القادمة يكفي اختيار Gmail دون كلمة المرور."""
+    """v165 ← ختم 114: ربط بريد Google بحساب قائم (عام بمفتاح join-ot).
+    ختم 114 — طلب المالك الصريح: الاسم وحده يكفي — بلا كلمة مرور ولا أي شيء
+    آخر. ما زال الزر يقبل كلمة المرور إن أدخلها أحد (توافق كامل مع النسخ
+    القديمة المخبوزة في APK/Pages). عند النجاح: جلسة كاملة للحساب الأصلي نفسه
+    — وفي المرات القادمة يكفي اختيار Gmail دون كلمة المرور."""
     ip = request.remote or "؟"
     key = "gclaim|" + ip
     try:
@@ -33045,6 +36151,163 @@ def _pwa_api_registration_reject_or_delete(reg_id, decided_by=None):
 # وكل قرار (من اللوحة أو تلغرام) يُخزَّن في نفس الصفوف وينعكس في الجهتين فوراً.
 
 _PWA_GEMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+
+# ═════════════════════════════════════════════════════════════
+#  v254 — المالك يدخل بجوجل مباشرة: بلا كلمات قديمة ولا موافقة بوت
+# ═════════════════════════════════════════════════════════════
+#  OWNER_GOOGLE_EMAIL = بريد Google الخاص بالمالك (يُقبل أكثر من بريد بفواصل).
+#  الهوية تُثبت من طرفين خارج قاعدة البيانات تماماً: المتغير في Render
+#  (يصمد حتى لو ماتت أي قاعدة أو البوت نفسه) + توثيق Google للبريد
+#  (email_verified مطلوب قبل هذه النقطة). النتيجة لبريد المالك:
+#  • الحساب موجود → جلسة مباشرة كما هي.
+#  • البريد غير مربوط → يُربط بحساب المالك (ADMIN_IDS[0]) فوراً — بلا
+#    نافذة «ربط أو انضمام» وبلا أي مساس بكلمات مرور أو صلاحيات.
+#  • القاعدة فارغة تماماً (بعد أي كارثة) → حساب المالك يُنشأ ذاتياً —
+#    التطبيق يعود للعمل بلا بوت ولا تلغرام ولا استيراد.
+#  • بلا المتغير: لا شيء يتغير إطلاقاً (السلوك السابق حرفياً).
+OWNER_GOOGLE_EMAILS = set()
+_roge_raw = (os.getenv("OWNER_GOOGLE_EMAIL", "") or "").strip().lower()
+for _roge_e in _roge_raw.replace(";", ",").split(","):
+    _roge_e = _roge_e.strip()
+    if _roge_e and "@" in _roge_e and "." in _roge_e.split("@")[-1]:
+        OWNER_GOOGLE_EMAILS.add(_roge_e)
+
+
+def _pwa_is_owner_gemail(email):
+    """v254: هل هذا البريد أحد بريدات المالك المصرَّح لها؟"""
+    return str(email or "").strip().lower() in OWNER_GOOGLE_EMAILS
+
+
+def _pwa_ensure_owner_user(email, name=""):
+    """v254: بريد المالك → حساب مالك جاهز للجلسة مباشرة (بنفس شكل find_user).
+    الترتيب: مستخدم بهذا البريد → ربط البريد بحساب المالك ADMIN_IDS[0]
+    الموجود → إنشاء حساب المالك ذاتياً على قاعدة فارغة.
+    لا DELETE ولا مساس بكلمات المرور (pwa_auth) ولا بالصلاحيات الأخرى."""
+    email = str(email or "").strip().lower()
+    if not email or not OWNER_GOOGLE_EMAILS:
+        return None
+    _tid = ADMIN_IDS[0] if ADMIN_IDS else None
+    if _tid is None:
+        return None
+    conn = None
+    try:
+        conn = get_connection()
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # أعمدة Google دفاعياً (idempotent — نفس ALTERات المخطط نفسه)
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "google_login_disabled BOOLEAN NOT NULL DEFAULT FALSE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "google_linked_at TIMESTAMPTZ")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "identity_verified BOOLEAN")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                        "banned BOOLEAN DEFAULT FALSE")
+            # 1) مستخدم يحمل هذا البريد؟
+            cur.execute(
+                "SELECT u.id, u.telegram_id, u.username AS tg_username, u.first_name, "
+                "u.role, u.active, a.username AS web_username "
+                "FROM users u LEFT JOIN pwa_auth a ON a.user_id = u.id "
+                "WHERE lower(u.email) = %s ORDER BY u.active DESC LIMIT 1",
+                (email,))
+            row = cur.fetchone()
+            if row:
+                if not row.get("active"):
+                    cur.execute(
+                        "UPDATE users SET active = TRUE, role = %s, "
+                        "identity_verified = TRUE, banned = FALSE WHERE id = %s",
+                        (ROLE_ADMIN, row["id"]))
+                    row["active"] = True
+                    row["role"] = ROLE_ADMIN
+                conn.commit()
+                return dict(row)
+            # 2) حساب المالك (ADMIN_IDS[0]) موجود بأي قاعدة مستعادة → ربط البريد فوراً
+            # ختم 115: فضّل الحساب الباقي غير المدموج — إن مُمج حساب المالك
+            # في حساب آخر فالناجي هو صاحب البريد والجلسات
+            try:
+                cur.execute(
+                    "SELECT u.id, u.telegram_id, u.username AS tg_username, u.first_name, "
+                    "u.role, u.active, a.username AS web_username "
+                    "FROM users u LEFT JOIN pwa_auth a ON a.user_id = u.id "
+                    "WHERE u.telegram_id = %s AND u.merged_into IS NULL "
+                    "ORDER BY u.active DESC, u.id ASC LIMIT 1",
+                    (_tid,))
+            except Exception:
+                conn.rollback()
+                cur.execute(
+                    "SELECT u.id, u.telegram_id, u.username AS tg_username, u.first_name, "
+                    "u.role, u.active, a.username AS web_username "
+                    "FROM users u LEFT JOIN pwa_auth a ON a.user_id = u.id "
+                    "WHERE u.telegram_id = %s LIMIT 1",
+                    (_tid,))
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    "SELECT u.id, u.telegram_id, u.username AS tg_username, u.first_name, "
+                    "u.role, u.active, a.username AS web_username "
+                    "FROM users u LEFT JOIN pwa_auth a ON a.user_id = u.id "
+                    "WHERE u.telegram_id = %s LIMIT 1",
+                    (_tid,))
+                row = cur.fetchone()
+            if row:
+                # ختم 115: اتبع سلسلة الدمج إن وُجدت — الهدف النهائي هو الناجي
+                _uid115 = row["id"]
+                for _hop in range(6):
+                    try:
+                        cur.execute("SELECT merged_into FROM users WHERE id = %s", (_uid115,))
+                        _mi = cur.fetchone()
+                    except Exception:
+                        conn.rollback()
+                        break
+                    if _mi is None or _mi[0] is None or _mi[0] == _uid115:
+                        break
+                    _uid115 = _mi[0]
+                if _uid115 != row["id"]:
+                    cur.execute(
+                        "SELECT u.id, u.telegram_id, u.username AS tg_username, u.first_name, "
+                        "u.role, u.active, a.username AS web_username "
+                        "FROM users u LEFT JOIN pwa_auth a ON a.user_id = u.id "
+                        "WHERE u.id = %s LIMIT 1", (_uid115,))
+                    _row115 = cur.fetchone()
+                    if _row115:
+                        row = _row115
+            if row:
+                cur.execute(
+                    "UPDATE users SET email = %s, active = TRUE, banned = FALSE, "
+                    "identity_verified = TRUE, "
+                    "google_linked_at = COALESCE(google_linked_at, NOW()) "
+                    "WHERE id = %s",
+                    (email, row["id"]))
+                conn.commit()
+                logging.info("[PWA][v254] owner email auto-linked to user #"
+                             + str(row["id"]))
+                return dict(row)
+            # 3) قاعدة فارغة تماماً → إنشاء حساب المالك ذاتياً (بلا بوت/تلغرام)
+            cur.execute(
+                "INSERT INTO users (telegram_id, username, first_name, role, active, "
+                "email, identity_verified, google_linked_at) "
+                "VALUES (%s, NULL, %s, %s, TRUE, %s, TRUE, NOW()) "
+                "ON CONFLICT (telegram_id) DO UPDATE SET email = EXCLUDED.email, "
+                "active = TRUE, role = %s, identity_verified = TRUE, banned = FALSE "
+                "RETURNING id, telegram_id, username AS tg_username, first_name, "
+                "role, active",
+                (_tid, (str(name or "المالك"))[:120], ROLE_ADMIN, email, ROLE_ADMIN))
+            row = cur.fetchone()
+            conn.commit()
+            logging.info("[PWA][v254] owner account self-provisioned on empty DB "
+                         "(telegram_id=" + str(_tid) + ")")
+            return dict(row) if row else None
+    except Exception as e:
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+        logging.error("[PWA][v254] ensure owner user failed: " + str(e)[:200])
+        return None
+    finally:
+        if conn is not None:
+            release_connection(conn)
 
 
 def _pwa_google_admin_overview():
@@ -34111,9 +37374,11 @@ def _pwa_api_role_perms(user):
     if not _protected_account(user.get("telegram_id")):
         return None
     roles = (ROLE_SELLER, ROLE_STOCK, ROLE_EXTERNAL, ROLE_CUSTOMER)
+    # v240: صلاحية الجرد الفعلي الشامل دخلت مصفوفة قوالب الفئات —
+    # يضبطها المالك من اللوحة لكل فئة كبقية الصلاحيات.
     perms = (PERM_SEARCH, PERM_ADD_QTY, PERM_REMOVE, PERM_INVOICE, PERM_SUPPLY_ORDER,
              PERM_MY_ORDERS, PERM_MOVEMENTS, PERM_ADD_PRODUCT, PERM_EDIT_PRODUCT,
-             PERM_LOW_STOCK, PERM_PENDING, PERM_EXPENSES, PERM_USERS)
+             PERM_LOW_STOCK, PERM_PENDING, PERM_EXPENSES, PERM_USERS, PERM_STOCKTAKE)
     matrix = {}
     for r in roles:
         matrix[r] = {p: bool(role_perm_enabled(r, p)) for p in perms}
@@ -40183,6 +43448,1104 @@ async def pwa_admin_selfpass_handler(request):
     return resp
 
 
+# ═══════════════════════════════════════════════════════════
+# ── v254 (ختم 112): النسخ الاحتياطي من داخل التطبيق — قناة تلغرام ──
+# بطلب المالك: تصدير نسخة فورية إلى قناة النسخ الاحتياطي، واستعادة أي
+# نسخة سابقة، وتنزيل أي ملف — كل ذلك من واجهة الإعدادات في التطبيق
+# دون فتح تلغرام إطلاقاً.
+# الميكانيكا: كل ملف يُرسل إلى القناة (نسخة يومية/يدوية/لقطة أمان)
+# يُفهرس تلقائياً في جدول pwa_backups_index بمعرّف file_id الذي يسمح
+# بجلب الملف من تلغرام لاحقاً عبر Bot API مباشرة. وأي ملف JSON يُنشر
+# في القناة من الخارج يُفهرس من تحديث channel_post. أما النسخ القديمة
+# المرسلة قبل الترقية فتستكشف بزر «فحص النسخ القديمة»: مهمة خلفية تعيد
+# توجيه رسائل القناة صامتةً إلى دردشة المدير ثم تحذفها فوراً وتفهرس
+# كل ملف backup_*.json تجده — بلا فوضى ولا تدخل يدوي.
+# ═══════════════════════════════════════════════════════════
+
+_BACKUPS_SCAN_KEY = "backup_scan_status"
+_BACKUPS_TBL_READY = False
+_BACKUPS_SCAN_RUNNING = False
+_BACKUPS_SCAN_PROBE_MAX = 180     # أقصى رسائل تُفحص في الجولة الواحدة
+_BACKUPS_SCAN_MISS_LIMIT = 30     # توقف بعد هذا العدد المتتالي من الرسائل المفقودة
+
+
+def _backups_ensure_table():
+    """زرع جدول فهرس النسخ — يُجرى مرة واحدة لكل عملية ناجحة، والفشل لا يُعلّم الجاهزية."""
+    global _BACKUPS_TBL_READY
+    if _BACKUPS_TBL_READY:
+        return
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS pwa_backups_index ("
+                "id SERIAL PRIMARY KEY, "
+                "message_id BIGINT NOT NULL UNIQUE, "
+                "file_id TEXT NOT NULL, "
+                "file_name TEXT, "
+                "file_size BIGINT, "
+                "label TEXT, "
+                "caption TEXT, "
+                "msg_date TIMESTAMPTZ, "
+                "source VARCHAR(20) DEFAULT 'channel', "
+                "indexed_at TIMESTAMPTZ DEFAULT now())")
+        conn.commit()
+        _BACKUPS_TBL_READY = True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        release_connection(conn)
+
+
+def _backups_index_add(message_id, file_id, file_name, file_size, label, caption, msg_date, source="channel"):
+    """تسجيل/تحديث ملف نسخة في الفهرس — يعيد id الصف."""
+    _backups_ensure_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO pwa_backups_index "
+                "(message_id, file_id, file_name, file_size, label, caption, msg_date, source) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (message_id) DO UPDATE SET "
+                "file_id = EXCLUDED.file_id, file_name = EXCLUDED.file_name, "
+                "file_size = EXCLUDED.file_size, caption = EXCLUDED.caption, "
+                "msg_date = COALESCE(EXCLUDED.msg_date, pwa_backups_index.msg_date) "
+                "RETURNING id",
+                (int(message_id), file_id, file_name,
+                 int(file_size) if file_size else 0, label or "",
+                 caption or "", msg_date, source or "channel"))
+            rid = cur.fetchone()[0]
+        conn.commit()
+        return rid
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        release_connection(conn)
+
+
+def _backups_index_list(limit=300):
+    """كل النسخ المفهرسة — الأحدث أولاً."""
+    _backups_ensure_table()
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, message_id, file_name, file_size, label, msg_date, source "
+                "FROM pwa_backups_index "
+                "ORDER BY msg_date DESC NULLS LAST, message_id DESC LIMIT %s",
+                (int(limit),))
+            return [dict(r) for r in cur.fetchall()]
+    finally:
+        release_connection(conn)
+
+
+def _backups_index_get(rid):
+    """صف نسخة واحدة من الفهرس."""
+    _backups_ensure_table()
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, message_id, file_id, file_name, file_size, label, msg_date, source "
+                "FROM pwa_backups_index WHERE id = %s", (int(rid),))
+            r = cur.fetchone()
+        return dict(r) if r else None
+    finally:
+        release_connection(conn)
+
+
+def _backups_max_message_id():
+    """أدنى معرف رسالة مفهرسة — نقطة انطلاق جولة الفحص التالية.
+    v254.1: كان يبدأ من MAX فيعيد فحص نفس النافذة العلوية كل جولة ولا يصل
+    لقاع الأرشيف إذا تجاوزت القناة 180 رسالة. معرفات الرسائل تصاعدية، فأدنى
+    معرف مفهرس = أعمق نقطة وصل إليها الفحص — كل جولة جديدة تكمل من تحتها
+    نزولاً حتى قاع القناة، والنسخ الجديدة تفهرس ذاتياً من دون فحص."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT MIN(message_id) FROM pwa_backups_index")
+            r = cur.fetchone()
+        conn.commit()
+        return int(r[0]) if r and r[0] else None
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    finally:
+        release_connection(conn)
+
+
+def _backups_scan_status_set(status):
+    """حالة المسح الخلفي في bot_settings — JSON نصّي."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO bot_settings (key, value) VALUES (%s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (_BACKUPS_SCAN_KEY, json.dumps(status, ensure_ascii=False, default=str)))
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logging.warning("[BACKUP][SCAN] تعذر حفظ حالة الفحص: %s", e)
+    finally:
+        release_connection(conn)
+
+
+def _backups_scan_status_get():
+    """حالة المسح — قاموس دائماً (لا None أبداً)."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM bot_settings WHERE key = %s", (_BACKUPS_SCAN_KEY,))
+            r = cur.fetchone()
+        conn.commit()
+        if r and r[0]:
+            try:
+                st = json.loads(r[0])
+                if isinstance(st, dict):
+                    st.setdefault("running", False)
+                    st.setdefault("done", True)
+                    st.setdefault("checked", 0)
+                    st.setdefault("found", 0)
+                    return st
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        release_connection(conn)
+    return {"running": False, "done": True, "checked": 0, "found": 0, "started": "", "error": ""}
+
+
+async def _backup_channel_post_indexer(update, context):
+    """v254: أي ملف JSON يُنشر في قناة النسخ الاحتياطي (رفع يدوي أو إعادة
+    توجيه من أي جهاز) يُفهرس تلقائياً — البوت مسؤول فيها فيستقبل منشور
+    القناة كتحديث. ما خارج القناة أو غير الملفات يُتجاهل بهدوء."""
+    try:
+        post = getattr(update, "channel_post", None) or getattr(update, "edited_channel_post", None)
+        if post is None or not BACKUP_CHANNEL_ID:
+            return
+        try:
+            if str(post.chat.id) != str(BACKUP_CHANNEL_ID):
+                return
+        except Exception:
+            return
+        doc = getattr(post, "document", None)
+        if doc is None:
+            return
+        fname = doc.file_name or ""
+        if not fname.lower().endswith(".json"):
+            return
+        await asyncio.to_thread(
+            _backups_index_add, int(post.message_id), doc.file_id, fname,
+            int(doc.file_size or 0), "channel", post.caption or "",
+            post.date, "channel")
+        logging.info("[BACKUP][IDX] فُهرس ملف من القناة: " + fname + " (#" + str(post.message_id) + ")")
+    except Exception as _e:
+        logging.warning("[BACKUP][IDX] فشل فهرسة منشور قناة: %s", _e)
+
+
+async def _backups_scan_task(bot):
+    """المسح الخلفي للقناة — استكشاف النسخ القديمة المرسلة قبل الترقية.
+    يعيد توجيه رسائل القناة صامتةً إلى دردشة المدير ثم يحذفها فوراً؛
+    file_id يبقى صالحاً في الرسالة المعاد توجيهها فيُفهرس دون فتح تلغرام."""
+    global _BACKUPS_SCAN_RUNNING
+    status = {"running": True, "done": False, "checked": 0, "found": 0,
+              "started": datetime.datetime.now().isoformat(timespec="seconds"), "error": ""}
+    try:
+        start_mid = await asyncio.to_thread(_backups_max_message_id)
+        if not start_mid:
+            # لا مرجع بعد — علامة صغيرة للقناة تعلّمنا أعلى معرف رسالة ثم تُحذف فوراً
+            _mk = await bot.send_message(chat_id=BACKUP_CHANNEL_ID, text="⏳")
+            start_mid = int(_mk.message_id)
+            try:
+                await bot.delete_message(chat_id=BACKUP_CHANNEL_ID, message_id=start_mid)
+            except Exception:
+                pass
+        target = None
+        for _aid in list(ADMIN_IDS)[:1]:
+            target = int(_aid)
+        if not target:
+            raise RuntimeError("لا يوجد مدير في ADMIN_IDS لإعادة التوجيه الفحصية")
+        checked = found = miss = 0
+        abort = ""
+        floor_mid = max(0, start_mid - 1 - _BACKUPS_SCAN_PROBE_MAX)
+        for mid in range(start_mid - 1, floor_mid, -1):
+            if not _BACKUPS_SCAN_RUNNING:
+                abort = "أُلغي الفحص"
+                break
+            checked += 1
+            _fwd = None
+            _fatal = ""
+            for _att in range(2):
+                try:
+                    _fwd = await bot.forward_message(
+                        chat_id=target, from_chat_id=BACKUP_CHANNEL_ID, message_id=mid)
+                    break
+                except Exception as _fe:
+                    _txt = str(_fe).lower()
+                    if "not found" in _txt or "message id is invalid" in _txt:
+                        break   # رسالة غير موجودة (محذوفة/فجوة) — ليست خطأ فادحاً
+                    if "flood" in _txt or "retry after" in _txt:
+                        await asyncio.sleep(3.0)
+                        continue
+                    if "forbidden" in _txt or "chat not found" in _txt or "blocked" in _txt:
+                        _fatal = "تعذر الفحص — البوت لا يستطيع الإرسال لدردشة المدير: " + str(_fe)[:110]
+                        break
+                    await asyncio.sleep(0.8)
+            if _fatal:
+                abort = _fatal
+                break
+            if _fwd is None:
+                miss += 1
+                if miss >= _BACKUPS_SCAN_MISS_LIMIT:
+                    abort = "وصلنا لبداية القناة أو فجوة كبيرة — توقف الفحص"
+                    break
+                await asyncio.sleep(0.3)
+                continue
+            miss = 0
+            try:
+                doc = getattr(_fwd, "document", None)
+                if doc is not None and (doc.file_name or "").lower().endswith(".json"):
+                    # v254.1: التاريخ الأصلي للنسخة القديمة — جوهر «الاستعادة حسب
+                    # التاريخ القديم». _fwd.date هنا تاريخ الفحص نفسه وليس تاريخ
+                    # النشر، فالمصدر الأول أصل الإعادة التوجيهية forward_origin.date
+                    # (تاريخ النشر الأصلي في القناة كما يرسله تلغرام)، والثاني
+                    # تحليل اسم الملف backup_YYYY-MM-DD_HH-MM.json، وأخيراً تاريخ
+                    # الفحص كحل أخير حتى لا تبقى نسخة بلا تاريخ أبداً.
+                    _od = None
+                    _fo = getattr(_fwd, "forward_origin", None)
+                    if _fo is not None:
+                        _od = getattr(_fo, "date", None)
+                    if _od is None and doc.file_name:
+                        _md = re.search(
+                            r"(\d{4})-(\d{2})-(\d{2})[_-](\d{2})-(\d{2})",
+                            str(doc.file_name))
+                        if _md:
+                            try:
+                                _od = datetime.datetime(
+                                    int(_md.group(1)), int(_md.group(2)),
+                                    int(_md.group(3)), int(_md.group(4)),
+                                    int(_md.group(5)),
+                                    tzinfo=datetime.timezone(
+                                        datetime.timedelta(hours=1)))
+                            except Exception:
+                                _od = None
+                    await asyncio.to_thread(
+                        _backups_index_add, int(mid), doc.file_id,
+                        doc.file_name or "backup.json", int(doc.file_size or 0),
+                        "channel", _fwd.caption or "", _od or _fwd.date, "scan")
+                    found += 1
+            except Exception as _ie:
+                logging.warning("[BACKUP][SCAN] فهرسة فشلت للرسالة #%s: %s", mid, _ie)
+            finally:
+                try:
+                    await bot.delete_message(chat_id=target, message_id=_fwd.message_id)
+                except Exception:
+                    pass
+            if checked % 5 == 0:
+                status.update({"checked": checked, "found": found})
+                await asyncio.to_thread(_backups_scan_status_set, status)
+            await asyncio.sleep(0.35)
+        status.update({"running": False, "done": True, "checked": checked,
+                       "found": found, "error": abort})
+        await asyncio.to_thread(_backups_scan_status_set, status)
+        logging.info("[BACKUP][SCAN] انتهى فحص القناة: " + str(checked)
+                     + " رسالة مفحوصة، " + str(found) + " نسخة جديدة")
+        for _aid in list(ADMIN_IDS)[:3]:
+            try:
+                await bot.send_message(chat_id=int(_aid), text=(
+                    "🔎 فحص قناة النسخ الاحتياطي انتهى\n"
+                    "✅ نسخ جديدة مفهرسة: " + str(found) + "\n"
+                    "🧭 رسائل مفحوصة: " + str(checked)
+                    + (("\n⚠️ " + abort) if abort else "")
+                    + "\n📍 الإعدادات ← «النسخ الاحتياطي» لاستعراضها واستعادتها."))
+            except Exception:
+                pass
+    except Exception as e:
+        status["running"] = False
+        status["done"] = True
+        status["error"] = str(e)[:200]
+        try:
+            await asyncio.to_thread(_backups_scan_status_set, status)
+        except Exception:
+            pass
+        logging.error("[BACKUP][SCAN] فشل فحص القناة: %s", e, exc_info=True)
+    finally:
+        _BACKUPS_SCAN_RUNNING = False
+
+
+def _pwa_api_backups_list():
+    """قائمة النسخ المفهرسة + حالة الفحص — للواجهة."""
+    try:
+        rows = _backups_index_list()
+    except Exception as e:
+        logging.error("[BACKUP][PWA] list failed: %s", e, exc_info=True)
+        rows = []
+    items = []
+    _alg_tz = datetime.timezone(datetime.timedelta(hours=1))
+    for r in rows:
+        _d = r.get("msg_date")
+        if _d is not None:
+            try:
+                _d = _d.astimezone(_alg_tz).strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                _d = str(_d)
+        items.append({
+            "id": r.get("id"),
+            "message_id": r.get("message_id"),
+            "file_name": r.get("file_name") or "backup.json",
+            "size": int(r.get("file_size") or 0),
+            "label": r.get("label") or "",
+            "date": str(_d or ""),
+            "source": r.get("source") or "channel",
+        })
+    return {"ok": True, "channel_ready": bool(BACKUP_CHANNEL_ID),
+            "count": len(items), "items": items,
+            "scan": _backups_scan_status_get()}
+
+
+async def pwa_backups_handler(request):
+    """GET /api/backups — قائمة النسخ المفهرسة (المدير فقط)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["admin"]:
+        return _pwa_err(403, "شاشة النسخ الاحتياطي للمدير فقط.")
+    data = await _pwa_run(_pwa_api_backups_list)
+    return _pwa_jr(data)
+
+
+async def pwa_backups_export_handler(request):
+    """POST /api/backups/export — تصدير نسخة فورية إلى القناة (المدير فقط).
+    نفس مسار /backup: ذاكرة + قرص + سحابة + القناة (دون البريد البطيء)."""
+    global _last_backup_data
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["admin"]:
+        return _pwa_err(403, "التصدير للمدير فقط.")
+    if TG_APP is None:
+        return _pwa_err(503, "البوت لم يجهز بعد — أعد المحاولة بعد لحظات.")
+    if not BACKUP_CHANNEL_ID:
+        return _pwa_err(400, "قناة النسخ الاحتياطي غير مضبوطة — أضف BACKUP_CHANNEL_ID في متغيرات Render.")
+    try:
+        backup = await asyncio.to_thread(db_export_backup)
+        _last_backup_data = backup
+        file_bytes = await asyncio.to_thread(
+            lambda: json.dumps(backup, ensure_ascii=False, default=str).encode("utf-8"))
+        now_str = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1))).strftime("%Y-%m-%d_%H-%M")
+        filename = "backup_" + now_str + ".json"
+        try:
+            _save_backup_to_disk(file_bytes)
+        except Exception:
+            pass
+        try:
+            if len(backup.get("products", [])) > 0:
+                await asyncio.to_thread(_backup_cloud_upload, file_bytes, filename)
+        except Exception:
+            pass
+        sent = await _send_backup_to_channel(
+            TG_APP.bot, file_bytes, filename, label="manual",
+            summary=("السلع " + str(len(backup.get("products", [])))
+                     + " — " + _inventory_category_summary(backup.get("products", []))))
+        if not sent:
+            return _pwa_err(502, "فشل إرسال النسخة إلى القناة — تأكد أن البوت «مسؤول» في القناة وأن BACKUP_CHANNEL_ID صحيح.")
+        await _pwa_run(_audit_log, "backup_export", user,
+                       details="تصدير نسخة يدوية من التطبيق (" + filename + ")",
+                       ip=request.remote or "؟")
+        return _pwa_jr({"ok": True,
+                        "message": "تم تصدير النسخة إلى القناة بنجاح ✅ (" + str(len(file_bytes)) + " بايت)",
+                        "file_name": filename, "size": len(file_bytes)})
+    except Exception as e:
+        logging.error("[BACKUP][PWA] export failed: %s", e, exc_info=True)
+        return _pwa_err(500, "فشل التصدير: " + str(e)[:180])
+
+
+async def pwa_backups_restore_handler(request):
+    """POST /api/backups/restore — استعادة نسخة من القناة بمعرّفها (المدير فقط).
+    يجلب الملف من تلغرام عبر file_id ثم يستورد كامل البيانات بعد لقطة أمان."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["admin"]:
+        return _pwa_err(403, "الاستعادة للمدير فقط.")
+    if TG_APP is None:
+        return _pwa_err(503, "البوت لم يجهز بعد — أعد المحاولة بعد لحظات.")
+    try:
+        body = await request.json()
+        rid = int(body.get("id"))
+    except Exception:
+        return _pwa_err(400, "طلب غير صالح.")
+    row = await _pwa_run(_backups_index_get, rid)
+    if not row:
+        return _pwa_err(404, "النسخة غير موجودة في الفهرس — حدّث القائمة ثم أعد المحاولة.")
+    file_id = row.get("file_id") or ""
+    if not file_id:
+        return _pwa_err(400, "هذه النسخة بلا معرّف ملف — أعد «فحص النسخ القديمة» ثم أعد المحاولة.")
+    try:
+        tf = await TG_APP.bot.get_file(file_id)
+        raw = await tf.download_as_bytearray()
+        try:
+            data = json.loads(bytes(raw).decode("utf-8"))
+        except Exception:
+            return _pwa_err(400, "الملف ليس نسخة JSON صالحة.")
+        if not isinstance(data, dict) or "products" not in data:
+            return _pwa_err(400, "الملف ليس ملف نسخة احتياطية صالحاً (حقل products مفقود).")
+        # لقطة أمان قبل الاستبدال — تُحفظ على القرص وتُرسل للقناة تلقائياً
+        from types import SimpleNamespace
+        try:
+            await _pre_import_safety_snapshot(SimpleNamespace(bot=TG_APP.bot))
+        except Exception:
+            pass
+        result = await asyncio.to_thread(db_import_backup, data)
+        await _pwa_run(_audit_log, "backup_restore", user,
+                       details="استعادة نسخة من القناة: " + str(row.get("file_name") or "?"),
+                       ip=request.remote or "؟")
+        for _aid in list(ADMIN_IDS)[:3]:
+            try:
+                await TG_APP.bot.send_message(chat_id=int(_aid), text=(
+                    "♻️ تمت استعادة نسخة احتياطية من التطبيق\n"
+                    "📄 الملف: " + str(row.get("file_name") or "?") + "\n"
+                    "👤 بواسطة: " + str(user.get("name") or "?") + "\n"
+                    + str(result)[:200]))
+            except Exception:
+                pass
+        return _pwa_jr({"ok": True, "message": "تمت الاستعادة بنجاح ✅\n" + str(result)[:400]})
+    except Exception as e:
+        logging.error("[BACKUP][PWA] restore failed: %s", e, exc_info=True)
+        return _pwa_err(500, "فشلت الاستعادة: " + str(e)[:200])
+
+
+async def pwa_backups_download_handler(request):
+    """GET /api/backups/download?id=N — تنزيل ملف النسخة نفسه (المدير فقط)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["admin"]:
+        return _pwa_err(403, "التنزيل للمدير فقط.")
+    if TG_APP is None:
+        return _pwa_err(503, "البوت لم يجهز بعد.")
+    try:
+        rid = int(request.query.get("id", ""))
+    except Exception:
+        return _pwa_err(400, "طلب غير صالح.")
+    row = await _pwa_run(_backups_index_get, rid)
+    if not row or not (row.get("file_id") or ""):
+        return _pwa_err(404, "النسخة غير موجودة أو بلا معرّف ملف.")
+    try:
+        tf = await TG_APP.bot.get_file(row["file_id"])
+        raw = await tf.download_as_bytearray()
+        fname = str(row.get("file_name") or "backup.json").strip() or "backup.json"
+        _safe_name = "".join(ch for ch in fname if ch.isalnum() or ch in "._-") or "backup.json"
+        return web.Response(
+            body=bytes(raw), content_type="application/json",
+            headers={"Content-Disposition": "attachment; filename=\"" + _safe_name + "\""})
+    except Exception as e:
+        logging.error("[BACKUP][PWA] download failed: %s", e, exc_info=True)
+        return _pwa_err(502, "تعذر تنزيل الملف من تلغرام: " + str(e)[:160])
+
+
+async def pwa_backups_scan_handler(request):
+    """POST /api/backups/scan — بدء فحص القناة للنسخ القديمة (المدير فقط).
+    يعيد فوراً والمهمة تعمل في الخلفية؛ القائمة والحالة تتحدثان تلقائياً."""
+    global _BACKUPS_SCAN_RUNNING
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["admin"]:
+        return _pwa_err(403, "الفحص للمدير فقط.")
+    if not BACKUP_CHANNEL_ID:
+        return _pwa_err(400, "قناة النسخ الاحتياطي غير مضبوطة — أضف BACKUP_CHANNEL_ID في متغيرات Render.")
+    if TG_APP is None:
+        return _pwa_err(503, "البوت لم يجهز بعد — أعد المحاولة بعد لحظات.")
+    st = await _pwa_run(_backups_scan_status_get)
+    if _BACKUPS_SCAN_RUNNING or st.get("running"):
+        return _pwa_jr({"ok": True,
+                        "message": "الفحص جارٍ بالفعل في الخلفية — القائمة تتحدث تلقائياً.",
+                        "scan": st})
+    _BACKUPS_SCAN_RUNNING = True
+    st.update({"running": True, "done": False, "checked": 0, "found": 0,
+               "started": datetime.datetime.now().isoformat(timespec="seconds"), "error": ""})
+    await _pwa_run(_backups_scan_status_set, st)
+    asyncio.create_task(_backups_scan_task(TG_APP.bot))
+    await _pwa_run(_audit_log, "backup_scan", user,
+                   details="بدء فحص قناة النسخ الاحتياطي للنسخ القديمة",
+                   ip=request.remote or "؟")
+    return _pwa_jr({"ok": True,
+                    "message": "بدأ فحص القناة في الخلفية — النسخ القديمة ستظهر في القائمة تلقائياً.",
+                    "scan": st})
+
+
+async def pwa_backups_upload_handler(request):
+    """POST /api/backups/upload — ختم 115: رفع ملف نسخة احتياطية JSON من جهاز
+    المدير واستيراده مباشرة (المدير فقط). الحل الجذري لرفض الاستيراد عبر
+    تيليجرام (حد تنزيل 20MB للبوت) ولغياب النسخ القديمة عن فهرس القاعدة
+    الجديدة: النسخة القديمة على الهاتف تُرفع من مركز النسخ الاحتياطي في
+    الإعدادات مباشرة إلى الخادم — بلا تلغرام وبلا سحابة وبلا قناة.
+    التحقق صريح: JSON تالف مع الموضع، حقل products مفقود، حجم الملف،
+    ولقطة أمان تُلتقط قبل الاستبدال، والتقرير التفصيلي يعود في الرد."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    if not _pwa_perm_map(user)["admin"]:
+        return _pwa_err(403, "الاستعادة للمدير فقط.")
+    try:
+        _post = await request.post()
+    except Exception as e:
+        _es = str(e)
+        if "too large" in _es.lower() or "413" in _es:
+            return _pwa_err(413, "الملف أكبر من الحد المسموح (64MB) — قسّم النسخة أو نزّل نسخة أحدث.")
+        return _pwa_err(400, "تعذر قراءة الملف المرفوع: " + _es[:140])
+    _f = _post.get("file")
+    if _f is None or isinstance(_f, str):
+        return _pwa_err(400, "لم يُرفق ملف — اختر ملف النسخة (.json) أولاً.")
+    _fname = str(getattr(_f, "filename", "") or "backup.json")
+    try:
+        raw = _f.file.read()
+    except Exception as e:
+        return _pwa_err(400, "تعذر قراءة محتوى الملف: " + str(e)[:140])
+    if not raw:
+        return _pwa_err(400, "الملف فارغ (0 بايت) — تأكد أنك ترفع ملف النسخة كاملاً.")
+    # ختم 115: فشل قراءة ملف محلي يُفصل عن فشل الوصول للنسخ السحابية —
+    # الرفع من الجهاز لا يعتمد على الشبكة الخارجية إطلاقاً
+    try:
+        _text = bytes(raw).decode("utf-8-sig")
+    except Exception:
+        try:
+            _text = bytes(raw).decode("latin-1")
+        except Exception as e2:
+            return _pwa_err(400, "الملف ليس نصاً قابلاً للقراءة (ليس JSON): " + str(e2)[:120])
+    try:
+        data = json.loads(_text)
+    except Exception as e:
+        _pos = getattr(e, "pos", None)
+        _snip = ""
+        if isinstance(_pos, int) and 0 <= _pos < len(_text):
+            _snip = _text[max(0, _pos - 40):_pos + 40].replace("\n", " ")
+            _snip = " — قرب الموضع " + str(_pos) + ": …" + _snip + "…"
+        return _pwa_err(400, "الملف ليس JSON سليماً (غالباً انقطع أثناء النسخ)"
+                             + _snip + " — التفصيل: " + str(e)[:120])
+    if not isinstance(data, dict) or not isinstance(data.get("products"), list):
+        return _pwa_err(400, "الملف ليس ملف نسخة احتياطية صالحاً (حقل products مفقود أو تالف) — "
+                             "تأكد أنك ترفع ملف backup_*.json المُصدَّر من البوت نفسه.")
+    _nprod = len(data.get("products") or [])
+    _nusers = len(data.get("users") or []) if isinstance(data.get("users"), list) else 0
+    _ntx = len(data.get("transactions") or []) if isinstance(data.get("transactions"), list) else 0
+    # لقطة أمان قبل الاستبدال — تُحفظ على القرص وتُرسل للقناة تلقائياً
+    from types import SimpleNamespace
+    try:
+        if TG_APP is not None:
+            await _pre_import_safety_snapshot(SimpleNamespace(bot=TG_APP.bot))
+    except Exception:
+        pass
+    try:
+        result = await asyncio.to_thread(db_import_backup, data)
+    except Exception as e:
+        logging.error("[BACKUP][PWA] upload restore failed: %s", e, exc_info=True)
+        return _pwa_err(500, "فشل الاستيراد: " + str(e)[:300])
+    try:
+        await _pwa_run(_audit_log, "backup_upload_restore", user,
+                       details="استيراد نسخة مرفوعة من الجهاز: " + _fname
+                               + " (" + str(_nprod) + " سلعة، " + str(_nusers) + " مستخدم)",
+                       ip=request.remote or "؟")
+    except Exception:
+        pass
+    if TG_APP is not None:
+        for _aid in list(ADMIN_IDS)[:3]:
+            try:
+                await TG_APP.bot.send_message(chat_id=int(_aid), text=(
+                    "♻️ تم استيراد نسخة احتياطية مرفوعة من التطبيق\n"
+                    "📄 الملف: " + _fname + "\n"
+                    "📦 السلع في النسخة: " + str(_nprod) + " · المستخدمون: " + str(_nusers)
+                    + " · العمليات: " + str(_ntx) + "\n"
+                    "👤 بواسطة: " + str(user.get("name") or "?") + "\n"
+                    + str(result)[:200]))
+            except Exception:
+                pass
+    return _pwa_jr({"ok": True,
+                    "message": "تمت الاستعادة بنجاح ✅ (الملف: " + _fname
+                               + " · " + str(_nprod) + " سلعة، " + str(_nusers) + " مستخدم)\n"
+                               + str(result)[:400]})
+
+
+# ═══════════ v240 (ختم 117): الجرد الفعلي الشامل — واجهة موحدة لجرد كل السلع ═══════════
+# بديل مركزي لضبط الكمية الفعلية سلعة-سلعة من أزرار المخزون: شاشة واحدة تعرض
+# كل السلع التي لم تُجرد بعد في الجولة الحالية، وعند حفظ الكمية الفعلية لسلعة
+# تختفي من القائمة تلقائياً وتبقى فقط السلع التي لم تُجرد بعد — مع شريط تقدم
+# (تم جرد X من Y) وقسم «تم جردها» الذي يعرض ما أُنجز بالفارق ومَن جرده ومتى.
+# التكامل: صلاحية «🧮 الجرد الفعلي الشامل» (PERM_STOCKTAKE — فئة أو مستخدم)
+# + سجل التدقيق (stocktake_save / stocktake_start) + إشعار الجرس نفسه.
+# الضبط نفسه يمر عبر محرك الجرد الحالي (_pwa_api_qty/reconcile) حرفياً —
+# بلا أي محرك موازٍ: نفس القفل ونفس سجل الحركة ونفس حماية السلع المحذوفة.
+
+_PWA_STK_ROUND_KEY = "stocktake_started_at"
+
+
+def _pwa_stocktake_round_start():
+    """طابع بداية الجولة الحالية — يُنشأ ذاتياً عند أول قراءة (استخدام آمن
+    من أول لحظة بعد النشر). يعيد None عند فشل القاعدة فتعرض الواجهة القائمة
+    كاملة بلا تتبع (أسوأ حالة آمنة — لا انقطاع صامت للجرد الحالي)."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value FROM app_settings WHERE key = %s",
+                        (_PWA_STK_ROUND_KEY,))
+            row = cur.fetchone()
+            if row and row[0]:
+                try:
+                    return datetime.datetime.fromisoformat(str(row[0]))
+                except ValueError:
+                    pass
+            stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            cur.execute(
+                "INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (_PWA_STK_ROUND_KEY, stamp))
+            conn.commit()
+            return datetime.datetime.fromisoformat(stamp)
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logging.error("[PWA][stocktake] round start failed: " + str(e)[:200])
+        return None
+    finally:
+        release_connection(conn)
+
+
+def _pwa_api_stocktake_list(user):
+    """بيانات واجهة الجرد الشامل: المتبقي + ما تم جرده في الجولة + العدّادات.
+    تعيد None عند غياب الصلاحية أو فشل القاعدة."""
+    if not _pwa_perm_map(user).get("stocktake"):
+        return None
+    round_start = _pwa_stocktake_round_start()
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM products WHERE NOT archived")
+            total = int(cur.fetchone()["n"])
+            if round_start is not None:
+                # المتبقي: كل سلعة حية بلا جرد فعلي في الجولة الحالية
+                cur.execute(
+                    "SELECT p.id, p.name, p.quantity, p.minimum_stock, p.location "
+                    "FROM products p LEFT JOIN pwa_stocktake s "
+                    "ON s.product_id = p.id AND s.counted_at >= %s "
+                    "WHERE NOT p.archived AND s.product_id IS NULL "
+                    "ORDER BY LOWER(p.name) LIMIT 2000", (round_start,))
+                remaining = cur.fetchall()
+                # ما تم جرده في هذه الجولة (الأحدث أولاً) — للقسم الثاني
+                cur.execute(
+                    "SELECT s.product_id, s.counted_at, s.counted_by_name, "
+                    "s.counted_qty, s.prev_qty, s.diff_qty, p.name "
+                    "FROM pwa_stocktake s JOIN products p ON p.id = s.product_id "
+                    "WHERE s.counted_at >= %s AND NOT p.archived "
+                    "ORDER BY s.counted_at DESC LIMIT 200", (round_start,))
+                counted = cur.fetchall()
+                cur.execute(
+                    "SELECT COUNT(*) AS n FROM pwa_stocktake s "
+                    "JOIN products p ON p.id = s.product_id "
+                    "WHERE s.counted_at >= %s AND NOT p.archived", (round_start,))
+                counted_n = int(cur.fetchone()["n"])
+            else:
+                cur.execute(
+                    "SELECT p.id, p.name, p.quantity, p.minimum_stock, p.location "
+                    "FROM products p WHERE NOT p.archived "
+                    "ORDER BY LOWER(p.name) LIMIT 2000")
+                remaining = cur.fetchall()
+                counted, counted_n = [], 0
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logging.error("[PWA][stocktake] list failed: " + str(e)[:200])
+        return None
+    finally:
+        release_connection(conn)
+    return {
+        "ok": True,
+        "round_started": (round_start.strftime("%Y-%m-%d %H:%M") if round_start else ""),
+        "total": total,
+        "counted": counted_n,
+        "remaining_n": max(0, total - counted_n),
+        "remaining": [
+            {"id": r["id"], "name": r["name"],
+             "qty": int(r["quantity"] or 0),
+             "min": int(r["minimum_stock"] or 0),
+             "location": r.get("location") or ""}
+            for r in remaining],
+        "counted_items": [
+            {"id": r["product_id"], "name": r["name"],
+             "at": (r["counted_at"].strftime("%Y-%m-%d %H:%M") if r.get("counted_at") else ""),
+             "by": r.get("counted_by_name") or "—",
+             "qty": int(r["counted_qty"] or 0),
+             "prev": (int(r["prev_qty"]) if r.get("prev_qty") is not None else None),
+             "diff": int(r["diff_qty"] or 0)}
+            for r in counted],
+    }
+
+
+def _pwa_api_stocktake_save(user, product_id, quantity, reason):
+    """ضبط الكمية الفعلية من الواجهة الموحدة — نفس محرك الجرد الحالي
+    (reconcile) + تسجيل الجرد في pwa_stocktake لاختفاء السلعة من القائمة.
+    يعيد (ok, msg, info) — info يحمل الاسم والكميتين والفارق للعرض والتدقيق."""
+    if not _pwa_perm_map(user).get("stocktake"):
+        return False, "ليست لديك صلاحية الجرد الفعلي.", None
+    try:
+        product_id = int(product_id)
+        quantity = int(quantity)
+    except (TypeError, ValueError):
+        return False, "قيم غير صحيحة.", None
+    if quantity < 0:
+        return False, "الكمية الفعلية لا تقبل قيماً سالبة.", None
+    conn = get_connection()
+    prev_qty = None
+    pname = ""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT name, quantity FROM products "
+                        "WHERE id = %s AND NOT archived", (product_id,))
+            row = cur.fetchone()
+            if row:
+                pname = str(row[0] or "")
+                try:
+                    prev_qty = int(row[1] or 0)
+                except (TypeError, ValueError):
+                    prev_qty = None
+    except Exception as e:
+        logging.error("[PWA][stocktake] pre-read failed: " + str(e)[:200])
+    finally:
+        release_connection(conn)
+    if not pname:
+        return False, "السلعة غير موجودة أو محذوفة.", None
+    reason = str(reason or "").strip()[:200]
+    ok, msg = _pwa_api_qty(user, product_id, "reconcile", quantity,
+                           ("جرد شامل — " + reason) if reason else "جرد شامل")
+    if not ok:
+        return False, msg, None
+    diff = (quantity - prev_qty) if prev_qty is not None else 0
+    actor = str(user.get("name") or user.get("web_username") or "—")
+    try:
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO pwa_stocktake (product_id, counted_by, counted_by_name, "
+                    "counted_qty, prev_qty, diff_qty) VALUES (%s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (product_id) DO UPDATE SET counted_at = NOW(), "
+                    "counted_by = EXCLUDED.counted_by, counted_by_name = EXCLUDED.counted_by_name, "
+                    "counted_qty = EXCLUDED.counted_qty, prev_qty = EXCLUDED.prev_qty, "
+                    "diff_qty = EXCLUDED.diff_qty",
+                    (product_id, user.get("id"), actor[:200], quantity, prev_qty, diff))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            release_connection(conn)
+    except Exception as e:
+        # فشل تسجيل التتبع لا يبطل الجرد نفسه — الكمية ضُبطت فعلاً بالفعل
+        # وسجل الحركة والتدقيق يرويان العملية، والسلعة تعود للقائمة عند القراءة التالية.
+        logging.error("[PWA][stocktake] mark failed: " + str(e)[:200])
+    return (True, ("⚖️ ضُبطت الكمية الفعلية لـ «" + pname[:80] + "» إلى " + str(quantity)
+                   + (" (الفارق " + (("+" if diff > 0 else "") + str(diff)) + ")" if diff else " — بدون فارق")),
+            {"id": product_id, "name": pname, "prev": prev_qty,
+             "qty": quantity, "diff": diff})
+
+
+def _pwa_api_stocktake_start(user):
+    """بدء جولة جرد جديدة — الطابع = الآن فتعود كل السلع الحية إلى قائمة
+    «لم تُجرد بعد». للمدراء فقط (قرار يؤثر على العمل كلها)."""
+    if not _pwa_perm_map(user).get("admin"):
+        return False, "بدء جولة الجرد للمدراء فقط."
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO app_settings (key, value) VALUES (%s, %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (_PWA_STK_ROUND_KEY,
+                 datetime.datetime.now(datetime.timezone.utc).isoformat()))
+        conn.commit()
+        return True, "🆕 بدأت جولة جرد جديدة — كل السلع في قائمة الانتظار الآن."
+    except Exception as e:
+        conn.rollback()
+        logging.error("[PWA][stocktake] start failed: " + str(e)[:200])
+        return False, "فشل بدء الجولة — أعد المحاولة."
+    finally:
+        release_connection(conn)
+
+
+async def pwa_stocktake_handler(request):
+    """GET /api/stocktake — بيانات واجهة الجرد الفعلي الشامل (صلاحية الجرد)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    data = await _pwa_run(_pwa_api_stocktake_list, user)
+    if data is None:
+        return _pwa_err(403, "واجهة الجرد الشامل لمن يملك صلاحية «الجرد الفعلي الشامل».")
+    return _pwa_jr(data)
+
+
+async def pwa_stocktake_set_handler(request):
+    """POST /api/stocktake/set — {product_id, quantity, reason?} ضبط فعلي موحد."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    try:
+        body = await request.json()
+        pid = int(body.get("product_id"))
+        qty = int(body.get("quantity"))
+    except Exception:
+        return _pwa_err(400, "طلب غير صالح.")
+    reason = str(body.get("reason") or "").strip()[:200]
+    ok, msg, info = await _pwa_run(_pwa_api_stocktake_save, user, pid, qty, reason)
+    if not ok:
+        return _pwa_err(400, msg)
+    await _pwa_run(_audit_log, "stocktake_save", user,
+                   details="⚖️ «" + str(info.get("name") or "")[:80] + "» — المسجل "
+                           + str(info.get("prev")) + " ← الفعلي " + str(info.get("qty"))
+                           + " (الفارق " + (("+" if (info.get("diff") or 0) > 0 else "")
+                                            + str(info.get("diff") or 0)) + ")"
+                           + ((" — سبب: " + reason[:120]) if reason else ""),
+                   ip=request.remote or "؟")
+    # التسوية الذاتية مثل مسار /api/qty حرفياً: كل زيادة تغطي العجز المعلق FIFO
+    rec = None
+    try:
+        rec = await _pwa_run(auto_reconcile_product, pid, qty, user["id"])
+    except Exception as _ar_err:
+        logging.warning("[PWA][stocktake] auto_reconcile skipped: " + str(_ar_err)[:120])
+    if rec and rec.get("fulfilled") and TG_APP is not None:
+        asyncio.create_task(_send_fulfilled_notifications(TG_APP.bot, rec["fulfilled"]))
+    # (v30) إشعار الجرس نفسه الذي يرسله ضبط الكمية من شاشة المخزون
+    try:
+        asyncio.create_task(notify_everyone(
+            "reconcile", "⚖️ جرد المخزون",
+            "📦 " + str(info.get("name") or "") + "\n⚖️ الكمية بعد الجرد: " + str(info.get("qty"))
+            + (("📌 " + reason) if reason else ""),
+            str(user.get("name") or ""), "web", tg=False))
+    except Exception as _ne:
+        logging.warning("[PWA][stocktake] notify failed: " + str(_ne))
+    return _pwa_jr({"ok": True, "message": msg, "item": info,
+                    "reconciled": (rec or {}).get("total_covered", 0)})
+
+
+async def pwa_stocktake_start_handler(request):
+    """POST /api/stocktake/start — بدء جولة جرد جديدة (المدراء)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    ok, msg = await _pwa_run(_pwa_api_stocktake_start, user)
+    await _pwa_run(_audit_log, "stocktake_start" if ok else "stocktake_start_fail",
+                   user, details=str(msg)[:120], ip=request.remote or "؟")
+    if not ok:
+        return _pwa_err(403, msg)
+    return _pwa_jr({"ok": True, "message": msg})
+
+
+# ═══════════ v240 (ختم 117): مركز طلبات الانضمام — واجهة مركزية موحّدة ═══════════
+# كل من طلب الانضمام في مكان واحد بأربع حالات واضحة: ⏳ بانتظار القرار (طلبات
+# التسجيل المنتظرة + حسابات Google القيد المراجعة)، ✅ مقبولة (بحسم المدير
+# وتاريخه)، 🚫 مرفوضة (الرفض المحفوظ — مع زر «إعادة إلى الانتظار»)، ⛔ مطرودون
+# (المحظورون نهائياً — مع زر رفع الطرد للمالك). كل الإجراءات تمر عبر المسارات
+# المدقّقة نفسها وتُدوَّن في سجل التدقيق — بلا أي قرار خارج اللوحة.
+
+def _pwa_api_joinreqs(user):
+    """بيانات مركز طلبات الانضمام — للمدير أو من يملك صلاحية المستخدمين."""
+    if not _pwa_perm_map(user)["users"]:
+        return None
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # ⏳ طلبات التسجيل المنتظرة (بريد / Google / اسم+رقم سر) — بلا سقف
+            # 48 ساعة: المركز يعرض كل ما لم يُحسم حتى لا يضيع طلب قديم
+            cur.execute(
+                "SELECT id, code, full_name, username, email, phone, role, source, "
+                "email_verified, created_at::text AS created_at, ip "
+                "FROM pwa_registrations WHERE status = 'waiting' "
+                "ORDER BY created_at DESC LIMIT 100")
+            waiting = cur.fetchall()
+            # ⏳ حسابات Google الداخلة بوضع الاطلاع (قيد المراجعة) — فئة pending
+            cur.execute(
+                "SELECT u.id, COALESCE(NULLIF(u.display_name, ''), u.first_name, "
+                "  COALESCE(u.username, '')) AS name, u.email, u.telegram_id, "
+                "  a.username AS web_username, u.created_at::text AS created_at, "
+                "  u.last_seen::text AS last_seen "
+                "FROM users u LEFT JOIN pwa_auth a ON a.user_id = u.id "
+                "WHERE u.role = 'pending' AND u.active "
+                "  AND NOT COALESCE(u.banned, FALSE) AND NOT COALESCE(u.archived, FALSE) "
+                "ORDER BY u.created_at DESC NULLS LAST LIMIT 100")
+            pending_acc = cur.fetchall()
+            # ✅ المقبولة: الطلبات المؤكدة مع اسم حاسمها وتاريخها وفئتها الحالية
+            cur.execute(
+                "SELECT r.id, r.full_name, r.email, r.role, r.decided_by, "
+                "  COALESCE(r.decided_at, r.confirmed_at)::text AS decided_at, "
+                "  r.user_id, u.role AS user_role "
+                "FROM pwa_registrations r LEFT JOIN users u ON u.id = r.user_id "
+                "WHERE r.status = 'confirmed' "
+                "ORDER BY COALESCE(r.decided_at, r.confirmed_at) DESC NULLS LAST LIMIT 60")
+            accepted = cur.fetchall()
+            # 🚫 المرفوضة: الرفض المحفوظ (cancelled) — قابل للإعادة إلى الانتظار
+            cur.execute(
+                "SELECT id, full_name, email, username, role, source, decided_by, "
+                "  decided_at::text AS decided_at, created_at::text AS created_at "
+                "FROM pwa_registrations WHERE status = 'cancelled' "
+                "ORDER BY decided_at DESC NULLS LAST LIMIT 60")
+            rejected = cur.fetchall()
+            # ⛔ المطرودون: الحظر النهائي — رفع الطرد للمالك حصراً (نفس بوابة الخادم)
+            cur.execute(
+                "SELECT id, COALESCE(NULLIF(display_name, ''), first_name, "
+                "  COALESCE(username, '')) AS name, email, role, decision_note, "
+                "  last_seen::text AS last_seen "
+                "FROM users WHERE COALESCE(banned, FALSE) "
+                "ORDER BY last_seen DESC NULLS LAST LIMIT 60")
+            expelled = cur.fetchall()
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logging.error("[PWA][joinreqs] list failed: " + str(e)[:200])
+        return None
+    finally:
+        release_connection(conn)
+    return {
+        "ok": True,
+        "waiting": [
+            {"id": r["id"], "code": r["code"], "name": r["full_name"],
+             "username": r.get("username"), "email": r.get("email"),
+             "phone": r.get("phone"), "role": r["role"],
+             "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+             "source": r.get("source") or "self",
+             "email_verified": bool(r.get("email_verified")),
+             "created_at": (r.get("created_at") or "")[:16], "ip": r.get("ip")}
+            for r in waiting],
+        "pending_accounts": [
+            {"id": r["id"], "name": r.get("name") or ("u" + str(r["id"])),
+             "email": r.get("email"), "web_username": r.get("web_username"),
+             "telegram_id": r.get("telegram_id"),
+             "created_at": (r.get("created_at") or "")[:16],
+             "last_seen": (r.get("last_seen") or "")[:16]}
+            for r in pending_acc],
+        "accepted": [
+            {"id": r["id"], "name": r["full_name"], "email": r.get("email"),
+             "role": r["role"], "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+             "user_role": r.get("user_role"),
+             "user_role_label": ROLE_LABELS.get(r.get("user_role") or "", r.get("user_role") or ""),
+             "decided_by": r.get("decided_by") or "",
+             "decided_at": (r.get("decided_at") or "")[:16]}
+            for r in accepted],
+        "rejected": [
+            {"id": r["id"], "name": r["full_name"], "email": r.get("email"),
+             "username": r.get("username"), "role": r["role"],
+             "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+             "source": r.get("source") or "self",
+             "decided_by": r.get("decided_by") or "",
+             "decided_at": (r.get("decided_at") or "")[:16],
+             "created_at": (r.get("created_at") or "")[:16]}
+            for r in rejected],
+        "expelled": [
+            {"id": r["id"], "name": r.get("name") or ("u" + str(r["id"])),
+             "email": r.get("email"), "role": r["role"],
+             "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+             "note": r.get("decision_note") or "",
+             "last_seen": (r.get("last_seen") or "")[:16]}
+            for r in expelled],
+        "counts": {
+            "waiting": len(waiting), "pending_accounts": len(pending_acc),
+            "accepted": len(accepted), "rejected": len(rejected),
+            "expelled": len(expelled)},
+    }
+
+
+def _pwa_api_joinreq_reinstate(user, reg_id, ip=""):
+    """إعادة طلب مرفوض إلى الانتظار — يلغي الرفض المحفوظ فيُسمح لصاحبه
+    بالدخول أو إعادة الطلب ببريده من جديد. للمدير (صلاحية المستخدمين) ومدوَّن."""
+    if not _pwa_perm_map(user)["users"]:
+        return False, "هذا الإجراء للمديرين فقط."
+    try:
+        reg_id = int(reg_id)
+    except (TypeError, ValueError):
+        return False, "معرّف غير صالح."
+    conn = get_connection()
+    ok, msg = False, "خطأ في الخادم."
+    _row = None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT full_name, COALESCE(email, '') FROM pwa_registrations "
+                        "WHERE id = %s AND status = 'cancelled'", (reg_id,))
+            _row = cur.fetchone()
+            if not _row:
+                msg = "الطلب غير موجود أو ليس مرفوضاً."
+            else:
+                cur.execute("UPDATE pwa_registrations SET status = 'waiting', "
+                            "decided_by = NULL, decided_at = NULL WHERE id = %s", (reg_id,))
+                ok = True
+                msg = ("↩️ أُعيد طلب «" + str(_row[0] or "") + "» إلى الانتظار — "
+                       "صاحبه يستطيع الدخول أو إعادة الطلب ببريده من جديد.")
+        if ok:
+            conn.commit()
+            _audit_log("joinreq_reinstate", user,
+                       details="↩️ «" + str(_row[0] or "")[:80] + "» (#" + str(reg_id) + ")",
+                       ip=ip)
+            try:
+                db_insert_notification("reg", "↩️ إعادة طلب انضمام إلى الانتظار",
+                                       "الطلب #" + str(reg_id) + " — «" + str(_row[0] or "")[:60]
+                                       + "» أصبح بانتظار القرار من جديد",
+                                       actor=str(user.get("name") or "الإدارة"), source="app")
+            except Exception:
+                pass
+        else:
+            conn.rollback()
+    except Exception as e:
+        conn.rollback()
+        logging.error("[PWA][joinreqs] reinstate failed: " + str(e)[:200])
+        ok, msg = False, "خطأ في الخادم."
+    finally:
+        release_connection(conn)
+    return ok, msg
+
+
+async def pwa_joinreqs_handler(request):
+    """GET /api/joinreqs — بيانات مركز طلبات الانضمام (صلاحية المستخدمين)."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    data = await _pwa_run(_pwa_api_joinreqs, user)
+    if data is None:
+        return _pwa_err(403, "مركز طلبات الانضمام للمديرين أو من يملك صلاحية المستخدمين.")
+    return _pwa_jr(data)
+
+
+async def pwa_joinreq_reinstate_handler(request):
+    """POST /api/joinreqs/reinstate — {id} إعادة طلب مرفوض إلى الانتظار."""
+    user, err = _pwa_guard(await _pwa_auth_user(request), None)
+    if err:
+        return err
+    try:
+        body = await request.json()
+        reg_id = int(body.get("id", 0))
+    except Exception:
+        return _pwa_err(400, "طلب غير صالح.")
+    ok, msg = await _pwa_run(_pwa_api_joinreq_reinstate, user, reg_id,
+                             request.remote or "؟")
+    if not ok:
+        return _pwa_err(400, msg)
+    return _pwa_jr({"ok": True, "message": msg})
+
 def register_pwa_routes(app):
     """تركيب مسارات PWA على خادم aiohttp الموجود (webhook أو polling+health).
     آمنة إضافياً بالكامل: لا تمس مسارات البوت ولا جداوله."""
@@ -40209,9 +44572,6 @@ def register_pwa_routes(app):
     app.router.add_get("/app_version.json", app_update_manifest_handler)  # v200: توافق خلفي — الاسم القديم
     app.router.add_get("/app_latest.apk", app_update_apk_handler)         # v200: توافق خلفي — الاسم القديم
     app.router.add_options("/api/{tail:.*}", pwa_cors_preflight_handler)  # v125: CORS
-    # Le Roi AI (P1): مسارات الوكيل — قراءة فقط، داخل سلسلة الوسائط نفسها
-    if _leroi_ai_mod is not None:
-        _leroi_ai_mod.register_routes(app)
     app.router.add_post("/api/login", pwa_login_handler)
     app.router.add_post("/api/auth/google/ot", pwa_google_ot_handler)   # v125: عودة Google من Pages
     app.router.add_post("/api/auth/google/link", pwa_google_link_handler)  # v158: ربط بريد بحساب قائم
@@ -40313,6 +44673,21 @@ def register_pwa_routes(app):
     app.router.add_post("/api/products/create", pwa_products_create_handler)
     # ── v120: الثيم المؤسسي — المدير يطبّق الهوية اللونية على جميع المستخدمين ──
     app.router.add_post("/api/theme/set", pwa_theme_set_handler)
+
+    # ── v254: النسخ الاحتياطي من قناة تلغرام — قائمة/تصدير/استعادة/تنزيل/فحص (المدير) ──
+    app.router.add_get("/api/backups", pwa_backups_handler)
+    app.router.add_post("/api/backups/export", pwa_backups_export_handler)
+    app.router.add_post("/api/backups/restore", pwa_backups_restore_handler)
+    app.router.add_get("/api/backups/download", pwa_backups_download_handler)
+    app.router.add_post("/api/backups/scan", pwa_backups_scan_handler)
+    app.router.add_post("/api/backups/upload", pwa_backups_upload_handler)  # ختم 115: رفع نسخة من الجهاز
+
+    # ── v240 (ختم 117): الجرد الفعلي الشامل + مركز طلبات الانضمام ──
+    app.router.add_get("/api/stocktake", pwa_stocktake_handler)                    # قائمة الجرد الشامل
+    app.router.add_post("/api/stocktake/set", pwa_stocktake_set_handler)           # ضبط فعلي من الواجهة الموحدة
+    app.router.add_post("/api/stocktake/start", pwa_stocktake_start_handler)       # بدء جولة جرد جديدة
+    app.router.add_get("/api/joinreqs", pwa_joinreqs_handler)                      # مركز طلبات الانضمام
+    app.router.add_post("/api/joinreqs/reinstate", pwa_joinreq_reinstate_handler)  # إعادة مرفوض إلى الانتظار
 
     # ── v215: بطاقة الهوية + لوحة المالك (المدير الرئيسي وحده) ──
     app.router.add_get("/admin", pwa_admin_panel_handler)
@@ -40692,18 +45067,9 @@ def _pwa_pages_readme_text(api_root):
 
 
 def _pwa_pages_site_files(api_root):
-    """توليد ملفات موقع GitHub Pages من نفس مصدر الصفحة المُقدَّمة للخادم.
-    v251 (توافق صامت): حقن واجهة وكيل Le Roi AI (الفقاعة العائمة + زر الميكروفون
-    بمحركه الثلاثي + بطاقة إعدادات المحادثة وسجلها القابل للتنزيل) في نسخة Pages
-    أيضاً — نفس الصفحة المقدَّمة من الخادم حرفياً (`_leroi_agent_inject`)، فلا
-    يبقى مستخدمو Pages بلا المحادثة بينما تصل في الخادم والتطبيق. فشل الحقن
-    لا يوقف التصدير أبداً (فلسفة المشروع)."""
+    """توليد ملفات موقع GitHub Pages من نفس مصدر الصفحة المُقدَّمة للخادم."""
     api_root = str(api_root or "").strip().rstrip("/")
     body = _pwa_read_html()          # يشمل رقع v79..v129 + APP_VER مستبدلاً
-    try:
-        body = _leroi_agent_inject(body)   # v251: واجهة الوكيل في Pages كالخادم تماماً
-    except Exception as _le:
-        logging.warning("[PWA][v251] تخطي حقن الوكيل في تصدير Pages: %r", _le)
     html = body.decode("utf-8")
     # أيقونة ثابتة icon.jpg (نوع المحتوى الحقيقي image/jpeg) — كل الإشارات في الصفحة
     html = html.replace("/icon.png", "/icon.jpg")
@@ -40786,7 +45152,7 @@ if __name__ == "__main__":
                  + " + neg-qty + activity-chart"
                  + " + session-guard + top-wording + users-ui + invoice-bridge + invoice-boxes + invoice-dl-fix + invoice-dl-browser + icon-fallback + invoice-swap + swap-general + app-mic + native-ui + schema-guard + exp-home + exp-vault"
                  + " + chips-free + mig-guard + exp-name-fix + exp-flip + pin-clean + add-wizard + prod-factory + anon-notify + prod-size + cat-sizes + pending-del + workers-sal + smart-search + purge-del + pages-domain + size-precision-search + desktop-sidebar + pages-boot-pro + truth-log + role-perms-ui + smart-resolve + perms-uid + reminder-bounds + broadcast-uid + nav-perms"
-                 + " + users-revert39 + google-merge40 + sso-bridge41 + google-claim42 + google-direct43 + self-update-v168 + backup-all-deps57) =====")
+                 + " + users-revert39 + google-merge40 + sso-bridge41 + google-claim42 + google-direct43 + self-update-v168 + backup-all-deps57 + nopass-claim44 + restore-pin45 + backup-watch46 + join-center + stocktake-ui) =====")
     logging.info("[SUPABASE] storage mode: "
                  + ("supabase bucket '" + SUPABASE_BUCKET + "'" if _supabase_enabled()
                     else "db (legacy BYTEA) — ضع SUPABASE_URL و SUPABASE_SERVICE_KEY للتفعيل"))
@@ -40857,6 +45223,15 @@ if __name__ == "__main__":
         _loaded = _load_backup_from_disk()
         if _loaded:
             _last_backup_data = _loaded
+    # v253: القرص فارغ بعد إعادة نشر Render؟ السحابة تنقذ الموقف —
+    # آخر نسخة من Supabase Storage تُحفظ في الذاكرة للاستعادة عند الإقلاع.
+    if _last_backup_data is None:
+        try:
+            _cl = _restore_latest_from_cloud()
+            if _cl:
+                _last_backup_data = _cl
+        except Exception:
+            pass
     # ── استعادة تلقائية عند الإقلاع: قاعدة فارغة + نسخة متاحة = ضياع حقيقي ──
     # تغطي أيضاً حالة الحذف اليدوي: إن وجد البوت القاعدة فارغة تماماً (0 سلعة)
     # ووجد نسخة محفوظة (ذاكرة/قرص) أعادها فوراً دون تدخل، وأشعار المدراء بعد الإقلاع.
@@ -40871,7 +45246,7 @@ if __name__ == "__main__":
         finally:
             release_connection(_conn)
         if _empty_db:
-            _src = _last_backup_data
+            _src = _restore_source_chain()   # v253: الذاكرة → القرص → السحابة
             if _src and len(_src.get("products", [])) > 0:
                 _summary = db_import_backup(_src)
                 _bdate = str(_src.get("date", "?"))[:16]
@@ -40887,7 +45262,14 @@ if __name__ == "__main__":
                 )
                 logging.info("[STARTUP] Auto-restored backup into empty DB (" + str(_nprod) + " products): " + str(_summary)[:150])
             else:
-                logging.info("[STARTUP] DB is empty and no usable backup found — starting fresh.")
+                # ختم 115: «لا نسخ» لا تُقال إن كان الوصول للمصادر تعذّر —
+                # فشل الوصول (DNS/شبكة) ليس دليلاً على غياب النسخ، والحارس يعيد المحاولة
+                if _CLOUD_UNREACHABLE:
+                    logging.info("[STARTUP] DB is empty. Cloud backup sources were UNREACHABLE ("
+                                 + _CLOUD_UNREACHABLE + ") — فشل وصول وليس دليلاً على غياب النسخ؛ "
+                                 "حارس الاستعادة الذاتية يعيد المحاولة كل 15 دقيقة")
+                else:
+                    logging.info("[STARTUP] DB is empty and no usable backup found — starting fresh.")
     except Exception as e:
         logging.error("[STARTUP] Auto-restore check failed: " + str(e))
     # (v80) قفل حلقة العجز عند الإقلاع: أي سلعة سالبة بلا طلب معلق تُسجل تلقائياً

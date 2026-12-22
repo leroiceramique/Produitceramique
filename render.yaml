@@ -1,99 +1,38 @@
-# ═══ Render Blueprint — تطبيق المخزون التجاري (خدمة مستقلة) ═══
-# dashboard.render.com ← New + ← Blueprint ← اختر المستودع ← Apply
-# التطبيق مستقل تماماً: بوت تلغرام + واجهة ويب PWA، وجداول قاعدة البيانات
-# تُزرَع ذاتياً عند الإقلاع الأول (لا ترحيل ولا خطوات يدوية).
-# v235: أمر البناء صار نظيفاً — تثبيت المتطلبات فقط (كان يستدعي apply_v220_patch.py
-# ورقعة patches/ غير موجتين في المستودع فتطبع تحذيراً في كل بنية دون فائدة).
-# v236: تعدد مزودي AI (GLM أساسي + Gemini بديل تلقائي) + أوامر الكتابة المُقيدة
-# + دمج وحدة Companion في bot.py (النبض الذاتي ضد نوم خدمة Render المجانية).
-# v237: تشخيص المزودين من الواجهة (/api/agent/diag للمالك — زر 🩺 في لوحة Le Roi AI)
-# + شفاء ذاتي لاسم النموذج + قواعد محلية أوسع (حركات وإضافة سلعة بتأكيد) + زر عائم
-# قابل للسحب + ميكروفون بسلسلة لغات + صفحة مساعد مستقلة /assistant للنوافذ العائمة
-# + إطفاء زر اقتران Companion من الواجهة (COMPANION_UI_ENABLED=0) — المسارات والنبض يعملان.
 services:
   - type: web
-    name: company-inventory-app
+    name: telegram-inventory-bot
     runtime: python
-    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
-    healthCheckPath: /health
     envVars:
-      # ── أساسية (بدونها لا يقلع التطبيق) ──
-      - key: BOT_TOKEN          # توكن بوت تلغرام لهذه الشركة (من @BotFather)
+      - key: PYTHON_VERSION
+        value: "3.12.6"
+      - key: BOT_TOKEN
         sync: false
-      - key: DATABASE_URL       # PostgreSQL مستقلة لهذه الشركة حصراً
+      - key: DATABASE_URL
         sync: false
-      - key: ADMIN_IDS          # آيدي تلغرام لمديري الشركة (فصل بفواصل)
+      # v252: قاعدة احتياطية تلقائية (اختياري) — تُستخدم فقط عند فشل الأساسية.
+      # ضع هنا رابط مشروع Neon ثانٍ (حصة 100 CU-h مستقلة له).
+      - key: DATABASE_URL_BACKUP
         sync: false
-      # ── بوابة لوحة التحكم المركزية (اختيارية — آلية الربط الآمنة) ──
-      - key: INTEGRATION_KEY    # اتركها فارغة: أول دفع من اللوحة يُنشئ المفتاح تلقائياً
+      - key: ADMIN_IDS
         sync: false
-      # ── حساب المالك الثابت v193 (غيّرها إلزامياً قبل أي نشر حقيقي) ──
-      - key: OWNER_LOGIN        # اسم دخول المالك (افتراضي: owner)
+      - key: WEBHOOK_URL
         sync: false
-      - key: OWNER_PASSWORD     # كلمة مرور المالك — لا تنشر أبداً بالافتراضي ChangeMe-123456
+      - key: PORT
+        value: "10000"
+      # Email backup (optional - set these to enable daily email backup)
+      - key: SMTP_HOST
+        value: ""
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_EMAIL
         sync: false
-      - key: OWNER_TG           # آيدي تلغرام المالك للربط التلقائي (0 = بلا ربط)
+      - key: SMTP_PASSWORD
         sync: false
-      - key: OWNER_NAME         # الاسم المعروض لحساب المالك
+      - key: BACKUP_EMAIL
         sync: false
-      # ── اختيارية (ميزات متقدمة — انظر جدول المتغيرات في README) ──
-      - key: WEBHOOK_SECRET_TOKEN
-        sync: false
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: SUPABASE_URL
-        sync: false
-      - key: SUPABASE_SERVICE_KEY
-        sync: false
-      - key: SUPABASE_BUCKET
-        sync: false
-      - key: BACKUP_CHANNEL_ID
-        sync: false
-      - key: AUTO_BACKUP_HOUR
-        sync: false
-
-      # ═══ Le Roi AI (P1) — متغيرات الوكيل: القراءة فقط ═══
-      # مفتاح AI واحد يكفي: LEROI_AI_API_KEY (مفتاح api.z.ai) يخدم الوكيل في
-      # الواجهة وأجهزة Companion معاً (leroi_companion يقرأ نفس CFG) — لا حاجة
-      # لأي خدمة مفاتيح إضافية لاعتماد GLM-5.3؛ النقطة نفسها api.z.ai/api/paas/v4.
-      # يُضبط قيمته الحقيقية من dashboard.render.com بعد أول نشر.
-      - key: LEROI_AI_API_KEY
-        sync: false
-      - key: LEROI_AI_MODEL           # بلاغ المالك: الاعتماد على GLM-5.3
-        value: glm-5.3                # الاقتصادي الأسرع: glm-5.3-flash (غيّر القيمة هنا أو من dashboard)
-      - key: LEROI_AI_ENABLED
-        value: "1"
-      - key: LEROI_AI_BUDGET_USD
-        value: "20"
-      - key: LEROI_AI_DAILY_TOKENS_IN
-        value: "20000"
-      - key: LEROI_AI_DAILY_TOKENS_OUT
-        value: "5000"
-      - key: LEROI_AI_SEARCH_LIMIT    # v235: عدد نتائج بحث السلع — 10 بدلاً من 5/6
-        value: "10"
-
-      # ═══ Le Roi AI v236 — تعدد المزودين + الصوت + الكتابة المُقيدة ═══
-      # GLM أساسياً (LEROI_AI_API_KEY أعلاه) وGemini بديلاً تلقائياً عند فشل
-      # الأساسي أو بلوغ حصته — بلا أي خدمة مفاتيح إضافية: المفتاحان يُضبطان
-      # من dashboard.render.com مباشرة.
-      - key: GEMINI_API_KEY           # مفتاح Gemini من aistudio.google.com
-        sync: false
-      - key: LEROI_AI_PROVIDER        # المزود الأساسي: glm (افتراضي) أو gemini
-        value: "glm"
-      - key: LEROI_AI_FALLBACK        # التحول التلقائي للمزود البديل عند الفشل/الحصة
-        value: "1"
-      - key: GEMINI_MODEL             # نموذج Gemini — غيّره هنا إن تغيرت الأسماء
-        value: "gemini-3.8-flash"
-      - key: LEROI_AI_WRITE_ENABLED   # أوامر الكتابة عبر المحادثة (إضافة سلعة/حركة كمية)
-        value: "1"
-
-      # ═══ Le Roi AI v237 — طبقة Companion ═══
-      # زر «اقتران الهاتف» في الواجهة مطفأ افتراضياً: لا يوجد تطبيق Companion
-      # لدى المالك، والزر يربك المستخدم. المسارات والنبض الذاتي ضد نوم Render
-      # يبقيان يعملان. لإظهار الزر مستقبلاً: غيّر القيمة إلى "1".
-      - key: COMPANION_UI_ENABLED
-        value: "0"
+      # IMAP for importing backup from email
+      - key: IMAP_HOST
+        value: ""
+    healthCheckPath: /
